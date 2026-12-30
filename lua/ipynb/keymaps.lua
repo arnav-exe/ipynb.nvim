@@ -302,11 +302,10 @@ function M.setup_facade_keymaps(state)
   -- Formatting: vim.lsp.buf.format() is wrapped to work with notebooks (see lsp.lua)
   -- User's existing LSP keymaps (gd, gr, K, etc.) work automatically
 
-  -- Catch any insert mode attempts (modifiable=false handles the rest)
+  -- Catch any insert mode attempts (facade.lua ends insert mode, modifiable=false handles the rest)
   vim.api.nvim_create_autocmd('InsertEnter', {
     buffer = buf,
     callback = function()
-      vim.cmd('stopinsert')
       vim.notify('Press i, a, o, or <CR> to edit cell', vim.log.levels.INFO)
     end,
     desc = 'Prevent insert mode in notebook facade',

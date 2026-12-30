@@ -98,6 +98,20 @@ function M.create(state, buf)
     end,
   })
 
+  -- Insert mode belongs to the whole editor: a click, or a cell that closes while being typed in, brings it along to the
+  -- notebook, and InsertEnter does not fire then. Scheduled, because :stopinsert has no effect during InsertEnter, and
+  -- because a preview can also show the notebook while the user is typing elsewhere.
+  vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter', 'InsertEnter' }, {
+    buffer = buf,
+    callback = function()
+      vim.schedule(function()
+        if vim.api.nvim_get_current_buf() == buf and vim.api.nvim_get_mode().mode:find('^[iR]') then
+          vim.cmd.stopinsert()
+        end
+      end)
+    end,
+  })
+
   -- Cleanup orphaned nb:// preview buffers when returning to facade
   -- (e.g., after picker closes without selection)
   -- Uses WinEnter because BufWinEnter only fires for new windows, not when
