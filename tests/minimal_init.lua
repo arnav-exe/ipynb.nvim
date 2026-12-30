@@ -86,7 +86,8 @@ local function maybe_wrap_stdio_cmd(name, cmd)
 
   -- Neovim 0.12 intermittently fails to keep Python LSP console-script entrypoints
   -- alive in this test harness. Relaying stdio through a shell wrapper avoids that.
-  if name ~= 'basedpyright' and name ~= 'pyright' then
+  -- Not for older versions: the wrapper leaves files in /tmp, and sometimes a process.
+  if vim.fn.has('nvim-0.12') == 0 or (name ~= 'basedpyright' and name ~= 'pyright') then
     return cmd
   end
 
