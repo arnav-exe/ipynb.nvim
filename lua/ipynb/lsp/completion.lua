@@ -101,6 +101,28 @@ local function replacement(item, defaults, line, col, encoding)
     edit.newText or item.textEditText or item.insertText or item.label
 end
 
+---The menu only replaces text before the cursor. Remove what the accepted item replaces
+---after it, when the completion that has just been started ends.
+local function replace_after_cursor()
+  local group = vim.api.nvim_create_augroup('NotebookCompletion', { clear = true })
+  vim.api.nvim_create_autocmd({ 'CompleteDone', 'InsertLeave', 'BufLeave' }, {
+    group = group,
+    buffer = vim.api.nvim_get_current_buf(),
+    callback = function(ev)
+      vim.api.nvim_clear_autocmds({ group = group })
+      if ev.event ~= 'CompleteDone' or vim.v.event.reason == 'cancel' then return end
+      local item = vim.v.completed_item
+      local replaced = vim.tbl_get(item, 'user_data', 'ipynb_replaced')
+      if not replaced then return end
+      local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+      local line = vim.api.nvim_get_current_line()
+      if vim.endswith(line:sub(1, col), item.word) and vim.startswith(line:sub(col + 1), replaced) then
+        vim.api.nvim_buf_set_text(0, row - 1, col, row - 1, col + #replaced, {})
+      end
+    end,
+  })
+end
+
 ---Open the completion menu with the replies of all clients
 ---@param results table<number, {result: any}> Replies by client id
 ---@param line string Line that was completed
@@ -145,6 +167,7 @@ local function show_completions(results, line, row, col)
     }
   end, found)
   vim.fn.complete(first + 1, completions)
+  replace_after_cursor()
 end
 
 ---Setup completion for edit float (proxy to shadow buffer)
@@ -179,19 +202,6 @@ function M.setup_completion(state)
       end
     end)
   end, { buffer = edit.buf, desc = 'Trigger completion (via shadow)' })
-
-  -- The menu only replaces text before the cursor. Remove what the item replaces after it.
-  vim.api.nvim_create_autocmd('CompleteDone', {
-    group = vim.api.nvim_create_augroup('NotebookCompletion_' .. edit.buf, { clear = true }),
-    buffer = edit.buf,
-    callback = function()
-      local replaced = vim.tbl_get(vim.v.completed_item, 'user_data', 'ipynb_replaced') or ''
-      local row, col = unpack(vim.api.nvim_win_get_cursor(0))
-      if replaced ~= '' and vim.startswith(vim.api.nvim_get_current_line():sub(col + 1), replaced) then
-        vim.api.nvim_buf_set_text(edit.buf, row - 1, col, row - 1, col + #replaced, {})
-      end
-    end,
-  })
 end
 
 ---Setup diagnostics for edit float (filter to current cell)

@@ -223,6 +223,91 @@ h.run_test('ctrl_space_inserts_a_single_match_at_once', function()
   vim.o.completeopt = completeopt
 end)
 
+---Offer `'alpha'` and `'alto'` for the quoted text around the cursor.
+local function open_with_keys()
+  return open_with_items(function(range_of)
+    local range = range_of("'al'")
+    return {
+      { label = "'alpha'", textEdit = { range = range, newText = "'alpha'" } },
+      { label = "'alto'", textEdit = { range = range, newText = "'alto'" } },
+    }
+  end)
+end
+
+local function armed()
+  local ok, autocmds = pcall(vim.api.nvim_get_autocmds, { group = 'NotebookCompletion' })
+  return ok and #autocmds > 0
+end
+
+h.run_test('ctrl_space_leaves_the_text_of_later_completions_alone', function()
+  open_with_keys()
+  -- Like the omnifunc of Neovim's LSP client: stay in completion mode, and add matches later or never.
+  _G.no_matches = function(findstart) return findstart == 1 and -2 or {} end
+  _G.late_matches = function(findstart)
+    if findstart == 1 then
+      vim.schedule(function() vim.fn.complete(vim.fn.col('.') - 2, { 'beta', 'bed' }) end)
+    end
+    return _G.no_matches(findstart)
+  end
+  local completeopt = vim.o.completeopt
+  for _, option in ipairs({ completeopt, 'menuone,noselect' }) do
+    vim.o.completeopt = option
+    local accept = option == completeopt and '<C-y>' or '<C-n><C-y>'
+    for _, case in ipairs({
+      { 'no_matches', '', 'be' }, { 'no_matches', 'x', 'bex' },
+      { 'late_matches', '<C-e>', 'be' }, { 'late_matches', '<C-n><C-p>', option == completeopt and 'beta' or 'be' },
+    }) do
+      local source, last, key = unpack(case)
+      local line = complete("d['al|']", accept .. '<Cmd>setlocal completefunc=v:lua.' .. source .. '<CR>'
+        .. "<End> + d['be']<Left><Left><C-x><C-u><Cmd>lua vim.wait(30)<CR>" .. last)
+      h.assert_eq(line, ("d['alpha'] + d['%s']"):format(key), source .. ' ' .. last)
+    end
+  end
+
+  -- The second completion is our own, but nothing is chosen from it.
+  for _, last in ipairs({ '<C-e>', '', 'x' }) do -- `complete` adds an <Esc>
+    local line = complete("d['al|']", "<C-n><C-y><C-o>:s/$/ + d['al']/<CR><End><Left><Left>"
+      .. '<C-Space><Cmd>lua wait_for_menu()<CR>' .. last)
+    h.assert_eq(line, "d['alpha'] + d['al" .. (last == 'x' and 'x' or '') .. "']", last)
+  end
+  vim.o.completeopt = completeopt
+end)
+
+h.run_test('ctrl_space_watches_one_completion_only', function()
+  open_with_keys()
+  local completeopt = vim.o.completeopt
+  for _, option in ipairs({ completeopt, 'menuone,noselect' }) do
+    vim.o.completeopt = option
+    for _, keys in ipairs({ '<C-y>', '<C-n><C-y>', '<C-e>', '<C-n><C-e>', '<Esc>', '<C-n><Esc>', '.', '<C-x><C-n>' }) do
+      local during, after
+      _G.look = function() after = armed() end
+      complete("d['al|']", keys .. '<Cmd>lua look()<CR>', function() during = armed() end)
+      h.assert_true(during, 'It should watch the open menu')
+      h.assert_false(after, 'Still watching after ' .. keys)
+    end
+  end
+  vim.o.completeopt = completeopt
+
+  complete("d['al|']", '', function() vim.api.nvim_exec_autocmds('BufLeave', { buffer = 0 }) end)
+  h.assert_false(armed(), 'Still watching after leaving the cell')
+end)
+
+h.run_test('ctrl_space_cancelled_on_a_complete_key', function()
+  open_with_items(function(range_of)
+    local range = range_of("'al'")
+    return {
+      { label = "'al", textEdit = { range = range, newText = "'al" } },
+      { label = "'alto'", textEdit = { range = range, newText = "'alto'" } },
+    }
+  end)
+  local completeopt = vim.o.completeopt
+  h.assert_eq(complete("d['al|']", '<C-e>'), "d['al']", 'The item equals the text before the cursor')
+  vim.o.completeopt = 'menuone,noselect'
+  h.assert_eq(complete("d['al|']", '<C-n><C-e>'), "d['al']")
+  h.assert_eq(complete("d['al|']", ''), "d['al']", 'Nothing is chosen')
+  vim.o.completeopt = completeopt
+end)
+
 h.run_test('ctrl_space_shows_the_items_of_all_servers', function()
   local state = open_with_items(function() return { { label = 'value' } } end)
   start_server(state, {
