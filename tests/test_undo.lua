@@ -519,10 +519,12 @@ h.run_test("typed_cell_marker_leaves_the_other_cells_alone", function()
 	open_cells()
 	local original = vim.split(snapshot(), "\n")
 	h.enter_cell(4)
-	make_change("x = 1\n# <<ipynb_nvim:code>>")
+	make_change("# <<ipynb_nvim:code>>")
+	make_change("x = 1")
 	h.exit_cell()
 	local state = h.get_state()
 	h.assert_eq(#state.cells, #CELLS + 1)
+	h.assert_eq(state.cells[4].id, "twin2", "The first part stays the cell it was")
 	for i, line in ipairs(original) do
 		if i ~= 4 then
 			local cell = state.cells[i < 4 and i or i + 1]
@@ -535,7 +537,38 @@ h.run_test("typed_cell_marker_leaves_the_other_cells_alone", function()
 	h.undo()
 	h.assert_eq(snapshot(), split)
 	h.undo()
+	h.undo()
 	h.assert_eq(snapshot(), table.concat(original, "\n"))
+end)
+
+---Several undo steps at once
+local function go_back(count)
+	h.feedkeys((":earlier %d<CR>"):format(count))
+	vim.api.nvim_exec_autocmds("TextChanged", { buffer = h.get_state().facade_buf })
+end
+
+-- A record that does not fit the text, whatever the reason, is not used: cells are matched by their text
+h.run_test("wrong_undo_position_does_not_mix_up_cells", function()
+	open_cells()
+	local original = snapshot()
+	goto_cell(1)
+	h.feedkeys("<M-j>")
+	h.undo()
+	for _, idx in ipairs({ 3, 5 }) do
+		h.enter_cell(idx)
+		make_change("new")
+		h.exit_cell()
+	end
+	local undotree = vim.fn.undotree
+	vim.fn.undotree = function()
+		return vim.tbl_extend("force", undotree(), { entries = { { seq = 1, newhead = 1 } } })
+	end
+	local ok, err = pcall(function()
+		go_back(3)
+		h.assert_eq(snapshot(), original)
+	end)
+	vim.fn.undotree = undotree
+	assert(ok, err)
 end)
 
 --------------------------------------------------------------------------------
@@ -560,6 +593,23 @@ h.run_test("undo_in_a_cell_that_gets_the_text_of_another_cell", function()
 		h.undo()
 		h.assert_eq(saved(path), original)
 	end
+end)
+
+h.run_test("redo_restores_a_cell_converted_and_edited_in_the_editor", function()
+	open_cells()
+	local original = snapshot()
+	h.enter_cell(2)
+	h.feedkeys("\\km")
+	make_change("new")
+	local converted = snapshot()
+	for _ = 1, 2 do
+		h.undo()
+	end
+	h.assert_eq(snapshot(), original)
+	for _ = 1, 2 do
+		h.redo()
+	end
+	h.assert_eq(snapshot(), converted)
 end)
 
 h.run_test("undo_keeps_the_editor_on_its_cell", function()
@@ -658,7 +708,8 @@ end)
 -- Neovim reports their changes only from its main loop, so this needs another
 -- Neovim that is sent the keys.
 --------------------------------------------------------------------------------
-h.run_test("undo_tree_commands_keep_cells_in_sync", function()
+---@param test fun(cells: (fun(): string), press: fun(keys: string))
+local function in_another_nvim(test)
 	local job = vim.fn.jobstart({
 		vim.v.progpath, "--embed", "--headless", "-u", vim.fn.fnamemodify(h.fixture_path("../minimal_init.lua"), ":p"),
 	}, { rpc = true })
@@ -667,7 +718,8 @@ h.run_test("undo_tree_commands_keep_cells_in_sync", function()
 	end
 	local function cells()
 		return remote([[
-			local state = require('ipynb.state').get()
+			local states = require('ipynb.state')
+			local state = states.get() or states.get_from_edit_buf(vim.api.nvim_get_current_buf())
 			local shown = require('ipynb.io').jupytext_to_cells(vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false))
 			local lines = {}
 			for i, cell in ipairs(state.cells) do
@@ -675,7 +727,7 @@ h.run_test("undo_tree_commands_keep_cells_in_sync", function()
 				local at_marker = vim.api.nvim_buf_get_lines(state.facade_buf, first, first + 1, false)[1]
 				assert(at_marker == '# <<ipynb_nvim:' .. cell.type .. '>>', 'cell ' .. i .. ' starts at: ' .. at_marker)
 				assert(shown[i].source == cell.source, 'text of cell ' .. i)
-				lines[i] = cell.id .. ' ' .. cell.source .. ' ' .. #(cell.outputs or {})
+				lines[i] = cell.id .. ' ' .. cell.type .. ' ' .. cell.source .. ' ' .. #(cell.outputs or {})
 			end
 			assert(#shown == #state.cells, 'number of cells')
 			return table.concat(lines, '\n')
@@ -688,6 +740,14 @@ h.run_test("undo_tree_commands_keep_cells_in_sync", function()
 	local ok, err = pcall(function()
 		local _, path = open_cells()
 		remote("vim.cmd.edit(...)", path)
+		test(cells, press)
+	end)
+	vim.fn.jobstop(job)
+	assert(ok, err)
+end
+
+h.run_test("undo_tree_commands_keep_cells_in_sync", function()
+	in_another_nvim(function(cells, press)
 		local original = cells()
 		press("]]dd")
 		local cut = cells()
@@ -710,8 +770,46 @@ h.run_test("undo_tree_commands_keep_cells_in_sync", function()
 		press("2g+")
 		h.assert_eq(cells(), other, "After 2g+")
 	end)
-	vim.fn.jobstop(job)
-	assert(ok, err)
+end)
+
+-- Neovim puts the edit into the undo step of the conversion, so that step ends with other text than it began with
+h.run_test("going_back_to_a_conversion_and_an_edit_in_one_step_keeps_cells", function()
+	in_another_nvim(function(cells, press)
+		press("gg]]<CR>")
+		press("\\km")
+		press("Onew<Esc>")
+		local converted = cells()
+		h.assert_true(converted:find("params markdown new", 1, true) ~= nil, "Cell 2 should be converted and edited")
+		press("Goend<Esc>")
+		press("<Esc>")
+		-- The pasted cell has the text that cell 3 had
+		press("gg]]]]<CR>")
+		press("Onew<Esc>")
+		press("<Esc>")
+		press("gg]]]]]]dd")
+		press("p")
+		press(":earlier 4<CR>")
+		h.assert_eq(cells(), converted)
+	end)
+end)
+
+-- With branches, undotree().seq_cur names a change that is not in the text after this
+h.run_test("going_back_by_time_restores_whole_cells", function()
+	in_another_nvim(function(cells, press)
+		local original = cells()
+		press("gg<M-j>")
+		local moved = cells()
+		press("u")
+		vim.wait(1100)
+		press("gg]]]]dd")
+		press("u")
+		vim.wait(2100)
+		press("gg]]]]]]]]<M-j>")
+		press(":earlier 3s<CR>")
+		h.assert_eq(cells(), original, "After :earlier 3s")
+		press(":undo 1<CR>")
+		h.assert_eq(cells(), moved, "After :undo 1")
+	end)
 end)
 
 --------------------------------------------------------------------------------

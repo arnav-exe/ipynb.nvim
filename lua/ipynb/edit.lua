@@ -647,6 +647,9 @@ local function sync_pending_edit(state, edit)
   cell.source = table.concat(lines, '\n')
   edit.end_line = edit.start_line + #lines - 1
   edit.last_changedtick = tick
+  -- The edit can belong to the undo step before it, whose recorded text is then outdated
+  local step = state.undo.steps[state.undo.seq]
+  if step then step.sources = nil end
   return true
 end
 
