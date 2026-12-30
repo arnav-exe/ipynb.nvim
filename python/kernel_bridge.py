@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import queue
+import time
 import uuid
 from typing import Optional, Dict, Any
 
@@ -593,6 +594,11 @@ class KernelBridge:
                 "error": f"Completion failed: {str(e)}"
             })
 
+    def _is_running_a_cell(self) -> bool:
+        """Whether the kernel has started a cell of ours and not finished it."""
+        with self.executions_lock:
+            return any("started_at" in info for info in self.pending_executions.values())
+
     def inspect(self, code: str, cursor_pos: int, detail_level: int = 0, request_id: Optional[str] = None):
         """Request variable/object inspection using Jupyter's inspect_request protocol."""
         if not self.kernel_client:
@@ -604,9 +610,17 @@ class KernelBridge:
 
         try:
             msg_id = self.kernel_client.inspect(code, cursor_pos, detail_level)
-            # Inspection reply comes back on shell channel - wait for OUR reply
-            while True:
-                reply = self.kernel_client.get_shell_msg(timeout=5)
+            # Inspection reply comes back on shell channel - wait for OUR reply.
+            # Not while a cell runs: the kernel answers after it, and meanwhile
+            # nobody would read an interrupt from Neovim.
+            deadline = time.monotonic() + 5
+            while not self._is_running_a_cell():
+                try:
+                    reply = self.kernel_client.get_shell_msg(timeout=0.2)
+                except queue.Empty:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("the kernel does not answer")
+                    continue
                 if not reply:
                     break
                 # Check if this reply is for our request
@@ -636,6 +650,7 @@ class KernelBridge:
                 "type": "inspect_reply",
                 "request_id": request_id,
                 "found": False,
+                "busy": self._is_running_a_cell(),
                 "sections": {},
                 "data": {},
                 "metadata": {}

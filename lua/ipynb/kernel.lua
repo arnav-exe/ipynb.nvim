@@ -1078,6 +1078,7 @@ function M.inspect_batch(state, identifiers, callback, timeout)
         sections = reply.sections or {},
         data = reply.data or {},
         metadata = reply.metadata or {},
+        busy = reply.busy,
       }
 
       pending = pending - 1

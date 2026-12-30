@@ -543,6 +543,31 @@ def test_interrupt():
         bridge.stop()
 
 
+def test_inspect_does_not_wait_for_a_cell_that_just_started():
+    """The kernel would answer only after the cell, and nothing else is handled meanwhile."""
+    bridge = KernelBridgeTest()
+    try:
+        bridge.start()
+        bridge.wait_for_message("ready", timeout=5)
+        bridge.send({"action": "start", "kernel_name": "python3"})
+        bridge.wait_for_message("kernel_started", timeout=30)
+
+        bridge.send({"action": "execute", "code": "import time; time.sleep(60)", "cell_id": "cell-0"})
+        started = time.time()
+        for name in ("a", "b", "c"):
+            bridge.send({"action": "inspect", "code": name, "cursor_pos": 1, "request_id": name})
+        bridge.send({"action": "interrupt"})
+        for name in ("a", "b", "c"):
+            reply = bridge.wait_for_message("inspect_reply", timeout=10)
+            assert reply and reply["request_id"] == name, reply
+            assert reply["busy"] and not reply["found"], reply
+        assert bridge.wait_for_message("interrupted", timeout=10)
+        assert time.time() - started < 5, f"The interrupt was sent after {time.time() - started:.1f} s"
+        print("PASS: Inspect does not wait for a running cell")
+    finally:
+        bridge.stop()
+
+
 def test_restart():
     """Test kernel restart."""
     bridge = KernelBridgeTest()
@@ -650,6 +675,7 @@ def run_all_tests():
         test_skipped_request_has_no_duration,
         test_stdin_input_request_reply,
         test_interrupt,
+        test_inspect_does_not_wait_for_a_cell_that_just_started,
         test_restart,
     ]
 
