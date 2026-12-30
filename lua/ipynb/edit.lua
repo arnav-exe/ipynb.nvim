@@ -369,6 +369,21 @@ local function get_or_create_edit_buf(cell, lines)
     end,
   })
 
+  -- There is no file to read, so `:e` and `:e!` would leave the cell empty.
+  vim.api.nvim_create_autocmd('BufReadCmd', {
+    buffer = buf,
+    callback = function(args)
+      local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
+      if current_state then
+        local edit = current_state.edit_state
+        replace_buf_lines(args.buf,
+          vim.api.nvim_buf_get_lines(current_state.facade_buf, edit.start_line, edit.end_line + 1, false))
+      end
+      -- Unloading the buffer, also with `:q!`, stopped its highlighting.
+      pcall(vim.treesitter.start, args.buf)
+    end,
+  })
+
   -- Enable undo in edit buffers for natural undo behavior while typing
   -- Facade undo syncs at natural break points (InsertLeave, etc.)
   replace_buf_lines(buf, lines)
