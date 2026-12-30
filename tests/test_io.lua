@@ -910,7 +910,8 @@ local function assert_saved(path, order, what)
   local written = read_json(path).cells
   h.assert_eq(#written, #order, what .. ': number of cells')
   for i, idx in ipairs(order) do
-    local ok, err = deep_equal(CELLS[idx], written[i])
+    -- Pasting gives a cell a new ID.
+    local ok, err = deep_equal(vim.tbl_extend('force', CELLS[idx], { id = written[i].id }), written[i])
     h.assert_true(ok, ('%s: cell %d: %s'):format(what, i, tostring(err)))
   end
 end
@@ -952,6 +953,23 @@ h.run_test('code_cells_are_saved_without_attachments', function()
 
   vim.cmd('NotebookMakeMarkdown')
   assert_saved(path, { 1, 2, 3, 4 }, 'converted back')
+end)
+
+h.run_test('cut_and_paste_keeps_everything_but_the_id', function()
+  local path = open_cells(CELLS)
+  for idx, cell in ipairs(CELLS) do
+    vim.api.nvim_win_set_cursor(0, { h.get_all_cell_ranges()[idx].content_start + 1, 0 })
+    h.feedkeys(idx < #CELLS and 'ddP' or 'ddp')
+    assert_saved(path, { 1, 2, 3, 4 }, 'cut and paste of ' .. cell.id)
+  end
+
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  h.feedkeys('ddpp')
+  assert_saved(path, { 2, 1, 1, 3, 4 }, 'pasted twice')
+
+  local other = open_cells({ CELLS[4] })
+  h.feedkeys('p')
+  assert_saved(other, { 4, 1 }, 'pasted into another notebook')
 end)
 
 --------------------------------------------------------------------------------
