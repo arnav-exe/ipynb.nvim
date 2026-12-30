@@ -207,17 +207,17 @@ h.run_test('output_float_scrolls_through_every_row', function()
   vim.cmd('close')
 end)
 
----Open a notebook with one code cell for each given text, which is the cell's saved output
-local function open_with_outputs(texts)
+---Open a notebook with one code cell for each given output, which is saved in the cell. A string is printed text.
+local function open_with_outputs(outputs)
   local cells = {}
-  for i, text in ipairs(texts) do
+  for i, saved in ipairs(outputs) do
     cells[i] = {
       cell_type = 'code',
       id = 'cell-' .. i,
       metadata = vim.empty_dict(),
       execution_count = i,
       source = 'x = ' .. i,
-      outputs = { stream('stdout', text) },
+      outputs = { type(saved) == 'string' and stream('stdout', saved) or saved },
     }
   end
   local path = vim.fn.tempname() .. '.ipynb'
@@ -568,6 +568,51 @@ h.run_test('figure_followed_by_thousands_of_pieces', function()
     end
     wait_until_drawn(state, table.concat(rows, '/') .. ', B')
   end)
+end)
+
+---Press the keys that open the output window and copy its text
+---@return string shown Rows of the window, joined by "/"
+---@return string copied
+local function output_window()
+  h.feedkeys('\\ko')
+  local shown = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '/')
+  vim.fn.setreg('"', '')
+  h.feedkeys('Y')
+  h.feedkeys('q')
+  return shown, vim.fn.getreg('"')
+end
+
+h.run_test('rows_of_a_result_line_up', function()
+  local function result(text)
+    return { output_type = 'execute_result', metadata = vim.empty_dict(), data = { ['text/plain'] = text } }
+  end
+  local frame = { '     名前  b\n', '0  日本語  3\n', '1       x  4' }
+  local state = open_with_outputs({ result(frame), result('42'), result('a = ' .. ('x'):rep(300) .. '\nb = 1') })
+  h.assert_eq(drawn(state), 'Out:      名前  b/     0  日本語  3/     1       x  4, Out: 42, Out: a = '
+    .. ('x'):rep(300) .. '/     b = 1')
+
+  -- Where the last column ends on screen, and where rows start that are cut at the window edge
+  vim.cmd('redraw')
+  local ends, starts = {}, {}
+  for row = 1, vim.o.lines do
+    local line = ''
+    for col = 1, vim.o.columns do
+      local char = vim.fn.screenstring(row, col)
+      if char == '=' and line:match('^[Out: │]*[ab] $') then table.insert(starts, col) end
+      line = line .. char
+    end
+    if line:find('名前') or line:find('日本語') or line:find(' x  4') then
+      table.insert(ends, vim.fn.strdisplaywidth((line:match('^(.-[b34])%s*$'))))
+    end
+  end
+  h.assert_eq(#ends, 3)
+  h.assert_true(ends[1] == ends[2] and ends[2] == ends[3], 'Columns should line up: ' .. vim.inspect(ends))
+  h.assert_eq(#starts, 2)
+  h.assert_eq(starts[1], starts[2])
+
+  local shown, copied = output_window()
+  h.assert_eq(shown, 'Out:      名前  b/     0  日本語  3/     1       x  4')
+  h.assert_eq(copied, table.concat(frame), 'Only the result itself should be copied')
 end)
 
 ---Number of screen rows that show a row of the long output

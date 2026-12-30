@@ -98,28 +98,30 @@ function M.append_output(cell, output)
   cell._stream_state = { text = text, line_start = line_start, cursor = cursor }
 end
 
----Helper to add text/plain data as virtual lines (handles string or table)
----@param lines table[] Virtual lines array to append to
----@param text_plain string|table The text/plain data
----@param prefix string|nil Optional prefix for first line (e.g., "Out: ")
----@param hl string|nil Highlight group
-local function add_text_plain_lines(lines, text_plain, prefix, hl)
-  local text = to_string(text_plain)
+---Split output text into rows (handles string or table)
+---@param text string|table
+---@return string[]
+local function to_rows(text)
+  text = to_string(text)
 
   -- Remove single trailing newline (output formatting), but preserve intentional blank lines
   if text:sub(-1) == '\n' then
     text = text:sub(1, -2)
   end
 
-  -- Split by newlines
-  local text_lines = vim.split(text, '\n', { plain = true })
+  return vim.split(text, '\n', { plain = true })
+end
 
-  for i, line in ipairs(text_lines) do
-    if i == 1 and prefix then
-      table.insert(lines, { { prefix .. line, hl } })
-    else
-      table.insert(lines, { { line, hl } })
-    end
+---Helper to add text/plain data as virtual lines (handles string or table)
+---@param lines table[] Virtual lines array to append to
+---@param text_plain string|table The text/plain data
+---@param prefix string|nil Optional prefix for first line (e.g., "Out: "), other lines are indented to match
+---@param hl string|nil Highlight group
+local function add_text_plain_lines(lines, text_plain, prefix, hl)
+  prefix = prefix or ''
+  for _, line in ipairs(to_rows(text_plain)) do
+    table.insert(lines, { { prefix .. line, hl } })
+    prefix = (' '):rep(#prefix)
   end
 end
 
@@ -198,38 +200,14 @@ function M.build_output_text(cell)
 
   for _, output in ipairs(cell.outputs) do
     if output.output_type == 'stream' then
-      local text = to_string(output.text)
-
-      -- Match display behavior: trim one trailing newline but keep intentional blank lines
-      if text:sub(-1) == '\n' then
-        text = text:sub(1, -2)
-      end
-
-      for _, line in ipairs(vim.split(text, '\n', { plain = true })) do
-        table.insert(lines, line)
-      end
+      vim.list_extend(lines, to_rows(output.text))
     elseif output.output_type == 'execute_result' then
       local has_image = images_mod.get_image_data(output)
       if has_image and not images_mod.is_available() then
         table.insert(lines, '[Image output - install snacks.nvim to view]')
-      elseif output.data and output.data['text/plain'] then
-        local text = to_string(output.data['text/plain'])
-        for i, line in ipairs(vim.split(text, '\n', { plain = true })) do
-          if i == 1 then
-            table.insert(lines, 'Out: ' .. line)
-          else
-            table.insert(lines, line)
-          end
-        end
       else
-        local inspected = vim.inspect(output.data)
-        for i, line in ipairs(vim.split(inspected, '\n', { plain = true })) do
-          if i == 1 then
-            table.insert(lines, 'Out: ' .. line)
-          else
-            table.insert(lines, line)
-          end
-        end
+        local text = output.data and output.data['text/plain']
+        vim.list_extend(lines, to_rows(text or vim.inspect(output.data)))
       end
     elseif output.output_type == 'error' then
       local ename = output.ename or 'Error'
@@ -256,10 +234,7 @@ function M.build_output_text(cell)
       if has_image and not images_mod.is_available() then
         table.insert(lines, '[Image output - install snacks.nvim to view]')
       elseif output.data and output.data['text/plain'] then
-        local text = to_string(output.data['text/plain'])
-        for _, line in ipairs(vim.split(text, '\n', { plain = true })) do
-          table.insert(lines, line)
-        end
+        vim.list_extend(lines, to_rows(output.data['text/plain']))
       else
         table.insert(lines, '[Display]')
       end
