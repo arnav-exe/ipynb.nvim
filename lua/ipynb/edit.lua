@@ -1101,6 +1101,7 @@ local function global_undo_redo(state, cmd)
   -- Refresh the active edit buffer directly from facade
   if state.edit_state and vim.api.nvim_buf_is_valid(state.edit_state.buf) then
     local target_cell_id = state.edit_state.cell_id
+    local found = false
     for i, cell in ipairs(state.cells) do
       if cell.id == target_cell_id then
         local content_start, content_end = cells_mod.get_content_range(state, i)
@@ -1117,8 +1118,14 @@ local function global_undo_redo(state, cmd)
 
           refresh_edit_window(state)
         end
+        found = true
         break
       end
+    end
+    -- The edited cell is gone: what is typed next would go into the one that took its place
+    if not found then
+      M.discard(state)
+      vim.bo[state.facade_buf].modifiable = false
     end
   end
 

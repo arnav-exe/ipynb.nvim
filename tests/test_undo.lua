@@ -569,6 +569,60 @@ h.run_test("undo_keeps_the_editor_on_its_cell", function()
 	h.assert_eq(h.get_cell_content(3), "Y\ntick()")
 end)
 
+h.run_test("undo_or_redo_that_removes_the_open_cell_closes_its_editor", function()
+	local function add_below()
+		h.feedkeys("\\kb")
+	end
+	local routes = {
+		undo_of_add = { add_below, h.undo },
+		undo_of_add_after_an_edit = {
+			add_below,
+			function()
+				make_change("x = 1")
+			end,
+			h.undo,
+			h.undo,
+		},
+		undo_of_paste = {
+			function()
+				h.feedkeys("ddp")
+				h.enter_cell(3)
+			end,
+			h.undo,
+		},
+		redo_of_cut = {
+			function()
+				h.feedkeys("dd")
+				h.undo()
+				h.enter_cell(2)
+			end,
+			h.redo,
+		},
+	}
+	for name, route in pairs(routes) do
+		for _, idx in ipairs({ 2, #CELLS }) do
+			if idx == 2 or vim.startswith(name, "undo_of_add") then
+				local state = open_cells()
+				local original = vim.split(snapshot(), "\n")
+				goto_cell(idx)
+				for i, action in ipairs(route) do
+					if i == #route then
+						h.assert_true(h.is_in_edit_float(), name .. ": the cell should be open")
+					end
+					action()
+				end
+				h.assert_false(h.is_in_edit_float(), name .. ": the editor should be closed")
+				h.assert_eq(vim.api.nvim_get_current_buf(), state.facade_buf, name)
+				h.assert_false(vim.bo[state.facade_buf].modifiable, name .. ": the notebook should be locked again")
+				if name == "undo_of_paste" or name == "redo_of_cut" then
+					table.remove(original, 2)
+				end
+				h.assert_eq(snapshot(), table.concat(original, "\n"), name)
+			end
+		end
+	end
+end)
+
 --------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------
