@@ -1,4 +1,4 @@
--- Closing notebooks and cells while a language server is running.
+-- When notebooks and cells get a language server and its keys, and closing them while it is running.
 -- Run with: nvim --headless -u tests/minimal_init.lua -l tests/test_lsp_close.lua
 --
 -- They use a small language server inside this process, so no real one is needed.
@@ -16,6 +16,7 @@ print('')
 --------------------------------------------------------------------------------
 local docs = {} -- uri -> true
 local requests = {} -- { method, uri } of every request about a document
+local held -- answers to be given later, if a test sets it to a table
 
 local function server_cmd(dispatchers)
   local closing, id = false, 0
@@ -34,6 +35,13 @@ local function server_cmd(dispatchers)
           textDocumentSync = { openClose = true, change = 1 },
           documentHighlightProvider = true,
           hoverProvider = true,
+          completionProvider = vim.empty_dict(),
+          definitionProvider = true,
+          documentRangeFormattingProvider = true,
+          documentSymbolProvider = true,
+          referencesProvider = true,
+          renameProvider = true,
+          signatureHelpProvider = vim.empty_dict(),
         } }
       elseif uri then
         table.insert(requests, { method = method, uri = uri })
@@ -41,12 +49,15 @@ local function server_cmd(dispatchers)
           err = { code = -32602, message = 'File ' .. uri .. ' does not exist' }
         elseif method == 'textDocument/hover' then
           result = { contents = 'hover text' }
+        else
+          result = {}
         end
       end
-      vim.schedule(function()
+      local function answer()
         if on_reply then on_reply(this) end
         callback(err, result)
-      end)
+      end
+      if held then table.insert(held, answer) else vim.schedule(answer) end
       return true, this
     end,
     notify = function(method, params)
@@ -247,6 +258,153 @@ h.run_test('nothing_is_asked_about_a_cell_that_was_closed', function()
   h.assert_eq(state.edit_state, nil, ':bdelete should close the cell')
   assert_silent(cell_buf)
   assert_lsp_works(state)
+end)
+
+--------------------------------------------------------------------------------
+-- LSP keys (issues #132 and #151)
+--------------------------------------------------------------------------------
+---Set `gd` on LspAttach and remove it on LspDetach, as many configs do.
+local function with_lsp_keys(fn)
+  local group = vim.api.nvim_create_augroup('test_lsp_keys', { clear = true })
+  vim.api.nvim_create_autocmd('LspAttach', { group = group, callback = function(args)
+    vim.keymap.set('n', 'gd', vim.lsp.buf.definition, { buffer = args.buf })
+  end })
+  vim.api.nvim_create_autocmd('LspDetach', { group = group, callback = function(args)
+    pcall(vim.keymap.del, 'n', 'gd', { buffer = args.buf })
+  end })
+  local ok, err = pcall(fn)
+  held = nil
+  vim.api.nvim_del_augroup_by_id(group)
+  assert(ok, err)
+end
+
+---Whether the key is mapped in the current buffer
+local function has_key(key)
+  return vim.fn.maparg(key, 'n', false, true).buffer == 1
+end
+
+h.run_test('cell_opened_before_the_server_is_ready_gets_its_keys', function()
+  with_lsp_keys(function()
+    open('early')
+    vim.cmd('bdelete')
+    stop_server()
+
+    held = {}
+    local state = h.open_notebook_path(dir .. '/early.ipynb')
+    h.feedkeys('<CR>')
+    h.assert_eq(vim.api.nvim_get_current_buf(), h.get_edit_buf(), '<CR> should open the cell')
+    h.assert_false(has_key('gd'), 'Without a server')
+    h.assert_eq(#held, 1, 'The server should be starting')
+    local initialized = held[1]
+    held = nil
+    initialized()
+    wait_for_server(state)
+    h.assert_true(has_key('gd'), 'gd in the open cell')
+    h.assert_true(has_key('K'), 'K in the open cell')
+    h.feedkeys('<Esc>')
+    h.assert_true(has_key('gd'), 'gd in the notebook')
+    assert_no_error('After the server was ready')
+  end)
+end)
+
+h.run_test('cells_get_their_keys_again_after_a_restart', function()
+  with_lsp_keys(function()
+    local state = open('restart')
+    h.enter_cell(1)
+    h.exit_cell()
+    h.enter_cell(2)
+    h.assert_true(has_key('gd'), 'gd before the restart')
+
+    -- What :LspRestart does
+    docs = {}
+    vim.lsp.enable('fake', false)
+    h.assert_true(vim.wait(2000, function() return client() == nil end), 'The server should stop')
+    h.assert_false(has_key('gd'), 'gd without a server')
+    vim.lsp.enable('fake')
+    -- Neovim attaches servers to open buffers only after startup, which a test script never finishes
+    require('ipynb.lsp').attach_lsp(state)
+    wait_for_server(state)
+    h.assert_true(has_key('gd'), 'gd in the cell that was open')
+    h.exit_cell()
+    h.assert_true(has_key('gd'), 'gd in the notebook')
+    h.enter_cell(1)
+    h.assert_true(has_key('gd'), 'gd in a cell that was closed')
+    assert_no_error('After the restart')
+  end)
+end)
+
+h.run_test('every_buffer_is_attached_once', function()
+  local events = {}
+  local group = vim.api.nvim_create_augroup('test_lsp_close', { clear = true })
+  vim.api.nvim_create_autocmd('LspAttach', { group = group, callback = function(args)
+    events[args.buf] = (events[args.buf] or 0) + 1
+  end })
+  local state = open('once')
+  for _, i in ipairs({ 1, 2, 1, 2 }) do
+    h.enter_cell(i)
+    h.exit_cell()
+  end
+  vim.api.nvim_del_augroup_by_id(group)
+  for name, buf in pairs({ notebook = state.facade_buf, ['cell 1'] = state.cells[1].edit_buf, ['cell 2'] = state.cells[2].edit_buf }) do
+    h.assert_eq(events[buf], 1, 'LspAttach for ' .. name)
+  end
+end)
+
+h.run_test('k_shows_hover_without_a_mapping', function()
+  open('hover')
+  local function press_k(what)
+    h.feedkeys('K')
+    h.assert_true(vim.wait(1000, function() return vim.b.lsp_floating_preview ~= nil end), what)
+    vim.api.nvim_win_close(vim.b.lsp_floating_preview, true)
+    vim.b.lsp_floating_preview = nil
+  end
+  press_k('Hover in the notebook')
+  h.enter_cell(1)
+  press_k('Hover in a cell')
+end)
+
+h.run_test('k_keeps_the_users_mapping', function()
+  vim.keymap.set('n', 'K', '<Nop>')
+  local ok, err = pcall(function()
+    open('mapped')
+    h.assert_false(has_key('K'), 'In the notebook')
+    h.enter_cell(1)
+    h.assert_false(has_key('K'), 'In a cell')
+  end)
+  vim.keymap.del('n', 'K')
+  assert(ok, err)
+end)
+
+--------------------------------------------------------------------------------
+-- Answers that come too late (issue #146)
+--------------------------------------------------------------------------------
+h.run_test('answers_for_a_closed_notebook_are_dropped', function()
+  vim.ui.input = function(_, on_confirm) on_confirm('renamed') end ---@diagnostic disable-line: duplicate-set-field
+  local lsp = vim.lsp.buf
+  local actions = {
+    hover = lsp.hover, definition = lsp.definition, references = lsp.references, symbols = lsp.document_symbol,
+    highlight = lsp.document_highlight, rename = lsp.rename, signature = lsp.signature_help, format = lsp.format,
+    completion = function()
+      vim.lsp.buf_request_all(0, 'textDocument/completion', vim.lsp.util.make_position_params(0, 'utf-16'), function() end)
+    end,
+  }
+  for name, action in pairs(actions) do
+    for _, in_cell in ipairs({ false, true }) do
+      local state = open('pending')
+      if in_cell then h.enter_cell(2) end
+      held = {}
+      action()
+      vim.wait(20)
+      local answers = held
+      held = nil
+      h.assert_true(#answers > 0, name .. ' should ask the server')
+      h.exit_cell()
+      vim.cmd('bdelete!')
+      h.assert_eq(state.shadow_buf, nil, 'The notebook should be closed')
+      for _, answer in ipairs(answers) do answer() end
+      assert_no_error(name .. (in_cell and ' in a cell' or ' in the notebook'))
+    end
+  end
 end)
 
 local success = h.summary()
