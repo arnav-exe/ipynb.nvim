@@ -63,6 +63,7 @@ local M = {}
 ---@field metadata table Notebook-level metadata
 ---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
 ---@field images table|nil Image objects indexed by cell.id (string)
+---@field output_draws table<string, "drawn"|"waiting">|nil Cells whose output was just drawn, by cell.id, and whether newer output waits
 ---@field skip_sync boolean|nil Temporarily skip sync during undo/redo
 
 -- Store all notebook states, keyed by facade buffer

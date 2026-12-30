@@ -347,7 +347,7 @@ local function handle_message(state, msg)
           local output_mod = require("ipynb.output")
           output_mod.append_output(current_cell, msg.output)
           require("ipynb.state").mark_if_unsaved(state)
-          output_mod.render_outputs(state, target_idx)
+          output_mod.render_new_output(state, current_cell.id)
         end
       end)
     end

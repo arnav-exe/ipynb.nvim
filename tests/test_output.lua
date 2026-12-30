@@ -365,6 +365,34 @@ local function wait_until_drawn(state, expected, message)
   h.assert_eq(drawn(state), expected, message)
 end
 
+h.run_test('output_in_many_pieces_is_drawn_a_few_times', function()
+  for _, ending in ipairs({ '\n', ' ' }) do
+    local state = open_with_outputs({ 'A', 'B' })
+    local deliver = connect(state)
+    h.feedkeys('\\kc')
+
+    local set_extmark, ns, draws = vim.api.nvim_buf_set_extmark, vim.api.nvim_create_namespace('notebook_outputs'), 0
+    vim.api.nvim_buf_set_extmark = function(buf, namespace, ...)
+      draws = draws + (namespace == ns and 1 or 0)
+      return set_extmark(buf, namespace, ...)
+    end
+    local start, text = vim.uv.hrtime(), {}
+    for i = 1, 1000 do
+      text[i] = 'piece ' .. i .. ending
+      deliver('cell-1', stream('stdout', text[i]))
+      vim.wait(0) -- handle it before the next one comes
+    end
+    -- At most one in 50 ms is expected, however many pieces come. Twice that allows for timers that are early.
+    local allowed = (vim.uv.hrtime() - start) / 1e6 / 25 + 1
+    vim.api.nvim_buf_set_extmark = set_extmark
+
+    h.assert_true(draws >= 1 and draws <= allowed, ('Drawn %d times, %.1f allowed'):format(draws, allowed))
+    h.assert_eq(state.cells[1].outputs[1].text, table.concat(text))
+    wait_until_drawn(state, table.concat(text):gsub('\n$', ''):gsub('\n', '/') .. ', B', 'The last piece should appear')
+    h.close_all_notebooks()
+  end
+end)
+
 h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
   for name, line in pairs({ ['many lines'] = ('x'):rep(35) .. '\n', ['one long line'] = ('x'):rep(36) }) do
     local cell, printed = {}, line:rep(3000)
@@ -443,6 +471,50 @@ h.run_test('nul_in_printed_text_does_nothing', function()
   wait_until_drawn(state, 'beforeafter, B')
   deliver('cell-1', stream('stdout', 'next\0\n'))
   wait_until_drawn(state, 'beforeafter/next, B')
+end)
+
+h.run_test('slow_drawings_are_further_apart', function()
+  local state = open_with_outputs({ 'A' })
+  local deliver = connect(state)
+  local clock, defer_fn, cpu_time, delay = os.clock, vim.defer_fn, 0, nil
+  os.clock = function()
+    cpu_time = cpu_time + 0.1 -- a drawing seems to take 100 ms
+    return cpu_time
+  end
+  vim.defer_fn = function(fn, ms)
+    delay = ms
+    return defer_fn(fn, 0)
+  end
+  deliver('cell-1', stream('stdout', '1'))
+  vim.wait(1000, function() return delay end)
+  os.clock, vim.defer_fn = clock, defer_fn
+  h.assert_true(delay and delay > 300, 'Neovim should be free most of the time, but the delay was ' .. tostring(delay))
+end)
+
+h.run_test('output_window_shows_output_that_is_not_drawn_yet', function()
+  local state = open_with_outputs({ 'A' })
+  local deliver = connect(state)
+  deliver('cell-1', stream('stdout', '\n1'))
+  vim.wait(0)
+  deliver('cell-1', stream('stdout', '\n2'))
+  vim.wait(0)
+  h.feedkeys('\\ko')
+  h.assert_eq(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '/'), 'A/1/2')
+end)
+
+h.run_test('figure_followed_by_thousands_of_pieces', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A', 'B' })
+    local deliver = connect(state)
+    h.feedkeys('\\kc')
+    deliver('cell-1', figure)
+    local rows = { 'FIGURE' }
+    for i = 1, 3000 do
+      deliver('cell-1', stream('stdout', 'piece ' .. i .. '\n'))
+      rows[i + 1] = 'piece ' .. i
+    end
+    wait_until_drawn(state, table.concat(rows, '/') .. ', B')
+  end)
 end)
 
 ---Number of screen rows that show a row of the long output

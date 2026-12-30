@@ -357,6 +357,41 @@ function M.render_outputs(state, cell_idx, skip_image_render)
   if not ok then error(err, 0) end
 end
 
+-- Shortest time between two drawings of a cell that keeps printing
+local DRAW_INTERVAL_MS = 50
+
+---Draw a cell's outputs after new output arrived. Drawing takes longer the more the cell has
+---printed, so output that follows within a moment is drawn together when that moment is over.
+---@param state NotebookState
+---@param cell_id string
+function M.render_new_output(state, cell_id)
+  state.output_draws = state.output_draws or {}
+  local draws = state.output_draws
+  if draws[cell_id] then
+    draws[cell_id] = 'waiting'
+    return
+  end
+
+  draws[cell_id] = 'drawn'
+  local cpu_time = os.clock()
+  local ok, err = pcall(function()
+    for idx, cell in ipairs(state.cells) do
+      if cell.id == cell_id then
+        M.render_outputs(state, idx)
+      end
+    end
+  end)
+  cpu_time = (os.clock() - cpu_time) * 1000
+  vim.defer_fn(function()
+    local waiting = draws[cell_id] == 'waiting'
+    draws[cell_id] = nil
+    if waiting then
+      M.render_new_output(state, cell_id)
+    end
+  end, math.max(DRAW_INTERVAL_MS, 4 * cpu_time)) -- a long output leaves most of the time for other work
+  if not ok then error(err, 0) end
+end
+
 ---Clear outputs for a cell
 ---@param state NotebookState
 ---@param cell_idx number
@@ -497,6 +532,10 @@ function M.open_output_float(state, cell_idx)
   if not cell.outputs or #cell.outputs == 0 then
     vim.notify('No output for this cell', vim.log.levels.INFO)
     return
+  end
+
+  if state.output_draws and state.output_draws[cell.id] == 'waiting' then
+    M.render_outputs(state, cell_idx)
   end
 
   -- Plain text output, for yanking
