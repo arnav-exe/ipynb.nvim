@@ -207,17 +207,17 @@ h.run_test('output_float_scrolls_through_every_row', function()
   vim.cmd('close')
 end)
 
----Open a notebook with one code cell for each given text, which is the cell's saved output
-local function open_with_outputs(texts)
+---Open a notebook with one code cell for each given output, which is saved in the cell. A string is printed text.
+local function open_with_outputs(outputs)
   local cells = {}
-  for i, text in ipairs(texts) do
+  for i, saved in ipairs(outputs) do
     cells[i] = {
       cell_type = 'code',
       id = 'cell-' .. i,
       metadata = vim.empty_dict(),
       execution_count = i,
       source = 'x = ' .. i,
-      outputs = { stream('stdout', text) },
+      outputs = { type(saved) == 'string' and stream('stdout', saved) or saved },
     }
   end
   local path = vim.fn.tempname() .. '.ipynb'
@@ -394,7 +394,12 @@ h.run_test('output_in_many_pieces_is_drawn_a_few_times', function()
 end)
 
 h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
-  for name, line in pairs({ ['many lines'] = ('x'):rep(35) .. '\n', ['one long line'] = ('x'):rep(36) }) do
+  for name, line in pairs({
+    ['many lines'] = ('x'):rep(35) .. '\n',
+    ['one long line'] = ('x'):rep(36),
+    ['many colored lines'] = ('\27[32mx\27[0m'):rep(4) .. '\n',
+    ['one long colored line'] = ('\27[32mx\27[0m'):rep(4),
+  }) do
     local cell, printed = {}, line:rep(3000)
     output.append_output(cell, stream('stdout', printed))
 
@@ -414,29 +419,29 @@ h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
   end
 end)
 
-h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
-  ---The same rules, applied to one character at a time
-  local function expected_text(chars)
-    local done, line, cursor = {}, {}, 0
-    for _, char in ipairs(chars) do
-      if char == '\n' then
-        table.insert(done, table.concat(line) .. char)
-        line, cursor = {}, 0
-      elseif char == '\r' then
-        cursor = 0
-      elseif char == '\b' then
-        if cursor > 0 then
-          table.remove(line, cursor)
-          cursor = cursor - 1
-        end
-      elseif char ~= '\0' then
-        cursor = cursor + 1
-        line[cursor] = char
+---Apply carriage returns and so on to one character at a time. Escape sequences are just characters here.
+local function expected_text(chars)
+  local done, line, cursor = {}, {}, 0
+  for _, char in ipairs(chars) do
+    if char == '\n' then
+      table.insert(done, table.concat(line) .. char)
+      line, cursor = {}, 0
+    elseif char == '\r' then
+      cursor = 0
+    elseif char == '\b' then
+      if cursor > 0 then
+        table.remove(line, cursor)
+        cursor = cursor - 1
       end
+    elseif char ~= '\0' then
+      cursor = cursor + 1
+      line[cursor] = char
     end
-    return table.concat(done) .. table.concat(line)
   end
+  return table.concat(done) .. table.concat(line)
+end
 
+h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
   local alphabet = { 'a', 'b', ' ', '\t', 'é', '█', '日', '👩', '\226\128\141', '\204\129', '\r', '\r', '\b', '\n', '\0' }
   for seed = 1, 2000 do
     math.randomseed(seed)
@@ -451,6 +456,98 @@ h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
     end
     h.assert_eq(cell.outputs[1].text, expected_text(chars), vim.inspect(chars))
   end
+end)
+
+---A slow and simple terminal: shows rows of characters, each with its color
+---@param text string
+---@return string
+local function on_a_terminal(text)
+  local codes = {
+    [''] = { color = '', bold = '' }, ['0'] = { color = '', bold = '' }, ['1'] = { bold = '!' }, ['22'] = { bold = '' },
+    ['31'] = { color = 'red' }, ['32'] = { color = 'green' }, ['orange'] = { color = 'orange' }, ['39'] = { color = '' },
+  }
+  local rows, row, cursor, style = {}, {}, 0, { color = '', bold = '' }
+  while text ~= '' do
+    local sequence, last = text:match('^\27%[([%d;]*)([A-Za-z])')
+    local link = text:match('^\27%][^\a]*\a')
+    local char = vim.fn.strcharpart(text, 0, 1)
+    text = text:sub(1 + #(link or sequence and '\27[' .. sequence .. last or char))
+    if last == 'm' then
+      for _, code in ipairs(vim.split(sequence:gsub('38;5;214', 'orange'), ';')) do
+        style = vim.tbl_extend('force', style, codes[code] or { color = code })
+      end
+    elseif last == 'K' then
+      row = vim.list_slice(row, 1, cursor)
+    elseif char == '\n' then
+      table.insert(rows, table.concat(row, ' '))
+      row, cursor = {}, 0
+    elseif char == '\r' then
+      cursor = 0
+    elseif char == '\b' then
+      table.remove(row, cursor)
+      cursor = math.max(cursor - 1, 0)
+    elseif not sequence and not link then
+      cursor = cursor + 1
+      row[cursor] = char .. style.color .. style.bold
+    end
+  end
+  return table.concat(rows, '\n') .. '\n' .. table.concat(row, ' ')
+end
+
+h.run_test('colored_text_is_saved_as_a_terminal_shows_it', function()
+  local parts = {
+    'a', 'bc', ' ', '█', '日', '\27[31m', '\27[1;32m', '\27[38;5;214m', '\27[39m', '\27[22m', '\27[0m', '\27[m',
+    '\27[31mr\27[0m', '\27[1;32mg\27[39m', '\27[K', '\r\27[K', '\27[A', '\27]8;;http://a.b\a', '\r', '\r', '\r', '\b', '\n',
+  }
+  local right, same = 0, 0
+  for seed = 1, 1000 do
+    math.randomseed(seed)
+    local text = ''
+    for _ = 1, 12 do text = text .. parts[math.random(#parts)] end
+    local chars = vim.fn.split(text, '\\zs')
+
+    -- In one piece, with a cut in any place, and in as many pieces as possible
+    local saved
+    for cut = 0, #chars do
+      local cell = {}
+      local pieces = cut == 0 and chars or { table.concat(chars, '', 1, cut), table.concat(chars, '', cut + 1) }
+      for _, piece in ipairs(pieces) do output.append_output(cell, stream('stdout', piece)) end
+      saved = saved or cell.outputs[1].text
+      h.assert_eq(cell.outputs[1].text, saved, ('%s, cut %d'):format(vim.inspect(text), cut))
+    end
+    h.assert_eq(on_a_terminal(saved), on_a_terminal(text), vim.inspect(text))
+
+    -- Treating codes as characters is right too when they cover codes of the same length
+    local as_characters = expected_text(chars)
+    if on_a_terminal(as_characters) == on_a_terminal(text) then
+      right, same = right + 1, same + (saved == as_characters and 1 or 0)
+    end
+  end
+  -- The others differ in codes that have no effect, because the text they were for is gone
+  h.assert_true(right > 300 and same / right > 0.9, ('%d of %d streams are saved in the same way'):format(same, right))
+end)
+
+h.run_test('only_text_that_is_overwritten_loses_its_color', function()
+  for _, case in ipairs({
+    { '2/9 \27[32m####\27[0m', '1/9 \27[32m####\27[0m', '\r2/9' },
+    { '/ Installing \27[1mnumpy\27[0m', '| Installing \27[1mnumpy\27[0m', '\r/' },
+    { 'X\27[31m123456789\27[0m', '\27[31m0123456789\27[0m\r', 'X' },
+    { '\27[1mNO\27[0m \27[31mfail\27[0m', '\27[32mOK\27[0m \27[31mfail\27[0m', '\r\27[1mNO\27[0m' },
+    { '\27[31mX\27[0m\27[31med\n\27[0mnext', '\27[31mred\r', 'X\27[0m\n', 'next' }, -- X is red, "next" is not
+    { 'XY\27]8;;http://a.b\27\\nk\27]8;;\27\\ end', '\27]8;;http://a.b\27\\link\27]8;;\27\\ end\r', 'X', 'Y' },
+    { '\27[Kstep 11 ok\n', 'step 10 done\r', '\27[Kstep 11 ok\n' },
+    { '\27[2KDone', 'Downloading \27[32m100%\27[0m\r\27', '[2KDone' },
+  }) do
+    local cell = {}
+    for i = 2, #case do output.append_output(cell, stream('stdout', case[i])) end
+    h.assert_eq(cell.outputs[1].text, case[1])
+  end
+
+  local cell = { outputs = { stream('stdout', '\27[31m| Installing\27[39m \27[1mnumpy\27[0m') } }
+  for i = 1, 100 do
+    output.append_output(cell, stream('stdout', '\r' .. (i % 2 == 0 and '\27[31m|\27[39m' or '\27[32m/\27[0m')))
+  end
+  h.assert_eq(cell.outputs[1].text, '\27[31m|\27[39m\27[31m Installing\27[39m \27[1mnumpy\27[0m', 'The codes of earlier updates should not add up')
 end)
 
 h.run_test('pieces_continue_text_that_was_not_streamed', function()
@@ -568,6 +665,151 @@ h.run_test('figure_followed_by_thousands_of_pieces', function()
     end
     wait_until_drawn(state, table.concat(rows, '/') .. ', B')
   end)
+end)
+
+---Press the keys that open the output window and copy its text
+---@return string shown Rows of the window, joined by "/"
+---@return string copied
+local function output_window()
+  h.feedkeys('\\ko')
+  local shown = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '/')
+  vim.fn.setreg('"', '')
+  h.feedkeys('Y')
+  h.feedkeys('q')
+  return shown, vim.fn.getreg('"')
+end
+
+h.run_test('every_line_of_an_error_or_result_has_its_own_row', function()
+  local state = open_with_outputs({
+    {
+      output_type = 'error',
+      ename = 'ValueError',
+      evalue = 'first\nsecond',
+      traceback = {
+        '\27[31m-----\27[39m',
+        '\27[36mCell In[1], line 2\27[39m\n\27[32m      1\27[39m x = 1\n\27[32m----> 2\27[39m f(x)\n',
+        '\27[31mValueError\27[39m: first\nsecond',
+      },
+    },
+    { output_type = 'error', ename = 'KeyError', evalue = '1', traceback = {} },
+    { output_type = 'execute_result', metadata = vim.empty_dict(), data = { ['text/html'] = { '<b>1</b>', '2' } } },
+  })
+  local rows = {
+    'ValueError: first/second/-----/Cell In[1], line 2/      1 x = 1/----> 2 f(x)//ValueError: first/second',
+    'KeyError: 1',
+    'Out: {/       ["text/html"] = { "<b>1</b>", "2" }/     }',
+  }
+  h.assert_eq(drawn(state), table.concat(rows, ', '))
+
+  local shown, copied = output_window()
+  h.assert_eq(shown, rows[1], 'The output window should show the same rows')
+  h.assert_eq(copied, (rows[1]:gsub('/', '\n')))
+end)
+
+h.run_test('escape_sequences_are_hidden_but_saved', function()
+  local printed = '\27[31mRED\27[0m plain \27[1;38;5;2mGREEN\27[m\n'
+    .. '\27[?25l\27[2K\27[1Gline\27[A \27]8;;http://a.b\alink\27]8;;\a \27]8;;http://a.b\27\\two\27]8;;\27\\ \27(Bend\27[?25h\n'
+    .. 'a\27[31\nb\27[\nc\27\n\27é' -- not complete
+  local shown = 'RED plain GREEN/line link two end/a/b/c/é'
+  for _, message in ipairs({
+    stream('stdout', printed),
+    { output_type = 'display_data', data = { ['text/plain'] = printed } },
+    { output_type = 'execute_result', data = { ['text/plain'] = printed } },
+    { output_type = 'error', ename = 'E', evalue = '\27[1mbold\27[0m', traceback = { printed } },
+  }) do
+    message.metadata = message.output_type ~= 'error' and message.output_type ~= 'stream' and vim.empty_dict() or nil
+    local state = open_with_outputs({ 'A' })
+    local deliver = connect(state)
+    h.feedkeys('\\kc')
+    deliver('cell-1', vim.deepcopy(message))
+    local rows = shown
+    if message.output_type == 'execute_result' then rows = 'Out: ' .. shown:gsub('/', '/     ') end
+    if message.output_type == 'error' then rows = 'E: bold/' .. shown end
+    wait_until_drawn(state, rows)
+
+    local window, copied = output_window()
+    h.assert_eq(window, rows, 'The output window should show the same rows')
+    h.assert_eq(copied, ((message.output_type == 'error' and rows or shown):gsub('/', '\n')))
+
+    vim.cmd('silent write')
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).cells[1].outputs[1]
+    local text = saved.text or saved.traceback or saved.data['text/plain']
+    h.assert_eq(type(text) == 'table' and table.concat(text) or text, printed, 'The file should keep the escape sequences')
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('colored_progress_bars_stay_on_one_clean_row', function()
+  local function bar(step)
+    return ('\27[1m%d/9\27[0m \27[32m%s\27[0m\27[37m%s\27[0m'):format(step, ('━'):rep(step), ('━'):rep(9 - step))
+  end
+  for name, back in pairs({ tqdm = '\r', keras = ('\b'):rep(13) .. '\r', spinner = ('\b'):rep(13) }) do
+    local cell = {}
+    for step = 1, 9 do
+      for piece in (back .. bar(step)):gmatch('..?.?') do -- cuts through sequences, and through characters
+        output.append_output(cell, stream('stderr', piece))
+      end
+    end
+    output.append_output(cell, stream('stderr', '\n'))
+    h.assert_eq(cell.outputs[1].text, bar(9) .. '\n', name .. ': only the last state should be kept')
+    h.assert_eq(output.build_output_text(cell)[1], '9/9 ━━━━━━━━━')
+  end
+
+  local cell = {}
+  for _, piece in ipairs({ '\27[31m0123456789\27[0m\r', '\27[3', '1mAB\27[0m' }) do
+    output.append_output(cell, stream('stdout', piece))
+  end
+  h.assert_eq(output.build_output_text(cell)[1], 'AB23456789', 'Only two characters should be overwritten')
+end)
+
+h.run_test('rows_of_a_result_line_up', function()
+  local function result(text)
+    return { output_type = 'execute_result', metadata = vim.empty_dict(), data = { ['text/plain'] = text } }
+  end
+  local frame = { '     名前  b\n', '0  日本語  3\n', '1       x  4' }
+  local state = open_with_outputs({ result(frame), result('42'), result('a = ' .. ('x'):rep(300) .. '\nb = 1') })
+  h.assert_eq(drawn(state), 'Out:      名前  b/     0  日本語  3/     1       x  4, Out: 42, Out: a = '
+    .. ('x'):rep(300) .. '/     b = 1')
+
+  -- Where the last column ends on screen, and where rows start that are cut at the window edge
+  vim.cmd('redraw')
+  local ends, starts = {}, {}
+  for row = 1, vim.o.lines do
+    local line = ''
+    for col = 1, vim.o.columns do
+      local char = vim.fn.screenstring(row, col)
+      if char == '=' and line:match('^[Out: │]*[ab] $') then table.insert(starts, col) end
+      line = line .. char
+    end
+    if line:find('名前') or line:find('日本語') or line:find(' x  4') then
+      table.insert(ends, vim.fn.strdisplaywidth((line:match('^(.-[b34])%s*$'))))
+    end
+  end
+  h.assert_eq(#ends, 3)
+  h.assert_true(ends[1] == ends[2] and ends[2] == ends[3], 'Columns should line up: ' .. vim.inspect(ends))
+  h.assert_eq(#starts, 2)
+  h.assert_eq(starts[1], starts[2])
+
+  local shown, copied = output_window()
+  h.assert_eq(shown, 'Out:      名前  b/     0  日本語  3/     1       x  4')
+  h.assert_eq(copied, table.concat(frame), 'Only the result itself should be copied')
+end)
+
+h.run_test('output_of_a_notebook_that_was_closed_is_not_drawn_in_the_next_one', function()
+  local state = open_with_outputs({ 'A' })
+  local deliver = connect(state)
+  deliver('cell-1', stream('stdout', '1'))
+  vim.wait(0)
+  deliver('cell-1', stream('stdout', '2')) -- waits for the next drawing
+  vim.wait(0)
+  vim.cmd('bdelete! | edit ' .. vim.fn.fnameescape(state.source_path))
+  vim.wait(150)
+
+  local reopened = h.get_state()
+  h.assert_eq(reopened.facade_buf, state.facade_buf, 'Neovim should use the same buffer again')
+  h.assert_eq(drawn(reopened), 'A')
+  h.feedkeys('\\kc')
+  h.assert_eq(drawn(reopened), '', 'Clearing the cell should leave nothing')
 end)
 
 ---Number of screen rows that show a row of the long output

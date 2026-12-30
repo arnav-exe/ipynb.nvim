@@ -15,47 +15,223 @@ local function to_string(text)
   return text or ''
 end
 
+---Drop the escape sequence at the start of a text, such as a color, a cursor movement or a link.
+---It can be incomplete, because the rest of it is still to come.
+---@param text string What follows an escape character, up to the next one
+---@return string
+local function after_escape(text)
+  return text:match('^%[[0-?]*[ -/]*[@-~]?(.*)')
+    or text:match('^[%]PX^_][^%c]*\a?(.*)') -- ends with a BEL, or with an escape sequence of its own
+    or text:match('^[ -/]*[0-~]?(.*)')
+end
+
+---Remove colors and other escape sequences, which only a terminal understands
+---@param text string
+---@return string
+local function remove_escapes(text)
+  if not text:find('\27', 1, true) then return text end
+  return (text:gsub('\27([^\27]*)', after_escape))
+end
+
+---Split a text before its first character that does not belong to an escape sequence
+---@param text string
+---@return string sequences
+---@return string rest
+local function split_sequences(text)
+  local offset = 1
+  while text:byte(offset) == 27 do
+    local sequence, stop = text:match('^\27([^\27]*)()', offset)
+    offset = stop - #after_escape(sequence)
+    if offset < stop then break end
+  end
+  return text:sub(1, offset - 1), text:sub(offset)
+end
+
+---Get the colors and styles (bold and so on) in effect after a text
+---@param style string Those in effect before it: the numbers of an escape sequence, '' for none
+---@param text string
+---@return string style In a fixed order, so that equal styles are equal strings
+local function style_after(style, text)
+  if not text:find('\27', 1, true) then return style end
+  local since_reset = text:match('^.*\27%[0?m(.*)$')
+  if since_reset then style, text = '', since_reset end
+  if not text:find('\27', 1, true) then return style end
+
+  local set = {} -- 1 to 9 are bold, underline and so on, 10 is the color and 11 the background
+  for numbers in ('\27[' .. style .. 'm' .. text):gmatch('\27%[([%d;:]*)m') do
+    local offset = 1
+    while offset <= #numbers + 1 do
+      -- 38, 48 and 58 are followed by the numbers of a color
+      local value = numbers:match('^[345]8;5;%d+', offset) or numbers:match('^[345]8;2;%d+;%d+;%d+', offset)
+        or numbers:match('^[^;]*', offset)
+      local number = tonumber(value:match('^%d+')) or 0
+      if number == 0 then set = {}
+      elseif number < 10 then set[number] = value
+      elseif number == 22 then set[1], set[2] = nil, nil
+      elseif number > 22 and number < 30 then set[number - 20] = nil
+      elseif number >= 30 and number < 40 or number >= 90 and number < 98 then set[10] = number ~= 39 and value or nil
+      elseif number >= 40 and number < 50 or number >= 100 and number < 108 then set[11] = number ~= 49 and value or nil
+      end
+      offset = offset + #value + 1
+    end
+  end
+  local result = {}
+  for i = 1, 11 do table.insert(result, set[i]) end
+  return table.concat(result, ';')
+end
+
+---Get the escape sequences that change one style into another
+---@param from string
+---@param to string
+---@return string
+local function change_style(from, to)
+  if from == to then return '' end
+  return (from == '' and '' or '\27[0m') .. (to == '' and '' or '\27[' .. to .. 'm')
+end
+
+---Replace the escape sequences at the start of a text by those that its first character needs
+---@param text string
+---@param from string Style in effect before those sequences
+---@param to string Style that is in effect there instead
+---@return string
+local function keep_style(text, from, to)
+  local sequences, rest = split_sequences(text)
+  if rest == '' then return '' end
+  local link = sequences:match('^.*(\27%]8;[^%c]*[\a\27]\\?)') or ''
+  return link .. change_style(to, style_after(from, sequences)) .. rest
+end
+
+---Write text over the rest of a line, one Unicode codepoint at a time. Escape sequences have no width.
+---@param line string What is in front of the cursor
+---@param rest string What is after the cursor
+---@param new_text string
+---@param line_style string Style in effect at the start of the line
+---@param style string|nil Style to write in, if it is not the one in effect at the cursor
+---@return string line
+---@return string rest
+---@return string|nil style
+local function overwrite(line, rest, new_text, line_style, style)
+  local here = style_after(line_style, line)
+  style = style or here
+  for part in new_text:gmatch('\27?[^\27]*') do
+    local plain = part:sub(1, 1) == '\27' and after_escape(part:sub(2)) or part
+    local sequence = part:sub(1, #part - #plain)
+
+    if sequence ~= '' then
+      local before = here
+      here, style = style_after(here, sequence), style_after(style, sequence)
+      line = line .. sequence
+      if sequence:find('^\27%[[02]?K') then -- erases the rest of the line
+        rest = ''
+      else
+        rest = keep_style(rest, before, here)
+      end
+    end
+
+    if plain ~= '' then
+      if here ~= style then
+        line, rest = line .. change_style(here, style), keep_style(rest, here, style)
+        here = style
+      end
+      line = line .. plain
+      local width, passed = vim.fn.strchars(plain), ''
+      while width > 0 and rest ~= '' do
+        local sequences, visible = split_sequences(rest)
+        passed = passed .. sequences
+        local run = visible:match('^[^\27]*')
+        local overwritten = vim.fn.byteidxcomp(run, width)
+        if overwritten < 0 then overwritten = #run end
+        width = width - vim.fn.strchars(run:sub(1, overwritten))
+        rest = visible:sub(overwritten + 1)
+      end
+      if style_after(here, passed) ~= here or passed:find('\27]8;', 1, true) then
+        rest = keep_style(passed .. rest, here, here)
+      end
+    end
+  end
+  return line, rest, style ~= here and style or nil
+end
+
+---Find the last character that does not belong to an escape sequence
+---@param text string
+---@return number offset Offset of the end of that character, in bytes, or 0
+local function last_character(text)
+  local offset = #text
+  while text:find('\27', 1, true) do
+    local start = offset
+    while start > 0 and text:byte(start) ~= 27 do start = start - 1 end
+    if start == 0 or after_escape(text:sub(start + 1, offset)) ~= '' then break end
+    offset = start - 1
+  end
+  return offset
+end
+
 ---Apply terminal-style stream controls to text.
 ---They only affect the last line, so the rest of the text is not looked at: a cell
 ---can print thousands of times, and each time must not cost more than the one before.
----Text is overwritten one Unicode codepoint at a time, so progress bars using block
----characters do not leave parts of a character behind.
----@param text string Existing normalized text
----@param line_start number Offset of the last line in text, in bytes
----@param cursor number Current cursor offset in the last line, in bytes
+---Text that is not overwritten or removed keeps its colors.
+---@param stream StreamState State after the text so far
 ---@param new_text string Incoming stream text
----@return string text Normalized text
----@return number line_start Updated offset of the last line
----@return number cursor Updated cursor offset
-local function process_stream_text(text, line_start, cursor, new_text)
-  local parts = { text:sub(1, line_start) }
-  local line = text:sub(line_start + 1)
+---@return StreamState
+local function process_stream_text(stream, new_text)
+  local parts = { stream.text:sub(1, stream.line_start) }
+  local line, line_start, cursor = stream.text:sub(stream.line_start + 1), stream.line_start, stream.cursor
+  local line_style, style, unfinished = stream.line_style, stream.style, ''
 
   -- A NUL does nothing, as in a terminal
-  for plain, control in new_text:gmatch('([^%z\b\n\r]*)([%z\b\n\r]?)') do
-    local rest = line:sub(cursor + 1)
-    if rest ~= '' and plain ~= '' then
-      local overwritten = vim.fn.byteidxcomp(rest, vim.fn.strchars(plain))
-      rest = overwritten < 0 and '' or rest:sub(overwritten + 1)
+  for plain, control in (stream.unfinished .. new_text):gmatch('([^%z\b\n\r]*)([%z\b\n\r]?)') do
+    if cursor == #line and not style then
+      line = line .. plain
+      cursor = #line
+    elseif plain ~= '' then
+      -- The end of an escape sequence can be in the next message
+      local sequence = control == '' and plain:match('\27([^\27]*)$')
+      if sequence and after_escape(sequence .. 'm') == '' then
+        unfinished = '\27' .. sequence
+        plain = plain:sub(1, -#unfinished - 1)
+      end
+      local rest
+      line, rest, style = overwrite(line:sub(1, cursor), line:sub(cursor + 1), plain, line_style, style)
+      line, cursor = line .. rest, #line
     end
-    line = line:sub(1, cursor) .. plain .. rest
-    cursor = cursor + #plain
 
-    if control == '\b' and cursor > 0 then -- remove the character before the cursor
-      local start = cursor + vim.str_utf_start(line, cursor)
-      line = line:sub(1, start - 1) .. line:sub(cursor + 1)
-      cursor = start - 1
-    elseif control == '\r' then -- return to the beginning of the current line
+    if control == '\b' then -- remove the character before the cursor
+      local stop = last_character(line:sub(1, cursor))
+      if stop > 0 then
+        local before = line:sub(1, stop + vim.str_utf_start(line, stop) - 1)
+        local after = line:sub(stop + 1, cursor)
+        if after ~= '' and not after:find('\27[^%[]') then
+          -- Its color goes too, or a colored spinner would collect those of all its earlier states
+          local kept = before:sub(1, last_character(before))
+          local here = style_after(line_style, kept)
+          after = change_style(here, style_after(here, before:sub(#kept + 1) .. after))
+          before = kept
+        end
+        line = before .. after .. line:sub(cursor + 1)
+        cursor = #before + #after
+      end
+    elseif control == '\r' or control == '\n' then
+      -- The cursor moves, but text is still printed in the style of the last text
+      if style or line:find('\27', 1, true) then
+        local here = style_after(line_style, line:sub(1, cursor))
+        local current = style or here
+        if control == '\n' then line_style = style_after(here, line:sub(cursor + 1)) end
+        style = current ~= line_style and current or nil
+      end
       cursor = 0
-    elseif control == '\n' then -- finish the current logical line
-      table.insert(parts, line .. '\n')
-      line_start = line_start + #line + 1
-      line, cursor = '', 0
+      if control == '\n' then -- finish the current logical line
+        table.insert(parts, line .. '\n')
+        line_start = line_start + #line + 1
+        line = ''
+      end
     end
   end
 
   table.insert(parts, line)
-  return table.concat(parts), line_start, cursor
+  return {
+    text = table.concat(parts), line_start = line_start, cursor = cursor,
+    line_style = line_style, style = style, unfinished = unfinished,
+  }
 end
 
 ---Append an output to a cell, coalescing adjacent streams of the same kind.
@@ -78,48 +254,48 @@ function M.append_output(cell, output)
     and previous.output_type == 'stream'
     and previous.name == output.name
 
-  local text, line_start, cursor = '', 0, 0
+  local stream_state = { text = '', line_start = 0, cursor = 0, line_style = '', unfinished = '' }
   if can_coalesce then
-    local stream_state = cell._stream_state
-    text = to_string(previous.text)
-    if stream_state and stream_state.text == text then
-      line_start, cursor = stream_state.line_start, stream_state.cursor
+    local text = to_string(previous.text)
+    if cell._stream_state and cell._stream_state.text == text then
+      stream_state = cell._stream_state
     else
       -- Recover sensibly for pre-existing output or transient state loss.
-      text, line_start, cursor = process_stream_text('', 0, 0, text)
+      stream_state = process_stream_text(stream_state, text)
     end
   else
     previous = output
     table.insert(cell.outputs, output)
   end
 
-  text, line_start, cursor = process_stream_text(text, line_start, cursor, to_string(output.text))
-  previous.text = text
-  cell._stream_state = { text = text, line_start = line_start, cursor = cursor }
+  cell._stream_state = process_stream_text(stream_state, to_string(output.text))
+  previous.text = cell._stream_state.text
 end
 
----Helper to add text/plain data as virtual lines (handles string or table)
----@param lines table[] Virtual lines array to append to
----@param text_plain string|table The text/plain data
----@param prefix string|nil Optional prefix for first line (e.g., "Out: ")
----@param hl string|nil Highlight group
-local function add_text_plain_lines(lines, text_plain, prefix, hl)
-  local text = to_string(text_plain)
+---Split output text into rows, without escape sequences (handles string or table)
+---@param text string|table
+---@return string[]
+local function to_rows(text)
+  text = remove_escapes(to_string(text))
 
   -- Remove single trailing newline (output formatting), but preserve intentional blank lines
   if text:sub(-1) == '\n' then
     text = text:sub(1, -2)
   end
 
-  -- Split by newlines
-  local text_lines = vim.split(text, '\n', { plain = true })
+  return vim.split(text, '\n', { plain = true })
+end
 
-  for i, line in ipairs(text_lines) do
-    if i == 1 and prefix then
-      table.insert(lines, { { prefix .. line, hl } })
-    else
-      table.insert(lines, { { line, hl } })
-    end
+---Helper to add text/plain data as virtual lines (handles string or table)
+---@param lines table[] Virtual lines array to append to
+---@param text_plain string|table The text/plain data
+---@param prefix string|nil Optional prefix for first line (e.g., "Out: "), other lines are indented to match
+---@param hl string|nil Highlight group
+local function add_text_plain_lines(lines, text_plain, prefix, hl)
+  prefix = prefix or ''
+  for _, line in ipairs(to_rows(text_plain)) do
+    table.insert(lines, { { prefix .. line, hl } })
+    prefix = (' '):rep(#prefix)
   end
 end
 
@@ -145,19 +321,15 @@ function M.render_output(output)
       if output.data and output.data['text/plain'] then
         add_text_plain_lines(lines, output.data['text/plain'], 'Out: ', 'IpynbOutput')
       else
-        table.insert(lines, { { 'Out: ' .. vim.inspect(output.data), 'IpynbOutput' } })
+        add_text_plain_lines(lines, vim.inspect(output.data), 'Out: ', 'IpynbOutput')
       end
     end
   elseif output.output_type == 'error' then
     local msg = (output.ename or 'Error') .. ': ' .. (output.evalue or 'Unknown error')
-    table.insert(lines, { { msg, 'IpynbOutputError' } })
+    add_text_plain_lines(lines, msg, nil, 'IpynbOutputError')
     -- Include traceback if available
-    if output.traceback then
-      for _, tb_line in ipairs(output.traceback) do
-        -- Strip ANSI codes from traceback
-        local clean = tb_line:gsub('\027%[[%d;]*m', '')
-        table.insert(lines, { { clean, 'IpynbOutputError' } })
-      end
+    if output.traceback and #output.traceback > 0 then
+      add_text_plain_lines(lines, table.concat(output.traceback, '\n'), nil, 'IpynbOutputError')
     end
   elseif output.output_type == 'display_data' then
     -- Check if this has image data
@@ -198,68 +370,28 @@ function M.build_output_text(cell)
 
   for _, output in ipairs(cell.outputs) do
     if output.output_type == 'stream' then
-      local text = to_string(output.text)
-
-      -- Match display behavior: trim one trailing newline but keep intentional blank lines
-      if text:sub(-1) == '\n' then
-        text = text:sub(1, -2)
-      end
-
-      for _, line in ipairs(vim.split(text, '\n', { plain = true })) do
-        table.insert(lines, line)
-      end
+      vim.list_extend(lines, to_rows(output.text))
     elseif output.output_type == 'execute_result' then
       local has_image = images_mod.get_image_data(output)
       if has_image and not images_mod.is_available() then
         table.insert(lines, '[Image output - install snacks.nvim to view]')
-      elseif output.data and output.data['text/plain'] then
-        local text = to_string(output.data['text/plain'])
-        for i, line in ipairs(vim.split(text, '\n', { plain = true })) do
-          if i == 1 then
-            table.insert(lines, 'Out: ' .. line)
-          else
-            table.insert(lines, line)
-          end
-        end
       else
-        local inspected = vim.inspect(output.data)
-        for i, line in ipairs(vim.split(inspected, '\n', { plain = true })) do
-          if i == 1 then
-            table.insert(lines, 'Out: ' .. line)
-          else
-            table.insert(lines, line)
-          end
-        end
+        local text = output.data and output.data['text/plain']
+        vim.list_extend(lines, to_rows(text or vim.inspect(output.data)))
       end
     elseif output.output_type == 'error' then
       local ename = output.ename or 'Error'
       local evalue = output.evalue or 'Unknown error'
-      -- Split error message by newlines
-      for i, line in ipairs(vim.split(evalue, '\n', { plain = true })) do
-        if i == 1 then
-          table.insert(lines, ename .. ': ' .. line)
-        else
-          table.insert(lines, line)
-        end
-      end
-      if output.traceback then
-        for _, tb_line in ipairs(output.traceback) do
-          local clean = tb_line:gsub('\027%[[%d;]*m', '')
-          -- Traceback lines might also contain newlines
-          for _, l in ipairs(vim.split(clean, '\n', { plain = true })) do
-            table.insert(lines, l)
-          end
-        end
+      vim.list_extend(lines, to_rows(ename .. ': ' .. evalue))
+      if output.traceback and #output.traceback > 0 then
+        vim.list_extend(lines, to_rows(table.concat(output.traceback, '\n')))
       end
     elseif output.output_type == 'display_data' then
       local has_image = images_mod.get_image_data(output)
       if has_image and not images_mod.is_available() then
         table.insert(lines, '[Image output - install snacks.nvim to view]')
       elseif output.data and output.data['text/plain'] then
-        local text = to_string(output.data['text/plain'])
-        for _, line in ipairs(vim.split(text, '\n', { plain = true })) do
-          table.insert(lines, line)
-        end
+        vim.list_extend(lines, to_rows(output.data['text/plain']))
       else
         table.insert(lines, '[Display]')
       end
@@ -365,6 +497,9 @@ local DRAW_INTERVAL_MS = 50
 ---@param state NotebookState
 ---@param cell_id string
 function M.render_new_output(state, cell_id)
+  -- Closed in the meantime. Its buffer can belong to the same notebook, opened again.
+  if require('ipynb.state').get(state.facade_buf) ~= state then return end
+
   state.output_draws = state.output_draws or {}
   local draws = state.output_draws
   if draws[cell_id] then
