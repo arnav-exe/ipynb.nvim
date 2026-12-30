@@ -35,12 +35,10 @@ M.schedule_shadow_write = shadow.schedule_shadow_write
 M.flush_shadow_write = shadow.flush_shadow_write
 
 -- Re-export diagnostics functions
-M.setup_diagnostics_proxy = diagnostics.setup_diagnostics_proxy
 M.refresh_facade_diagnostics = diagnostics.refresh_facade_diagnostics
 
 -- Re-export completion functions
 M.setup_completion = completion.setup_completion
-M.setup_edit_diagnostics = completion.setup_edit_diagnostics
 M.detach = completion.detach
 
 -- Re-export format functions
@@ -70,7 +68,10 @@ function M.install_global_proxy()
   -- 4. Format wrapper + interceptors
   format.install()
 
-  -- 5. Rename interceptor
+  -- 5. Diagnostics of the shadow buffer
+  diagnostics.install()
+
+  -- 6. Rename interceptor
   rename.install()
   require('ipynb.lsp.workspace').install()
 end

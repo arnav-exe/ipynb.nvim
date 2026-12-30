@@ -1,6 +1,4 @@
--- ipynb/lsp/completion.lua - Completion and edit buffer diagnostics
--- Setup completion for edit float (proxy to shadow buffer)
--- Setup diagnostics filtering for edit float
+-- ipynb/lsp/completion.lua - Completion for edit float (proxy to shadow buffer)
 
 local M = {}
 
@@ -202,65 +200,6 @@ function M.setup_completion(state)
       end
     end)
   end, { buffer = edit.buf, desc = 'Trigger completion (via shadow)' })
-end
-
----Setup diagnostics for edit float (filter to current cell)
----@param state NotebookState
-function M.setup_edit_diagnostics(state)
-  if not state.edit_state then
-    return
-  end
-
-  local edit = state.edit_state
-  local cell = state.cells[edit.cell_idx]
-  local edit_diag_ns = vim.api.nvim_create_namespace('notebook_edit_diagnostics')
-  local group = vim.api.nvim_create_augroup('NotebookEditDiagnostics_' .. edit.buf, { clear = true })
-
-  -- Only setup for code cells
-  if cell.type ~= 'code' then
-    -- It can have been a code cell before
-    vim.diagnostic.reset(edit_diag_ns, edit.buf)
-    return
-  end
-
-  -- Watch for diagnostic changes on shadow buffer
-  vim.api.nvim_create_autocmd('DiagnosticChanged', {
-    group = group,
-    buffer = state.shadow_buf,
-    callback = function()
-      if not state.edit_state or state.edit_state.buf ~= edit.buf then
-        return true -- detach
-      end
-      if not vim.api.nvim_buf_is_valid(edit.buf) then
-        return true -- detach
-      end
-
-      -- Get diagnostics from shadow buffer
-      local shadow_diags = vim.diagnostic.get(state.shadow_buf)
-      local edit_diags = {}
-
-      for _, diag in ipairs(shadow_diags) do
-        -- Check if diagnostic is within current cell's content range
-        if diag.lnum >= edit.start_line and diag.lnum <= edit.end_line then
-          -- Translate to edit buffer coordinates
-          local translated = vim.deepcopy(diag)
-          translated.lnum = diag.lnum - edit.start_line
-          if diag.end_lnum then
-            translated.end_lnum = diag.end_lnum - edit.start_line
-          end
-          table.insert(edit_diags, translated)
-        end
-      end
-
-      -- Display on edit buffer
-      vim.diagnostic.set(edit_diag_ns, edit.buf, edit_diags)
-    end,
-  })
-
-  -- Trigger initial diagnostic refresh
-  vim.schedule(function()
-    vim.api.nvim_exec_autocmds('DiagnosticChanged', { buffer = state.shadow_buf })
-  end)
 end
 
 ---Detach LSP proxy (called when edit float closes)

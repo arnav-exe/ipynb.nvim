@@ -163,7 +163,7 @@ function M.run(state, client, kind, mode, title, offered_tick)
     elseif not wait_for_push then
       local diagnostics = {}
       if not doc.cell then
-        for _, d in ipairs(vim.diagnostic.get(state.shadow_buf, { namespace = vim.lsp.diagnostic.get_namespace(client.id) })) do
+        for _, d in ipairs(require('ipynb.lsp.diagnostics').reported(state, vim.lsp.diagnostic.get_namespace(client.id))) do
           local original = vim.tbl_get(d, 'user_data', 'lsp')
           if original then table.insert(diagnostics, original) end
         end

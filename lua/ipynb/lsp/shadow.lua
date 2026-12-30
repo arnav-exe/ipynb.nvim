@@ -191,6 +191,7 @@ function M.create_shadow(state)
 
   -- Store in state
   state.shadow_buf = shadow_buf
+  state.diagnostics, state.diagnostic_pulls, state.sent_text = {}, {}, nil
   -- Use the name Neovim gave the buffer: it resolves symlinks (e.g. macOS's
   -- /var -> /private/var), and requests must use the same URI didOpen sent or
   -- servers like ty reject them ("Document ... is not open in the session").
@@ -198,9 +199,6 @@ function M.create_shadow(state)
 
   -- Attach LSP to shadow buffer
   M.attach_lsp(state)
-
-  -- Setup diagnostics forwarding
-  require('ipynb.lsp.diagnostics').setup_diagnostics_proxy(state)
 
   -- When LSP attaches to shadow, emit LspAttach for facade/edit buffers
   -- so keymaps gated by LspAttach (e.g., LazyVim/which-key) are registered.
@@ -352,13 +350,15 @@ end
 
 function M.remove(state)
   M.cleanup_shadow_write(state)
-  if state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
-    vim.api.nvim_buf_delete(state.shadow_buf, { force = true })
-  end
-  if state.shadow_path and vim.fn.filereadable(state.shadow_path) == 1 then
-    vim.fn.delete(state.shadow_path)
-  end
+  local shadow_buf, shadow_path = state.shadow_buf, state.shadow_path
+  -- First, because the servers clear their diagnostics when the buffer goes
   state.shadow_buf, state.shadow_path = nil, nil
+  if shadow_buf and vim.api.nvim_buf_is_valid(shadow_buf) then
+    vim.api.nvim_buf_delete(shadow_buf, { force = true })
+  end
+  if shadow_path and vim.fn.filereadable(shadow_path) == 1 then
+    vim.fn.delete(shadow_path)
+  end
 end
 
 ---Sync a region of the shadow buffer after an edit
