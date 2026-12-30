@@ -25,6 +25,7 @@ from inspect_parsers import get_parser
 try:
     import jupyter_client
     import zmq
+    from zmq.utils.monitor import recv_monitor_message
 except ImportError:
     print(json.dumps({
         "type": "error",
@@ -35,6 +36,9 @@ except ImportError:
 
 class KernelBridge:
     """Manages a Jupyter kernel connection and handles message passing."""
+
+    # How long a kernel that we only connected to may be out of reach.
+    MAX_SECONDS_LOST = 10
 
     def __init__(self):
         self.kernel_manager: Optional[jupyter_client.KernelManager] = None
@@ -54,7 +58,10 @@ class KernelBridge:
         self.running = True
         self.shutting_down = False
         self.owns_kernel = False
-        self.disconnected: Optional[zmq.Socket] = None
+        self.connection_events: Optional[zmq.Socket] = None
+        self.lost_since: Optional[float] = None
+        self.kernel_session: Optional[str] = None
+        self.identity_request: Optional[str] = None
         self.kernel_stderr = bytearray()
         self.stderr_thread: Optional[threading.Thread] = None
         self.output_queue = queue.Queue()
@@ -99,7 +106,6 @@ class KernelBridge:
             self.stderr_thread.join(timeout=1)  # ends when the kernel is dead
             lines = self.kernel_stderr.decode(errors="replace").strip().splitlines()
             raise RuntimeError("\n".join([str(e), *lines[-10:]])) from e
-        self.kernel_stderr.clear()  # What it says from now on may explain its death.
 
     def start_kernel(self, kernel_name: str = "python3") -> bool:
         """Start a new Jupyter kernel."""
@@ -147,11 +153,13 @@ class KernelBridge:
             self.kernel_manager.load_connection_file()
             self.kernel_client = self.kernel_manager.client()
             self.kernel_client.start_channels()
-            # Gets a message when the kernel's end of the connection is closed.
-            monitor = self.kernel_client.shell_channel.socket.get_monitor_socket(zmq.EVENT_DISCONNECTED)
+            monitor = self.kernel_client.shell_channel.socket.get_monitor_socket(
+                zmq.EVENT_DISCONNECTED | zmq.EVENT_HANDSHAKE_SUCCEEDED
+            )
             # jupyter_client 7 has asyncio sockets, whose poll() does not answer directly.
-            self.disconnected = zmq.Socket.shadow(monitor.underlying)
+            self.connection_events = zmq.Socket.shadow(monitor.underlying)
             self.kernel_client.wait_for_ready(timeout=30)
+            self._ask_identity()
 
             self._start_iopub_listener()
             self._start_stdin_listener()
@@ -178,10 +186,10 @@ class KernelBridge:
     def _cause_of_death(self) -> Optional[str]:
         """What to tell the user if the kernel is gone, or None if it is still there."""
         if not self.owns_kernel:
-            # Only the owner can see the process. A missing heartbeat would prove
-            # nothing, because some kernels answer it only between two cells.
-            if self.disconnected.poll(0):
-                return "Lost the connection to the kernel: it has ended or was restarted"
+            # Only the owner can see the process.
+            self._follow_connection()
+            if self.lost_since and time.monotonic() - self.lost_since > self.MAX_SECONDS_LOST:
+                return "Lost the connection to the kernel. If it still runs, use :NotebookKernelConnect again."
             return None
         if self.kernel_manager.is_alive():
             return None
@@ -192,11 +200,45 @@ class KernelBridge:
             cause = signal.strsignal(-code) or f"signal {-code}"
         else:
             cause = f"exit code {code}"
-        self.stderr_thread.join(timeout=1)
-        lines = self.kernel_stderr.decode(errors="replace").strip().splitlines()
-        if lines:
-            cause += ": " + lines[-1][:200]
         return f"Kernel died ({cause}). Use :NotebookKernelStart"
+
+    def _ask_identity(self):
+        """Ask which kernel answers. The control channel answers during a cell too."""
+        msg = self.kernel_client.session.msg("kernel_info_request")
+        self.identity_request = msg["header"]["msg_id"]
+        self.kernel_client.control_channel.send(msg)
+
+    def _follow_connection(self):
+        """Notice when the connection to a kernel that is not ours breaks and returns.
+
+        ZMQ restores it by itself. A missing heartbeat would prove nothing,
+        because some kernels answer it only between two cells.
+        """
+        while self.connection_events.poll(0):
+            if recv_monitor_message(self.connection_events)["event"] == zmq.EVENT_DISCONNECTED:
+                self.lost_since = self.lost_since or time.monotonic()
+                # Their end may never be reported, if it comes before the connection is back.
+                with self.executions_lock:
+                    for info in self.pending_executions.values():
+                        info["sent_before_loss"] = True
+            elif self.lost_since:
+                self.lost_since = None
+                self._ask_identity()
+
+        try:
+            session = self.kernel_client.get_control_msg(timeout=0)["header"]["session"]
+        except queue.Empty:
+            return
+        if self.kernel_session not in (None, session):
+            # Restarted by its owner. The cells that it was given before are gone.
+            with self.executions_lock:
+                self.pending_executions = {
+                    msg_id: info for msg_id, info in self.pending_executions.items()
+                    if not info.get("sent_before_loss")
+                }
+            self.pending_input_requests.clear()
+            self.send_message({"type": "restarted"})
+        self.kernel_session = session
 
     def _start_iopub_listener(self):
         """Start a thread to listen for iopub messages."""
@@ -256,6 +298,8 @@ class KernelBridge:
         content = msg.get("content", {})
         parent_header = msg.get("parent_header", {})
         msg_id = parent_header.get("msg_id", "")
+        if msg_id and msg_id == self.identity_request:
+            return  # Its "idle" says nothing about the cells.
 
         # Find the cell this message belongs to
         with self.executions_lock:
@@ -597,7 +641,10 @@ class KernelBridge:
     def _is_running_a_cell(self) -> bool:
         """Whether the kernel has started a cell of ours and not finished it."""
         with self.executions_lock:
-            return any("started_at" in info for info in self.pending_executions.values())
+            return any(
+                "started_at" in info and "sent_before_loss" not in info
+                for info in self.pending_executions.values()
+            )
 
     def inspect(self, code: str, cursor_pos: int, detail_level: int = 0, request_id: Optional[str] = None):
         """Request variable/object inspection using Jupyter's inspect_request protocol."""

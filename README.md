@@ -497,6 +497,7 @@ For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
 The kernel's process ended, for example because memory ran out or a library crashed. Its variables are gone, but the outputs stay.
 `:NotebookKernelStart` starts a new kernel. `:NotebookKernelRestart` does too, and clears the outputs.
+A kernel attached with `:NotebookKernelConnect` may be out of reach for 10 seconds before the notebook gives it up.
 
 **`input()` appears stuck**
 
