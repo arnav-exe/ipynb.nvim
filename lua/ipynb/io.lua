@@ -817,6 +817,9 @@ function M.save_notebook(buf, path)
 
   -- Mark buffer as saved
   vim.bo[buf].modified = false
+  if state.edit_state then
+    vim.bo[state.edit_state.buf].modified = false
+  end
   for _, cell in ipairs(state.cells) do
     cell.outputs_unsaved = nil
   end

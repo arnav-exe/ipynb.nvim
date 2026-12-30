@@ -611,9 +611,19 @@ function M.refresh_cell_type(state)
   setup_cell(state)
 end
 
+---`:x`, `ZZ` and `:up` only write a modified buffer. In a cell that is the cell's buffer, but new outputs and
+---changes in other cells mark only the notebook's buffer.
+---@param state NotebookState
+local function sync_modified(state)
+  local buf = state.edit_state.buf
+  if vim.bo[state.facade_buf].modified and not vim.bo[buf].modified then
+    vim.bo[buf].modified = true
+  end
+end
+
 ---Open edit float for current cell
 ---@param state NotebookState
----@param mode string|nil "append" to position cursor at end
+---@param mode "i"|"I"|"a"|"A"|"o"|"O"|nil Key to press in the cell (default: stay in Normal mode)
 function M.open(state, mode)
   local cells_mod = require('ipynb.cells')
   local config = require('ipynb.config').get()
@@ -691,6 +701,7 @@ function M.open(state, mode)
     last_changedtick = vim.api.nvim_buf_get_changedtick(buf),  -- Track for spurious TextChangedI detection
   }
   refresh_edit_window(state, 'parent_cursor')
+  sync_modified(state)
 
   -- Re-render visuals to show active border (must be after edit_state is set)
   local visuals = require('ipynb.visuals')
@@ -827,6 +838,15 @@ function M.setup_sync(state, buf)
     callback = function(ev)
       if state.edit_state and state.edit_state.buf == buf then
         M.sync_edit(state, ev.event == 'TextChangedI')
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd('SafeState', {
+    group = group,
+    buffer = buf,
+    callback = function()
+      if state.edit_state and state.edit_state.buf == buf and vim.api.nvim_buf_is_valid(state.facade_buf) then
+        sync_modified(state)
       end
     end,
   })
