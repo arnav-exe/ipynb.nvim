@@ -735,6 +735,23 @@ h.run_test('rows_of_a_result_line_up', function()
   h.assert_eq(copied, table.concat(frame), 'Only the result itself should be copied')
 end)
 
+h.run_test('output_of_a_notebook_that_was_closed_is_not_drawn_in_the_next_one', function()
+  local state = open_with_outputs({ 'A' })
+  local deliver = connect(state)
+  deliver('cell-1', stream('stdout', '1'))
+  vim.wait(0)
+  deliver('cell-1', stream('stdout', '2')) -- waits for the next drawing
+  vim.wait(0)
+  vim.cmd('bdelete! | edit ' .. vim.fn.fnameescape(state.source_path))
+  vim.wait(150)
+
+  local reopened = h.get_state()
+  h.assert_eq(reopened.facade_buf, state.facade_buf, 'Neovim should use the same buffer again')
+  h.assert_eq(drawn(reopened), 'A')
+  h.feedkeys('\\kc')
+  h.assert_eq(drawn(reopened), '', 'Clearing the cell should leave nothing')
+end)
+
 ---Number of screen rows that show a row of the long output
 local function visible_rows()
   vim.cmd('redraw')

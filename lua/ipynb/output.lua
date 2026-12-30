@@ -368,6 +368,9 @@ local DRAW_INTERVAL_MS = 50
 ---@param state NotebookState
 ---@param cell_id string
 function M.render_new_output(state, cell_id)
+  -- Closed in the meantime. Its buffer can belong to the same notebook, opened again.
+  if require('ipynb.state').get(state.facade_buf) ~= state then return end
+
   state.output_draws = state.output_draws or {}
   local draws = state.output_draws
   if draws[cell_id] then
