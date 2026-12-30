@@ -206,6 +206,14 @@ local function wrap_client(client, shadow_buf)
           else
             result = uri_mod.rewrite_result_uris(result, state, method)
           end
+          if ctx.is_edit_buf and method == 'textDocument/prepareRename' and result then
+            -- The caller reads the symbol from the cell buffer.
+            local range = result.range or result
+            if range.start then
+              range.start.line = range.start.line - ctx.line_offset
+              range['end'].line = range['end'].line - ctx.line_offset
+            end
+          end
           if hctx and not preserve_shadow_handler_context(method) then
             hctx = vim.deepcopy(hctx)
             hctx.bufnr = state.facade_buf

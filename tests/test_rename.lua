@@ -400,5 +400,38 @@ h.run_test('rename_changes_nothing_if_an_edit_is_outside_the_code', function()
   h.assert_eq(vim.fn.bufnr(helper), -1, 'The other file should not change either')
 end)
 
+--------------------------------------------------------------------------------
+-- Rename in Cell mode
+--------------------------------------------------------------------------------
+h.run_test('rename_from_the_cell_editor', function()
+  new_server()
+  local state = open(BASIC)
+  -- Leaves a hidden editor for cell 2, which has to show the new name later.
+  h.enter_cell(2)
+  h.exit_cell()
+  h.enter_cell(4)
+  h.feedkeys('j0f,w')
+  h.assert_eq(rename('amount'), 'value', 'The prompt should offer the name under the cursor')
+  h.assert_eq(messages[1].text, 'Renamed 4 occurrences')
+  assert_notebook(state, RENAMED)
+  h.assert_eq(h.get_edit_buffer_content(), RENAMED[4], 'The open editor should show the new name')
+
+  h.undo()
+  h.assert_eq(h.get_edit_buffer_content(), BASIC[4])
+  assert_notebook(state, BASIC)
+  h.redo()
+  h.assert_eq(h.get_edit_buffer_content(), RENAMED[4])
+
+  -- Typing goes on in the right place.
+  h.append_line_to_edit('print(amount)')
+  local expected = { RENAMED[1], RENAMED[2], RENAMED[3], RENAMED[4] .. '\nprint(amount)' }
+  h.exit_cell()
+  assert_notebook(state, expected)
+  h.enter_cell(2)
+  h.assert_eq(h.get_edit_buffer_content(), RENAMED[2])
+  h.exit_cell()
+  h.assert_true(vim.deep_equal(saved_sources(state), expected), 'Saved cells')
+end)
+
 local success = h.summary()
 vim.cmd(success and 'qa!' or 'cq!')
