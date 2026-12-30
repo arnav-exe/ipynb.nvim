@@ -69,8 +69,9 @@ end
 
 ---Setup buffer-local commands for a notebook
 ---@param state NotebookState
-function M.setup_buffer(state)
-  local buf = state.facade_buf
+---@param buf number|nil Buffer of a cell being edited (default: the notebook)
+function M.setup_buffer(state, buf)
+  buf = buf or state.facade_buf
   local facade = require('ipynb.facade')
   local keymaps = require('ipynb.keymaps')
   local kernel = require('ipynb.kernel')
@@ -80,103 +81,111 @@ function M.setup_buffer(state)
   local picker = require('ipynb.picker')
   local lsp = require('ipynb.lsp')
   local io_mod = require('ipynb.io')
+  local edit = require('ipynb.edit')
 
-  -- Helper to get current cell index
-  local function get_current_cell_idx()
-    local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1
-    local cell_idx = cells.get_cell_at_line(state, cursor_line)
-    return cell_idx
+  local function create_command(name, callback, opts)
+    vim.api.nvim_buf_create_user_command(buf, name, function(args)
+      -- A cell's buffer can still be shown somewhere after the cell was left
+      if buf ~= state.facade_buf and not (state.edit_state and state.edit_state.buf == buf) then
+        vim.notify('This cell is not being edited. Run the command in the notebook', vim.log.levels.WARN)
+        return
+      end
+      -- The notebook does not have a change made by the same command line yet (:s/a/b/ | Notebook...)
+      edit.sync_edit(state)
+      callback(args)
+    end, opts)
   end
 
   -- Save
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookSave', function()
-    io_mod.save_notebook(buf, nil)
+  create_command('NotebookSave', function()
+    io_mod.save_notebook(state.facade_buf, nil)
+    vim.bo[buf].modified = false
   end, { desc = 'Save notebook' })
 
   -- Cell insertion
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookInsertCellBelow', function()
+  create_command('NotebookInsertCellBelow', function()
     keymaps.add_cell_below(state)
   end, { desc = 'Insert cell below current' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookInsertCellAbove', function()
+  create_command('NotebookInsertCellAbove', function()
     keymaps.add_cell_above(state)
   end, { desc = 'Insert cell above current' })
 
   -- Cell deletion (uses facade.delete_cell directly)
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookDeleteCell', function()
+  create_command('NotebookDeleteCell', function()
     if #state.cells <= 1 then
       vim.notify('Cannot delete the only cell', vim.log.levels.WARN)
       return
     end
-    local cell_idx = get_current_cell_idx()
+    keymaps.leave_cell(state)
+    local cell_idx = cells.get_current_cell(state)
     if cell_idx then
       facade.delete_cell(state, cell_idx)
     end
   end, { desc = 'Delete current cell' })
 
   -- Cell type changes
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookMakeCode', function()
+  create_command('NotebookMakeCode', function()
     keymaps.set_cell_type(state, 'code')
   end, { desc = 'Make cell code type' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookMakeMarkdown', function()
+  create_command('NotebookMakeMarkdown', function()
     keymaps.set_cell_type(state, 'markdown')
   end, { desc = 'Make cell markdown type' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookMakeRaw', function()
+  create_command('NotebookMakeRaw', function()
     keymaps.set_cell_type(state, 'raw')
   end, { desc = 'Make cell raw type' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookToggleCellType', function()
-    local cell_idx = get_current_cell_idx()
-    if cell_idx then
-      local cell = state.cells[cell_idx]
+  create_command('NotebookToggleCellType', function()
+    local _, cell = cells.get_current_cell(state)
+    if cell then
       local new_type = cell.type == 'code' and 'markdown' or 'code'
       keymaps.set_cell_type(state, new_type)
     end
   end, { desc = 'Toggle cell type (code/markdown)' })
 
   -- Cell movement
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookMoveCellUp', function()
+  create_command('NotebookMoveCellUp', function()
     keymaps.move_cell(state, -1)
   end, { desc = 'Move cell up' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookMoveCellDown', function()
+  create_command('NotebookMoveCellDown', function()
     keymaps.move_cell(state, 1)
   end, { desc = 'Move cell down' })
 
   -- Cell cut/paste
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookCutCell', function()
+  create_command('NotebookCutCell', function()
     keymaps.cut_cell(state)
   end, { desc = 'Cut cell to register' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookPasteCellBelow', function()
+  create_command('NotebookPasteCellBelow', function()
     keymaps.paste_cell(state, 'below')
   end, { desc = 'Paste cell below' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookPasteCellAbove', function()
+  create_command('NotebookPasteCellAbove', function()
     keymaps.paste_cell(state, 'above')
   end, { desc = 'Paste cell above' })
 
   -- Execution
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookExecuteCell', function()
+  create_command('NotebookExecuteCell', function()
     keymaps.execute_cell(state)
   end, { desc = 'Execute current cell' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookExecuteAndNext', function()
+  create_command('NotebookExecuteAndNext', function()
     keymaps.execute_and_next(state)
   end, { desc = 'Execute cell and move to next' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookExecuteAllBelow', function()
+  create_command('NotebookExecuteAllBelow', function()
     keymaps.execute_all_below(state)
   end, { desc = 'Execute all cells from current to end' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookExecuteAll', function()
+  create_command('NotebookExecuteAll', function()
     kernel.execute_all_below(state, 1)
   end, { desc = 'Execute all code cells in the notebook' })
 
   -- Kernel commands
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookKernelStart', function(opts)
+  create_command('NotebookKernelStart', function(opts)
     local python_path = opts.args ~= '' and opts.args or nil
     kernel.connect(state, { python_path = python_path })
   end, {
@@ -185,7 +194,7 @@ function M.setup_buffer(state)
     complete = 'file',
   })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookKernelConnect', function(opts)
+  create_command('NotebookKernelConnect', function(opts)
     if opts.args == '' then
       vim.notify('Connection file required', vim.log.levels.ERROR)
       return
@@ -197,19 +206,19 @@ function M.setup_buffer(state)
     complete = 'file',
   })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookKernelInterrupt', function()
+  create_command('NotebookKernelInterrupt', function()
     kernel.interrupt(state)
   end, { desc = 'Interrupt kernel execution' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookKernelRestart', function()
+  create_command('NotebookKernelRestart', function()
     kernel.restart(state, true)
   end, { desc = 'Restart kernel (clears outputs)' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookKernelShutdown', function()
+  create_command('NotebookKernelShutdown', function()
     kernel.shutdown(state)
   end, { desc = 'Shutdown kernel' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookKernelStatus', function()
+  create_command('NotebookKernelStatus', function()
     local lines = { 'Kernel Status:', '' }
     for _, line in ipairs(format_kernel_info(state)) do
       table.insert(lines, '  ' .. line)
@@ -217,7 +226,7 @@ function M.setup_buffer(state)
     vim.notify(table.concat(lines, '\n'), vim.log.levels.INFO)
   end, { desc = 'Show kernel status' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookSetKernel', function(opts)
+  create_command('NotebookSetKernel', function(opts)
     if opts.args == '' then
       vim.notify('Kernel name required (e.g., python3, conda-ml)', vim.log.levels.ERROR)
       return
@@ -229,22 +238,21 @@ function M.setup_buffer(state)
   })
 
   -- Output commands
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookOutput', function()
+  create_command('NotebookOutput', function()
     output.open_output_float(state)
   end, { desc = 'Open cell output in floating buffer' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookClearOutput', function()
+  create_command('NotebookClearOutput', function()
     keymaps.clear_output(state)
   end, { desc = 'Clear current cell output' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookClearAllOutputs', function()
+  create_command('NotebookClearAllOutputs', function()
     keymaps.clear_all_outputs(state)
   end, { desc = 'Clear all outputs' })
 
   -- Info command
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookInfo', function()
-    local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1
-    local cell_idx, cell = cells.get_cell_at_line(state, cursor_line)
+  create_command('NotebookInfo', function()
+    local cell_idx, cell = cells.get_current_cell(state)
 
     local info = {
       'Notebook: ' .. state.source_path,
@@ -277,49 +285,55 @@ function M.setup_buffer(state)
   end, { desc = 'Show notebook info' })
 
   -- Folding commands
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookFoldCell', function()
+  create_command('NotebookFoldCell', function()
+    keymaps.leave_cell(state)
     folding.toggle_cell_fold(state)
   end, { desc = 'Toggle fold for current cell' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookFoldAll', function()
+  create_command('NotebookFoldAll', function()
+    keymaps.leave_cell(state)
     folding.fold_all_cells(state, 'close')
   end, { desc = 'Fold all cells' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookUnfoldAll', function()
+  create_command('NotebookUnfoldAll', function()
+    keymaps.leave_cell(state)
     folding.fold_all_cells(state, 'open')
   end, { desc = 'Unfold all cells' })
 
   -- Picker command
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookJumpToCell', function()
+  create_command('NotebookJumpToCell', function()
+    keymaps.leave_cell(state)
     picker.jump_to_cell()
   end, { desc = 'Jump to cell (picker)' })
 
   -- Inspector commands
   local inspector = require('ipynb.inspector')
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookInspect', function()
+  create_command('NotebookInspect', function()
     inspector.show_variable_at_cursor(state)
   end, { desc = 'Inspect variable at cursor' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookInspectCell', function()
+  create_command('NotebookInspectCell', function()
     inspector.show_cell_variables(state)
   end, { desc = 'Show all variables in cell' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookToggleAutoHover', function()
+  create_command('NotebookToggleAutoHover', function()
     inspector.toggle_auto_hover()
   end, { desc = 'Toggle auto-hover on CursorHold' })
 
   -- Formatting commands
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookFormatCell', function()
+  create_command('NotebookFormatCell', function()
     lsp.format_current_cell(state)
   end, { desc = 'Format current cell' })
 
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookFormatAll', function()
+  create_command('NotebookFormatAll', function()
+    -- Formatting the cells above would move the one being edited
+    keymaps.leave_cell(state)
     lsp.format_all_cells(state)
   end, { desc = 'Format all code cells' })
 
   -- Debug command
-  vim.api.nvim_buf_create_user_command(buf, 'NotebookDebug', function()
+  create_command('NotebookDebug', function()
     print('State:', vim.inspect(state))
   end, { desc = 'Debug notebook state' })
 end
@@ -372,7 +386,8 @@ function M.setup()
   -- NotebookListKernels - query jupyter for available kernelspecs
   vim.api.nvim_create_user_command('NotebookListKernels', function()
     -- Use current notebook path if available for Python discovery
-    local state = require('ipynb.state').get()
+    local state_mod = require('ipynb.state')
+    local state = state_mod.get() or state_mod.get_from_edit_buf(vim.api.nvim_get_current_buf())
     local notebook_path = state and state.source_path or nil
 
     kernel.list_kernels(notebook_path, function(kernels, err)

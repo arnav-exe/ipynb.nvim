@@ -483,6 +483,7 @@ function M.open(state, mode)
     M.setup_edit_keymaps(state)
     vim.b[buf].notebook_keymaps_set = state.facade_buf
   end
+  require('ipynb.commands').setup_buffer(state, buf)
 
   -- Fire LspAttach for code cells so user's LSP keymaps (gr, gd, K, etc.) get set up
   -- This is needed because user's keymaps are typically set in LspAttach callbacks,
