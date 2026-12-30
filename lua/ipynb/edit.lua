@@ -661,7 +661,15 @@ function M.open(state, mode)
     vim.api.nvim_win_set_cursor(parent_win, { nearest + 1, 0 })
     geometry = edit_geometry(parent_win, content_start, content_end, config.float.show_line_numbers)
   end
-  if not geometry then return end
+  if not geometry then
+    -- Output drawn above the cursor can push its line out of the window, and Neovim does not always scroll along.
+    vim.cmd('normal! zz')
+    geometry = edit_geometry(parent_win, content_start, content_end, config.float.show_line_numbers)
+  end
+  if not geometry then
+    vim.notify('The window is too small to open the cell', vim.log.levels.WARN)
+    return
+  end
   vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, geometry)
   vim.wo[win].scrolloff = 0
@@ -1400,9 +1408,7 @@ local function edit_adjacent_cell(state, direction, count)
   if target_idx ~= cell_idx then
     M.close(state)
     require('ipynb.cells').jump_to(state, target_idx)
-    vim.schedule(function()
-      M.open(state)
-    end)
+    M.open(state)
   end
 end
 

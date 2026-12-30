@@ -401,9 +401,7 @@ function M.add_cell_above(state)
   -- Move cursor to new cell and enter edit mode
   move_cursor_to_cell(state, new_idx)
 
-  vim.schedule(function()
-    require('ipynb.edit').open(state)
-  end)
+  require('ipynb.edit').open(state)
 end
 
 ---Add a new cell below current
@@ -419,9 +417,7 @@ function M.add_cell_below(state)
   -- Move cursor to new cell and enter edit mode
   move_cursor_to_cell(state, new_idx)
 
-  vim.schedule(function()
-    require('ipynb.edit').open(state)
-  end)
+  require('ipynb.edit').open(state)
 end
 
 ---Set cell type
