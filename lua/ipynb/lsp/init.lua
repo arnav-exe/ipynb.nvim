@@ -39,7 +39,6 @@ M.setup_diagnostics_proxy = diagnostics.setup_diagnostics_proxy
 M.refresh_facade_diagnostics = diagnostics.refresh_facade_diagnostics
 
 -- Re-export completion functions
-M.request = completion.request
 M.setup_completion = completion.setup_completion
 M.setup_edit_diagnostics = completion.setup_edit_diagnostics
 M.detach = completion.detach
