@@ -12,12 +12,15 @@ print(string.rep('=', 60))
 
 h.run_test('large_image_survives_natural_pipe_chunking', function()
   local state = {
+    facade_buf = vim.api.nvim_get_current_buf(),
     cells = {
       { id = 'before', outputs = {} },
       { id = 'image', outputs = {} },
       { id = 'after', outputs = {} },
     },
   }
+  local state_mod = require('ipynb.state')
+  state_mod.register(state) -- output of a closed notebook is not drawn
   local jobstart = vim.fn.jobstart
   local render_outputs = output.render_outputs
   local job_id, exit_code
@@ -86,6 +89,7 @@ h.run_test('large_image_survives_natural_pipe_chunking', function()
     vim.fn.jobwait({ job_id }, 1000)
   end
   output.render_outputs = render_outputs
+  state_mod.notebooks = {}
   assert(ok, err)
 end)
 

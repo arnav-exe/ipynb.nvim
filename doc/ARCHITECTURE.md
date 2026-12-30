@@ -1219,8 +1219,9 @@ function M.render_output(output)
     end
 
   elseif output.output_type == 'execute_result' then
+    -- 'Out: ' in front of the first row, and the same width in front of the others
     local text = output.data['text/plain'] or vim.inspect(output.data)
-    table.insert(lines, {{ 'Out: ' .. text, 'IpynbOutput' }})
+    add_text_plain_lines(lines, text, 'Out: ', 'IpynbOutput')
 
   elseif output.output_type == 'error' then
     table.insert(lines, {{ output.ename .. ': ' .. output.evalue, 'IpynbOutputError' }})
