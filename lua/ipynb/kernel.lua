@@ -468,6 +468,11 @@ function M.start_bridge(state, python_path)
     return false
   end
 
+  if vim.fn.executable(python) ~= 1 then
+    vim.notify("Python is not executable: " .. python .. " (" .. source .. "). Check the path.", vim.log.levels.ERROR)
+    return false
+  end
+
   vim.notify("Using Python: " .. python .. " (" .. source .. ")", vim.log.levels.INFO)
 
   local cmd = { python, bridge_path }
