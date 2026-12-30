@@ -21,7 +21,7 @@ vim.fn.system({ 'cp', '-R', root .. '/lua', root .. '/tree-sitter-ipynb', plugin
 vim.fn.system({ 'cp', root .. '/tests/minimal_init.lua', plugin .. '/tests' })
 vim.uv.fs_symlink(vim.fn.stdpath('data') .. '/lazy', dir .. '/data/' .. appname .. '/lazy')
 
--- Folders to use as PATH: tree-sitter without a compiler, and with one that fails halfway
+-- Folders to use as PATH: tree-sitter without a compiler, or with one that does not make a parser
 local function make_path(name, cc)
   local path = dir .. '/' .. name
   vim.fn.mkdir(path)
@@ -34,6 +34,8 @@ local function make_path(name, cc)
 end
 local no_cc = make_path('no_cc')
 local failing_cc = make_path('failing_cc', { '#!/bin/sh', 'for last; do :; done', 'echo half > "$last"', 'exit 1' })
+-- Like one for another architecture: it succeeds, but Neovim cannot load the result
+local wrong_cc = make_path('wrong_cc', { '#!/bin/sh', 'for last; do :; done', 'echo wrong > "$last"' })
 
 vim.fn.writefile({ "print('parser=' .. tostring((pcall(vim.treesitter.language.inspect, 'ipynb'))))" }, dir .. '/check.lua')
 
@@ -60,6 +62,7 @@ end
 
 ---Put a parser from before the update in both places
 local function put_old_parsers()
+  vim.uv.fs_unlink(installed)
   for _, path in ipairs({ installed, leftover }) do
     assert(vim.uv.fs_copyfile(root .. '/parser/ipynb.so', path))
     assert(vim.uv.fs_utime(path, 1, 1))
@@ -69,6 +72,7 @@ end
 local function assert_installed(is_new)
   h.assert_eq(vim.uv.fs_stat(installed).mtime.sec > 1, is_new, 'New parser installed')
   h.assert_eq(vim.fn.join(vim.fn.readdir(parser_dir)), 'ipynb.so', 'Files next to the parser')
+  h.assert_eq(vim.fn.glob(vim.fs.dirname(parser_dir) .. '/*.so'), '', 'Files that the compilation left')
 end
 
 h.run_test('outdated_parser_is_recompiled', function()
@@ -78,7 +82,7 @@ h.run_test('outdated_parser_is_recompiled', function()
   h.assert_eq(vim.uv.fs_stat(leftover), nil, 'Old build of nvim-treesitter')
 end)
 
-for name, path in pairs({ no_compiler = no_cc, failing_compiler = failing_cc }) do
+for name, path in pairs({ no_compiler = no_cc, failing_compiler = failing_cc, wrong_compiler = wrong_cc }) do
   h.run_test('outdated_parser_stays_with_' .. name, function()
     put_old_parsers()
     for _ = 1, 2 do
@@ -89,6 +93,16 @@ for name, path in pairs({ no_compiler = no_cc, failing_compiler = failing_cc }) 
     assert_installed(true)
   end)
 end
+
+h.run_test('parser_that_links_to_the_old_build_survives', function()
+  put_old_parsers()
+  assert(vim.uv.fs_unlink(installed))
+  assert(vim.uv.fs_symlink(leftover, installed))
+  assert_started(start(no_cc), true)
+  assert_installed(false)
+  assert_started(start(), false)
+  assert_installed(true)
+end)
 
 h.run_test('instances_starting_together_recompile_safely', function()
   for _, path in ipairs({ vim.env.PATH, failing_cc }) do
