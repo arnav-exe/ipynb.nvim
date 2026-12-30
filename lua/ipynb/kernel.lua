@@ -15,6 +15,7 @@ local M = {}
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
 ---@field waiting_stream table|nil Last message with stream text, until it is added to its cell
+---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
 
 ---Create a new kernel state for a notebook
 ---@return KernelState
@@ -291,6 +292,15 @@ local function handle_message(state, msg)
     return
   end
 
+  -- The bridge restarts the kernel before it runs another cell, so until then this is about a run
+  -- from before the restart, and would come back in a cleared cell.
+  if kernel.restarting then
+    if msg_type == "output" or msg_type == "execute_input" then
+      return
+    end
+    msg.duration_ms = nil
+  end
+
   if msg_type == "ready" then
     vim.schedule(function()
       vim.notify("Kernel bridge ready", vim.log.levels.INFO)
@@ -385,6 +395,7 @@ local function handle_message(state, msg)
     end)
 
   elseif msg_type == "restarted" then
+    kernel.restarting = nil
     reset_execution(state)
     close_input_prompt(state)
     vim.schedule(function()
@@ -397,6 +408,7 @@ local function handle_message(state, msg)
     close_input_prompt(state)
 
   elseif msg_type == "error" then
+    kernel.restarting = nil
     local text = "Kernel error: " .. (msg.error or "Unknown error")
     if kernel.starting then
       text = start_error(kernel.python_path, msg.error or "Unknown error")
@@ -596,6 +608,7 @@ function M.start_bridge(state, python_path)
 
   state.kernel.job_id = job_id
   state.kernel.python_path = python
+  state.kernel.restarting = nil
   return true
 end
 
@@ -809,6 +822,7 @@ function M.restart(state, clear_outputs)
   end
   if state.kernel and state.kernel.job_id then
     if clear_outputs then
+      state.kernel.restarting = state.kernel.connected
       require("ipynb.output").clear_all_outputs(state)
       for _, cell in ipairs(state.cells) do
         if type(cell.execution_count) == "number" then
