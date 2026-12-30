@@ -495,7 +495,7 @@ For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
 **`input()` appears stuck**
 
-The kernel is waiting for stdin. Enter text in the floating prompt and press `<CR>`.
+The kernel is waiting for stdin. Enter text in the floating prompt and press `<CR>`. An answer is one line: pasted lines are joined with spaces.
 If you are typing something else when the cell asks, the prompt waits until you pause in Normal mode, and a line at the top right says that a cell is waiting.
 Wait for the prompt before you type a password. Keys pressed before it opens go to the notebook, so the password can end up in a cell and in the saved file.
 Press `<Esc>` / `<C-c>` to cancel (the plugin interrupts the kernel).

@@ -258,6 +258,14 @@ local function open_prompt(state, prompt_state, request, on_submit, on_cancel)
 
   local done = false
 
+  ---The program gets one line. A paste can have more: they become one, with a space for each line
+  ---break, but not for those at the end, because a copied line often has one.
+  ---@return string
+  local function one_line()
+    local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    return (text:gsub("\n+$", ""):gsub("\n", " "))
+  end
+
   local function finish_cancel()
     if done then
       return
@@ -276,7 +284,7 @@ local function open_prompt(state, prompt_state, request, on_submit, on_cancel)
     done = true
     local line = ""
     if vim.api.nvim_buf_is_valid(buf) then
-      line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+      line = one_line()
     end
     close_state_prompt(state)
     on_submit(line)
@@ -292,6 +300,20 @@ local function open_prompt(state, prompt_state, request, on_submit, on_cancel)
       -- close_state_prompt() closes the window too, and that is not a cancel.
       if tonumber(ev.match) == win and state._input_state == prompt_state then
         finish_cancel()
+      end
+    end,
+  })
+
+  -- The prompt is one row high, so show the line that will be sent.
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    group = group,
+    buffer = buf,
+    callback = function()
+      if vim.api.nvim_buf_line_count(buf) > 1 then
+        local cursor = vim.api.nvim_win_get_cursor(win)
+        local col = vim.api.nvim_buf_get_offset(buf, cursor[1] - 1) + cursor[2]
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { one_line() })
+        vim.api.nvim_win_set_cursor(win, { 1, col })
       end
     end,
   })
