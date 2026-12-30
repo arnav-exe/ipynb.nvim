@@ -58,14 +58,11 @@ local function next_placement_id()
 	return placement_id_counter
 end
 
----Generate placeholder grid lines for an image
+---Set the highlight group that tells the terminal which image to draw
 ---@param img_id number The snacks Image ID
 ---@param placement_id number The placement ID
----@param width number Width in terminal cells
----@param height number Height in terminal cells
----@return string[] lines Array of placeholder strings (one per row)
 ---@return string hl_group The highlight group name to use
-local function generate_placeholder_grid(img_id, placement_id, width, height)
+local function set_highlight(img_id, placement_id)
 	-- Create highlight group with image/placement IDs encoded in colors
 	local hl_group = "IpynbImage" .. placement_id
 	vim.api.nvim_set_hl(0, hl_group, {
@@ -74,6 +71,32 @@ local function generate_placeholder_grid(img_id, placement_id, width, height)
 		bg = "none",
 		nocombine = true,
 	})
+	return hl_group
+end
+
+-- A color scheme starts with `:highlight clear`, which removes the ids
+vim.api.nvim_create_autocmd("ColorScheme", {
+	group = vim.api.nvim_create_augroup("IpynbImages", { clear = true }),
+	callback = function()
+		for _, state in pairs(require("ipynb.state").notebooks) do
+			for _, entries in pairs(state.images) do
+				for _, entry in ipairs(entries) do
+					set_highlight(entry.img.id, entry.placement_id)
+				end
+			end
+		end
+	end,
+})
+
+---Generate placeholder grid lines for an image
+---@param img_id number The snacks Image ID
+---@param placement_id number The placement ID
+---@param width number Width in terminal cells
+---@param height number Height in terminal cells
+---@return string[] lines Array of placeholder strings (one per row)
+---@return string hl_group The highlight group name to use
+local function generate_placeholder_grid(img_id, placement_id, width, height)
+	local hl_group = set_highlight(img_id, placement_id)
 
 	local lines = {}
 	local max_pos = #diacritics

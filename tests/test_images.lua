@@ -1,0 +1,91 @@
+-- Tests for figures: the size they are drawn at, and the ids that link them to their images
+
+local h = require('tests.helpers')
+
+print('=' .. string.rep('=', 59))
+print('Running figure tests')
+print('=' .. string.rep('=', 59))
+
+-- Stand-in for the parts of snacks.nvim that talk to the terminal and load images.
+-- A cell on screen is 10x20 pixels.
+local requests, loads, sizes = {}, 0, {}
+package.loaded.snacks = { image = {
+  placement = {},
+  terminal = {
+    env = function() return { placeholders = true } end,
+    size = function() return { cell_width = 10, cell_height = 20 } end,
+    request = function(request) table.insert(requests, request) end,
+  },
+  image = { new = function(path)
+    loads = loads + 1
+    local width, height = unpack(sizes[vim.fn.readfile(path)[1]])
+    return {
+      id = 1000 + width, info = { size = { width = width, height = height } },
+      failed = function() return false end, ready = function() return true end,
+    }
+  end },
+} }
+
+local function text(s)
+  return { output_type = 'stream', name = 'stdout', text = s }
+end
+
+---@param columns number Width on screen
+---@param rows number Height on screen
+local function figure(columns, rows)
+  local content = columns .. 'x' .. rows
+  sizes[content] = { columns * 10, rows * 20 }
+  return {
+    output_type = 'display_data',
+    metadata = vim.empty_dict(),
+    data = { ['image/png'] = vim.base64.encode(content) },
+  }
+end
+
+---Open a notebook with one code cell for each given list of outputs, in the only window
+local function open_with_outputs(outputs)
+  vim.cmd('silent! tabonly | silent! only')
+  local cells = {}
+  for i, cell_outputs in ipairs(outputs) do
+    cells[i] = {
+      cell_type = 'code', id = 'cell-' .. i, metadata = vim.empty_dict(), execution_count = i,
+      source = 'x = ' .. i, outputs = cell_outputs,
+    }
+  end
+  local path = vim.fn.tempname() .. '.ipynb'
+  local notebook = { cells = cells, metadata = vim.empty_dict(), nbformat = 4, nbformat_minor = 5 }
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  local state = h.open_notebook_path(path)
+  requests, loads = {}, 0
+  return state
+end
+
+---The highlight group, and the image and placement id in its colors, of all figures
+local function ids(state)
+  local result = {}
+  for _, cell in ipairs(state.cells) do
+    for _, entry in ipairs(state.images[cell.id] or {}) do
+      local group = 'IpynbImage' .. entry.placement_id
+      local hl = vim.api.nvim_get_hl(0, { name = group })
+      table.insert(result, ('%s %s %s'):format(group, hl.fg, hl.sp))
+    end
+  end
+  return table.concat(result, ', ')
+end
+
+h.run_test('figures_keep_their_ids_when_the_color_scheme_changes', function()
+  local state = open_with_outputs({ { text('A'), figure(20, 5), figure(30, 6) }, { figure(20, 5) } })
+  local before = ids(state)
+  h.assert_true(before:match('^IpynbImage(%d+) 1200 %1, IpynbImage(%d+) 1300 %2, IpynbImage(%d+) 1200 %3$') ~= nil, before)
+  for _, command in ipairs({ 'colorscheme habamax', 'set background=light', 'colorscheme default' }) do
+    vim.cmd(command)
+    h.assert_eq(ids(state), before, 'After :' .. command)
+  end
+end)
+
+local success = h.summary()
+if success then
+  vim.cmd('qa!')
+else
+  vim.cmd('cquit 1')
+end
