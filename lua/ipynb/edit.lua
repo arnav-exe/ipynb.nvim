@@ -546,6 +546,8 @@ end
 -- TextChanged events can still be pending when focus moves or the float
 -- closes. Share the write path so the final change reaches all three copies.
 local function sync_pending_edit(state, edit)
+  -- `:q!` unloads the buffer, which then reads as empty. That is not an edit.
+  if not vim.api.nvim_buf_is_loaded(edit.buf) then return false end
   local tick = vim.api.nvim_buf_get_changedtick(edit.buf)
   if tick == edit.last_changedtick then return false end
 
@@ -601,7 +603,7 @@ end
 ---Setup real-time sync from edit buffer to facade and shadow.
 function M.setup_sync(state, buf)
   local group = vim.api.nvim_create_augroup('NotebookSync_' .. buf, { clear = true })
-  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'InsertLeave' }, {
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'InsertLeave', 'QuitPre' }, {
     group = group,
     buffer = buf,
     callback = function(ev)
