@@ -114,7 +114,7 @@ local function start(file)
 
   local cmd = { vim.v.progpath, '--headless', '-u', tests_dir .. '/minimal_init.lua', '-l', tests_dir .. '/' .. file }
   if vim.endswith(file, '.py') then
-    cmd = { venv_bin .. '/python', tests_dir .. '/' .. file }
+    cmd = { venv_bin .. '/python', '-u', tests_dir .. '/' .. file } -- -u: a stopped test leaves its log
   end
   local out = assert(uv.fs_open(job.log, 'w', 420))
   job.handle = assert(uv.spawn(cmd[1], {
