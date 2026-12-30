@@ -1,18 +1,19 @@
 -- One `u` must take back one thing that the user did, in whatever order things were done and from
 -- whichever mode. Neovim ends the undo steps of the current buffer only, and in Cell mode that is not
--- the notebook.
+-- the notebook. And what the user types while the language server is working must never be overwritten.
 -- Run with: nvim --headless -u tests/minimal_init.lua -l tests/test_undo_steps.lua
 
 local h = require('tests.helpers')
 
--- Runs in the other Neovim (see below): a small language server that renames a word everywhere, puts
--- spaces around `=` and sorts imports.
+-- Runs in the other Neovim (see below): a small language server that renames a word everywhere, sorts
+-- imports, and when formatting puts spaces around `=` and a line break after `;`.
 local SETUP = [==[
 vim.lsp.enable({ 'basedpyright', 'pyright', 'ruff' }, false)
 local docs = {}
 local held, holding = {}, false -- answers of the server that a test has not let through yet
 _G.on_the_way = 0
 function _G.hold_answers() holding = true end
+function _G.waiting() return #held end
 function _G.release_answer()
   local answer = table.remove(held, 1)
   _G.on_the_way = on_the_way + 1
@@ -54,7 +55,7 @@ end
 replies['textDocument/rangeFormatting'] = function(params)
   local range = params.range
   return edits(params.textDocument.uri, function(text)
-    return (text:gsub('%s*=%s*', ' = '))
+    return (text:gsub('%s*=%s*', ' = '):gsub(';', '\n'))
   end, range.start.line, range['end'].line)
 end
 replies['textDocument/codeAction'] = function(params)
@@ -92,10 +93,17 @@ vim.lsp.config('ruff', { filetypes = { 'python' }, root_dir = '/', cmd = functio
   }
 end })
 vim.lsp.enable('ruff')
-vim.notify = function(message, level)
-  if level and level >= vim.log.levels.WARN then error(message) end
-end
+_G.messages = {}
+vim.notify = function(message) table.insert(messages, message) end
 vim.keymap.set('n', '<F2>', function() vim.lsp.buf.rename('new_' .. vim.uv.hrtime()) end)
+-- As a formatting plugin does it
+vim.keymap.set('n', '<F3>', function()
+  local row = vim.fn.line('.')
+  vim.lsp.get_clients({ bufnr = 0 })[1]:request('textDocument/rangeFormatting', {
+    textDocument = vim.lsp.util.make_text_document_params(0),
+    range = { start = { line = row - 1, character = 0 }, ['end'] = { line = row, character = 0 } },
+  }, function() end, vim.api.nvim_get_current_buf())
+end)
 vim.keymap.set('n', '<F4>', function()
   vim.lsp.buf.code_action({ context = { only = { 'source.organizeImports' } }, apply = true })
 end)
@@ -219,6 +227,7 @@ local function check(press, remote, start, steps, undo_in)
     -- Converting a cell to the type that it has does nothing, so there is nothing to undo
     if state ~= states[#states] then table.insert(states, state) end
   end
+  h.assert_eq(remote('return table.concat(messages, "\\n")'):find('ailed'), nil, 'Message of a failure')
   go_to(undo_in)
   local trail = table.concat(names, ', ') .. ', undo in ' .. undo_in
   local function repeat_key(key, from, to, by)
@@ -291,6 +300,149 @@ h.run_test('converting_in_the_middle_of_typing_is_its_own_step', function()
       h.assert_true(states[i] ~= states[i + 1], 'nothing happened in step ' .. i)
       h.assert_eq(press('u'), states[i], 'state ' .. i)
     end
+  end)
+end)
+
+h.run_test('formatting_in_the_middle_of_typing_is_its_own_step', function()
+  in_another_nvim(function(press, remote)
+    press((':%d<CR>'):format(STARTS.code))
+    remote('hold_answers()')
+    press(':NotebookFormatAll<CR>')
+    local states = { press(':lua release_answer()<CR>') }
+    press('<CR>')
+    table.insert(states, press('Goone'))
+    remote('release_answer()')
+    table.insert(states, press(''))
+    table.insert(states, press('two'))
+    press('<Esc>')
+    for i = 3, 1, -1 do
+      h.assert_true(states[i] ~= states[i + 1], 'nothing happened in step ' .. i)
+      h.assert_eq(press('u'), states[i], 'state ' .. i)
+    end
+  end)
+end)
+
+--------------------------------------------------------------------------------
+-- Changes while the language server is working
+--------------------------------------------------------------------------------
+local REQUESTS = {
+  { name = 'format', keys = ':NotebookFormatCell<CR>', says = 'Not formatted: the cell changed in the meantime' },
+  { name = 'format all', keys = ':NotebookFormatAll<CR>', says = 'Not formatted: the cell changed in the meantime' },
+  { name = 'format a line', keys = '<F3>', says = 'Not formatted: the cell changed in the meantime' },
+  { name = 'rename', keys = 'gg0<F2>', notebook = '<F2>', says = 'Nothing was renamed: the notebook changed in the meantime' },
+  { name = 'organize imports', keys = '<F4>', says = 'The notebook changed; run the action again' },
+}
+-- Lines above the edited ones, more text in them, and leaving Insert mode only later
+local EDITS = { 'ggOtyped=1<Esc>', 'gg0ityped<Esc>', 'gg0ityped', 'ggdd' }
+
+for _, request in ipairs(REQUESTS) do
+  h.run_test('text_typed_during_a_request_is_kept: ' .. request.name, function()
+    in_another_nvim(function(press, remote)
+      remote('hold_answers()')
+      local function ask(mode)
+        press((':silent edit!<CR>:%d<CR>'):format(STARTS.code))
+        if mode == 'cell' then press('<CR>') end
+        press('0')
+        remote('messages = {}')
+        local before = press(mode == 'notebook' and request.notebook or request.keys)
+        h.assert_true(remote('return waiting()') > 0, 'the server should have been asked in ' .. mode)
+        return before
+      end
+      local function answer()
+        while remote('return waiting()') > 0 do
+          remote('release_answer()')
+          press('')
+        end
+        return remote('return snapshot()')
+      end
+      for _, mode in ipairs({ 'cell', 'notebook' }) do
+        h.assert_true(ask(mode) ~= answer(), 'without typing, the answer should be used in ' .. mode)
+        if mode == 'cell' then press('<Esc>') end
+        for _, keys in ipairs(EDITS) do
+          local when = keys .. ', asked in ' .. mode
+          ask(mode)
+          if remote("return vim.bo.filetype == 'ipynb'") then press('<CR>') end
+          local typed = press(keys)
+          local after = answer()
+          press('<Esc>')
+          local said = remote('return table.concat(messages, "\\n")')
+          h.assert_true(said:find(request.says, 1, true) ~= nil, when .. ', but it said: ' .. said)
+          if request.name == 'format all' then
+            local function second(text) return text:sub(text:find('"second"', 1, true), text:find('"third"', 1, true)) end
+            typed, after = second(typed), second(after)
+          end
+          h.assert_eq(after, typed, when)
+          if remote("return vim.bo.filetype ~= 'ipynb'") then press('<Esc>') end
+        end
+      end
+    end)
+  end)
+end
+
+-- Neovim fires no TextChangedI while its completion menu is open
+h.run_test('text_from_the_completion_menu_is_kept', function()
+  in_another_nvim(function(press, remote)
+    remote('hold_answers()')
+    for _, keys in ipairs({ ':NotebookFormatCell<CR>', 'gg0<F2>' }) do
+      press((':silent edit!<CR>:%d<CR><CR>'):format(STARTS.code))
+      press(keys)
+      remote("vim.api.nvim_input('Goword_one<CR>word_two<CR>wor<C-p>')")
+      h.assert_true(vim.wait(1000, function() return remote('return vim.fn.pumvisible()') == 1 end), 'the menu should open')
+      remote('release_answer()')
+      local after = press('<Esc>')
+      h.assert_true(after:find('value=1\\nimport b\\nimport a\\nword_one\\nword_two\\nword_two', 1, true) ~= nil, after)
+      press('<Esc>')
+    end
+  end)
+end)
+
+h.run_test('cell_added_while_all_cells_are_formatted', function()
+  in_another_nvim(function(press, remote)
+    press(':2<CR>')
+    remote('hold_answers()')
+    press(':NotebookFormatAll<CR>')
+    press('\\ka<Esc>')
+    while remote('return waiting()') > 0 do press(':lua release_answer()<CR>') end
+    h.assert_eq(select(2, remote('return snapshot()'):gsub('value = 1', '')), 2, 'formatted cells')
+  end)
+end)
+
+h.run_test('cell_that_moves_while_it_is_formatted', function()
+  in_another_nvim(function(press, remote)
+    remote('hold_answers()')
+    for _, case in ipairs({ { '<M-k>', 1 }, { '\\ka<Esc>', 3 }, { 'dd', nil } }) do
+      press((':silent edit!<CR>:%d<CR>'):format(STARTS.code))
+      press(':NotebookFormatCell<CR>')
+      local before = press(case[1])
+      remote('release_answer()')
+      local after = press('')
+      local sources = remote([[return vim.tbl_map(function(cell) return cell.id .. ' ' .. cell.source:match('^[^\n]*') end,
+        select(2, next(require('ipynb.state').notebooks)).cells)]])
+      if case[2] then
+        h.assert_eq(sources[case[2]], 'second value = 1', case[1])
+        h.assert_eq(press('u'), before, 'undo after ' .. case[1])
+      else
+        h.assert_eq(after, before, 'the cell is gone')
+      end
+    end
+  end)
+end)
+
+h.run_test('typing_below_a_cell_that_gets_longer', function()
+  in_another_nvim(function(press, remote)
+    press(':2<CR><CR>')
+    press('Gox=1;y=2<Esc><Esc>')
+    remote('hold_answers()')
+    press(':NotebookFormatAll<CR>')
+    press(':lua release_answer()<CR>')
+    press((':%d<CR><CR>'):format(STARTS.code + 1))
+    press('Gotyped')
+    remote('release_answer()')
+    press('')
+    -- snapshot() compares the editor, the cells and the notebook
+    local after = press(' more<Esc>')
+    h.assert_true(after:find('x = 1\\ny = 2', 1, true) ~= nil, 'the first cell should be formatted: ' .. after)
+    h.assert_true(after:find('import a\\ntyped more', 1, true) ~= nil, 'the text belongs into the second cell: ' .. after)
   end)
 end)
 
