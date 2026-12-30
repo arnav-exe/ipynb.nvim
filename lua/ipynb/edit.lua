@@ -88,14 +88,15 @@ install_changetracking_wrapper()
 local EDIT_ZINDEX = 40
 
 ---Match wrap-related display options so the overlay mirrors the facade.
+---Set here and below for the cell's buffer only ([0]), so that a file opened in this window does not get them.
 ---@param parent_win number
 ---@param win number
 local function sync_edit_window_display_options(parent_win, win)
-  vim.wo[win].wrap = vim.wo[parent_win].wrap
-  vim.wo[win].linebreak = vim.wo[parent_win].linebreak
-  vim.wo[win].breakindent = vim.wo[parent_win].breakindent
-  vim.wo[win].breakindentopt = vim.wo[parent_win].breakindentopt
-  vim.wo[win].showbreak = vim.wo[parent_win].showbreak
+  vim.wo[win][0].wrap = vim.wo[parent_win].wrap
+  vim.wo[win][0].linebreak = vim.wo[parent_win].linebreak
+  vim.wo[win][0].breakindent = vim.wo[parent_win].breakindent
+  vim.wo[win][0].breakindentopt = vim.wo[parent_win].breakindentopt
+  vim.wo[win][0].showbreak = vim.wo[parent_win].showbreak
 end
 
 ---@param parent_win number
@@ -103,14 +104,14 @@ end
 ---@param show_line_numbers boolean
 local function sync_edit_window_chrome(parent_win, win, show_line_numbers)
   if show_line_numbers then
-    vim.wo[win].number = vim.wo[parent_win].number
-    vim.wo[win].relativenumber = vim.wo[parent_win].relativenumber
-    vim.wo[win].numberwidth = vim.wo[parent_win].numberwidth
-    vim.wo[win].signcolumn = vim.wo[parent_win].signcolumn
+    vim.wo[win][0].number = vim.wo[parent_win].number
+    vim.wo[win][0].relativenumber = vim.wo[parent_win].relativenumber
+    vim.wo[win][0].numberwidth = vim.wo[parent_win].numberwidth
+    vim.wo[win][0].signcolumn = vim.wo[parent_win].signcolumn
   else
-    vim.wo[win].number = false
-    vim.wo[win].relativenumber = false
-    vim.wo[win].signcolumn = 'no'
+    vim.wo[win][0].number = false
+    vim.wo[win][0].relativenumber = false
+    vim.wo[win][0].signcolumn = 'no'
   end
 
   sync_edit_window_display_options(parent_win, win)
@@ -154,6 +155,23 @@ local function edit_window_group_name(edit_buf)
   return 'NotebookEditWindow_' .. edit_buf
 end
 
+---Another buffer was opened in the cell's window (`:edit`, a picker, go to definition). Leave Cell mode and show it
+---in the notebook's window instead.
+---@param state NotebookState
+local function move_buffer_to_parent(state)
+  local edit = state.edit_state --[[@as EditState]]
+  local buf = vim.api.nvim_win_get_buf(edit.win)
+  local cursor = vim.api.nvim_win_get_cursor(edit.win)
+  vim.fn.settagstack(edit.parent_win, vim.fn.gettagstack(edit.win)) -- <C-t> goes back from a definition
+  -- Do this while the float still shows the buffer, or 'bufhidden' could wipe it.
+  vim.api.nvim_win_call(edit.parent_win, function()
+    vim.cmd(('hide buffer %d'):format(buf))
+    vim.api.nvim_win_set_cursor(0, cursor)
+  end)
+  if vim.api.nvim_get_current_win() == edit.win then vim.api.nvim_set_current_win(edit.parent_win) end
+  M.close(state)
+end
+
 ---Realign the edit overlay to its parent window or close it if detached.
 ---@param state NotebookState
 ---@param reason? 'parent_cursor'|'output'
@@ -175,6 +193,11 @@ local function refresh_edit_window(state, reason)
 
   if not vim.api.nvim_win_is_valid(edit.parent_win) or vim.api.nvim_win_get_buf(edit.parent_win) ~= state.facade_buf then
     M.close(state)
+    return
+  end
+
+  if vim.api.nvim_win_get_buf(edit.win) ~= edit.buf then
+    move_buffer_to_parent(state)
     return
   end
 
@@ -503,6 +526,7 @@ function M.open(state, mode)
   local win = vim.api.nvim_open_win(buf, true, geometry)
   vim.wo[win].scrolloff = 0
   vim.wo[win].smoothscroll = vim.wo[parent_win].smoothscroll
+  vim.wo[win].winfixbuf = vim.wo[parent_win].winfixbuf
 
   -- Copy window settings from parent to match appearance
   sync_edit_window_chrome(parent_win, win, config.float.show_line_numbers)
@@ -796,7 +820,7 @@ function M.setup_window_sync(state)
     end,
   })
 
-  vim.api.nvim_create_autocmd({ 'WinResized', 'WinEnter' }, {
+  vim.api.nvim_create_autocmd({ 'WinResized', 'WinEnter', 'BufEnter' }, {
     group = group,
     callback = refresh_or_close,
   })
