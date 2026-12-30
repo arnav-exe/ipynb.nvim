@@ -814,10 +814,11 @@ function M.setup_edit_keymaps(state)
   end, vim.tbl_extend('force', opts, { desc = 'Global redo' }))
 
   -- Keys that run cells also work in Insert mode, except those that type text there: with
-  -- a <leader> key, every space would wait for the rest of the mapping
+  -- a <leader> key, every space would wait for the rest of the mapping. The same goes for
+  -- Select mode, where an unmapped key would replace the selected field of a snippet.
   local function execute_modes(key)
     key = key:lower()
-    return (key:match('^<%w%-') or key:match('^<f%d')) and { 'n', 'i' } or 'n'
+    return (key:match('^<%w%-') or key:match('^<f%d')) and { 'n', 'i', 's' } or 'n'
   end
 
   -- Execute cell and stay in edit mode
