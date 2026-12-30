@@ -744,8 +744,7 @@ function M.execute_all_below(state, start_idx)
   local cells_mod = require("ipynb.cells")
 
   if not start_idx then
-    local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1
-    start_idx = cells_mod.get_cell_at_line(state, cursor_line) or 1
+    start_idx = cells_mod.get_current_cell(state) or 1
   end
 
   local to_execute = {}

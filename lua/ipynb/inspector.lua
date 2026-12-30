@@ -234,8 +234,7 @@ end
 function M.show_cell_variables(state)
 	local kernel = require("ipynb.kernel")
 	local cells_mod = require("ipynb.cells")
-	local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1
-	local cell_idx = cells_mod.get_cell_at_line(state, cursor_line)
+	local cell_idx = cells_mod.get_current_cell(state)
 
 	if not cell_idx then
 		vim.notify("No cell at cursor", vim.log.levels.WARN)
