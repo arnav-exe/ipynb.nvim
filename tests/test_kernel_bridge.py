@@ -132,6 +132,68 @@ def test_fast_output_finds_requesting_cell():
     assert output["cell_id"] == "first-cell", output
 
 
+def test_messages_from_two_threads_do_not_share_a_line():
+    """With unbuffered output, as PYTHONUNBUFFERED=1 sets it for the bridge."""
+    code = """
+import threading
+from kernel_bridge import KernelBridge
+bridge = KernelBridge()
+def send():
+    for _ in range(2000):
+        bridge.send_message({"type": "pong"})
+threads = [threading.Thread(target=send) for _ in range(2)]
+for thread in threads: thread.start()
+for thread in threads: thread.join()
+"""
+    out = subprocess.run(
+        [sys.executable, "-u", "-c", code],
+        cwd=os.path.dirname(BRIDGE_PATH), stdout=subprocess.PIPE, text=True, check=True,
+    ).stdout
+    broken = [line for line in out.split("\n")[:-1] if line != '{"type": "pong"}']
+    assert not broken, f"{len(broken)} of 4000 lines are broken, the first is {broken[0]!r}"
+
+
+def new_bridge():
+    sys.path.insert(0, os.path.dirname(BRIDGE_PATH))
+    try:
+        from kernel_bridge import KernelBridge
+    finally:
+        sys.path.pop(0)
+    return KernelBridge()
+
+
+def test_shutdown_while_the_same_thread_is_sending():
+    """SIGTERM can stop the main thread in the middle of send_message."""
+    bridge = new_bridge()
+
+    def stopped_while_sending():
+        with bridge.send_lock:
+            bridge.shutdown()
+
+    thread = threading.Thread(target=stopped_while_sending, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive(), "shutdown() waits for the lock its own thread holds"
+
+
+def test_large_stderr_is_read_and_only_its_end_kept():
+    """Far more than a pipe holds, from a kernel and from the one after a restart."""
+    bridge = new_bridge()
+    readers = []
+    for name in ("first", "second"):
+        code = f"import sys; sys.stderr.write('x' * 5_000_000 + 'end of the {name}')"
+
+        def launch(**streams):
+            subprocess.run([sys.executable, "-c", code], timeout=20, check=True, **streams)
+
+        bridge._launch_kernel(launch)
+        readers.append(bridge.stderr_thread)
+        bridge.stderr_thread.join(5)
+        assert bridge.kernel_stderr.endswith(f"end of the {name}".encode()), bridge.kernel_stderr[-50:]
+        assert len(bridge.kernel_stderr) <= 4000, f"{len(bridge.kernel_stderr)} bytes are kept"
+    assert not any(reader.is_alive() for reader in readers), "A reader should end with its kernel"
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -530,6 +592,9 @@ def run_all_tests():
     """Run all tests."""
     tests = [
         test_fast_output_finds_requesting_cell,
+        test_messages_from_two_threads_do_not_share_a_line,
+        test_shutdown_while_the_same_thread_is_sending,
+        test_large_stderr_is_read_and_only_its_end_kept,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,
