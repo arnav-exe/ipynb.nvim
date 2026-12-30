@@ -23,6 +23,11 @@ local number_texts = setmetatable({}, weak_keys) -- numbers as written, since Lu
 local cell_ranks = setmetatable({}, weak_keys) -- by metadata of a cell: key_ranks of the cell itself
 local styles = setmetatable({}, weak_keys) -- by metadata of a notebook: JsonStyle
 
+-- The cell types of the notebook format. A cell of any other type is shown as a raw cell.
+local cell_types = { code = true, markdown = true, raw = true }
+---@type table<table, { source: string, fields: table }>
+local foreign_cells = setmetatable({}, weak_keys) -- such cells as they are in the file, by metadata of the cell
+
 ---@class JsonStyle
 ---@field newline string
 ---@field indent string
@@ -202,6 +207,7 @@ local function copy_layout(from, to)
   key_ranks[to] = key_ranks[from]
   number_texts[to] = number_texts[from]
   cell_ranks[to] = cell_ranks[from]
+  foreign_cells[to] = foreign_cells[from]
 end
 
 ---vim.deepcopy() for outputs, metadata and attachments, which also keeps their layout
@@ -284,6 +290,10 @@ function M.read_ipynb(path, json_str)
     if type(source) == 'table' then
       source = table.concat(source, '')
     end
+    local is_foreign = not cell_types[nb_cell.cell_type]
+    if is_foreign and source == nil then
+      source = ''
+    end
 
     -- Preserve the first valid cell ID, otherwise repair by generating a new one.
     local id = nb_cell.id
@@ -295,7 +305,7 @@ function M.read_ipynb(path, json_str)
 
     local cell = {
       id = id,
-      type = nb_cell.cell_type or 'code',
+      type = is_foreign and 'raw' or nb_cell.cell_type,
       source = source,
       metadata = nb_cell.metadata or {},
       outputs = nb_cell.outputs,
@@ -304,6 +314,13 @@ function M.read_ipynb(path, json_str)
     }
     table.insert(cells, cell)
     cell_ranks[cell.metadata] = key_ranks[nb_cell]
+    if is_foreign then
+      -- Without the metadata, since a value that refers to its weak key is never freed
+      local fields = vim.tbl_extend('force', nb_cell, {})
+      fields.metadata = nil
+      copy_layout(nb_cell, fields)
+      foreign_cells[cell.metadata] = { source = source, fields = fields }
+    end
   end
 
   -- Extract notebook metadata, preserving ALL fields (Colab, Kaggle, widgets, etc.)
@@ -374,6 +391,13 @@ function M.write_ipynb(path, cells, metadata)
     else
       -- nbformat does not allow attachments on code cells
       nb_cell.attachments = cell.attachments
+    end
+
+    local foreign = cell.type == 'raw' and foreign_cells[cell.metadata]
+    if foreign then
+      local source = cell.source ~= foreign.source and nb_cell.source or foreign.fields.source
+      nb_cell = vim.tbl_extend('force', foreign.fields, { id = id, metadata = nb_cell.metadata, source = source })
+      copy_layout(foreign.fields, nb_cell)
     end
 
     key_ranks[nb_cell] = cell_ranks[cell.metadata]

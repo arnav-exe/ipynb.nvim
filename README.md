@@ -540,3 +540,4 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 🚫 **Not Supported:**
 
 - Notebook code actions outside the allowlist. Fix All is disabled by default.
+- Cell types other than code, Markdown and raw, which some tools add. Such a cell is shown as a raw cell and saved with everything it had.
