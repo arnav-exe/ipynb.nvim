@@ -233,7 +233,7 @@ class KernelBridge:
             if cell_id and isinstance(timestamp, datetime):
                 if execution_state == "busy":
                     exec_info["started_at"] = timestamp
-                elif execution_state == "idle" and "started_at" in exec_info:
+                elif execution_state == "idle" and "started_at" in exec_info and exec_info.get("executed"):
                     duration = (timestamp - exec_info["started_at"]).total_seconds()
                     if duration >= 0:
                         status["duration_ms"] = round(duration * 1000)
@@ -291,7 +291,9 @@ class KernelBridge:
             })
 
         elif msg_type == "execute_input":
-            # Execution started
+            # Execution started. A request that the kernel skips, because an earlier one
+            # failed, gets busy and idle too, but never this.
+            exec_info["executed"] = True
             self.send_message({
                 "type": "execute_input",
                 "cell_id": cell_id,
