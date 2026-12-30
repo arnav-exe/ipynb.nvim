@@ -222,7 +222,11 @@ local function replace_buf_lines(buf, lines)
   if not was_modifiable then
     vim.bo[buf].modifiable = true
   end
+  -- Not undoable: `:undo` would bring back what the buffer held before, at first nothing
+  local undolevels = vim.bo[buf].undolevels
+  vim.bo[buf].undolevels = -1
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].undolevels = undolevels
   vim.bo[buf].modified = false
   if not was_modifiable then
     vim.bo[buf].modifiable = false
@@ -643,6 +647,9 @@ local function sync_pending_edit(state, edit)
   cell.source = table.concat(lines, '\n')
   edit.end_line = edit.start_line + #lines - 1
   edit.last_changedtick = tick
+  -- The edit can belong to the undo step before it, whose recorded text is then outdated
+  local step = state.undo.steps[state.undo.seq]
+  if step then step.sources = nil end
   return true
 end
 
@@ -1069,7 +1076,12 @@ local function global_undo_redo(state, cmd)
   if seq_before == seq_after then
     return
   end
+  M.refresh_after_undo(state)
+end
 
+---Bring everything else in line with the text that undo or redo left in the facade buffer
+---@param state NotebookState
+function M.refresh_after_undo(state)
   -- Sync cells from updated facade and re-place markers
   local cells_mod = require('ipynb.cells')
   cells_mod.sync_cells_from_facade(state)
@@ -1101,6 +1113,7 @@ local function global_undo_redo(state, cmd)
   -- Refresh the active edit buffer directly from facade
   if state.edit_state and vim.api.nvim_buf_is_valid(state.edit_state.buf) then
     local target_cell_id = state.edit_state.cell_id
+    local found = false
     for i, cell in ipairs(state.cells) do
       if cell.id == target_cell_id then
         local content_start, content_end = cells_mod.get_content_range(state, i)
@@ -1117,8 +1130,14 @@ local function global_undo_redo(state, cmd)
 
           refresh_edit_window(state)
         end
+        found = true
         break
       end
+    end
+    -- The edited cell is gone: what is typed next would go into the one that took its place
+    if not found then
+      M.discard(state)
+      vim.bo[state.facade_buf].modifiable = false
     end
   end
 

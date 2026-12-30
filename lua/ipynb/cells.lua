@@ -144,97 +144,175 @@ function M.get_content_range(state, cell_idx)
   return start_line + 1, end_line - 1
 end
 
+---@param state NotebookState
+---@return table[] entries
+---@return number position Sequence number of the last change that is in the text, 0 for none
+local function undotree(state)
+  local entries = vim.api.nvim_buf_call(state.facade_buf, vim.fn.undotree).entries
+  local latest = 0
+  -- `seq_cur` can name a change in another branch after e.g. `:earlier 10s`. `curhead` is
+  -- on the change that redo would make next, and only if there is none, `newhead` counts.
+  local function find(list, before)
+    for _, entry in ipairs(list) do
+      if entry.curhead then
+        return before
+      end
+      local found = entry.alt and find(entry.alt, before)
+      if found then
+        return found
+      end
+      before = entry.seq
+      latest = entry.newhead and before or latest
+    end
+  end
+  local before = find(entries, 0)
+  return entries, before or latest
+end
+
+---@param cells Cell[]
+---@return string[]
+local function sources(cells)
+  return vim.tbl_map(function(cell) return cell.source end, cells)
+end
+
+---Remember which cells make up the notebook after this change. Undo restores only
+---text, which does not say what cell it belongs to or what its id, metadata and
+---outputs were. Every change of the list of cells must be recorded, edits of their
+---text need not be.
+---@param state NotebookState
+---@param before? Cell[] Cells before the change, if not the ones of the last sync
+function M.record_cells(state, before)
+  local _, seq = undotree(state)
+  local undo = state.undo or { steps = {} }
+  local step = undo.steps[seq] or {}
+  step.before = step.before or before or undo.cells
+  undo.seq = seq
+  undo.cells = vim.list_slice(state.cells)
+  step.after = undo.cells
+  step.sources = sources(undo.cells)
+  undo.steps[seq] = step
+  state.undo = undo
+end
+
+---Get the cells that make up the notebook at the current position in the undo tree:
+---those recorded for the last change on the way there.
+---@param state NotebookState
+---@return Cell[] cells
+---@return string[]|false|nil sources Their text, if undo has just come back to a position seen before
+local function recorded_cells(state)
+  local entries, seq = undotree(state)
+  local undo = state.undo
+  -- `oldest` are the cells from before the first recorded change that can still be undone
+  local steps, oldest, current = {}, nil, nil
+  local function walk(list, cells)
+    for _, entry in ipairs(list) do
+      if entry.alt then
+        walk(entry.alt, cells)
+      end
+      local step = undo.steps[entry.seq]
+      steps[entry.seq] = step
+      if step and step.after then
+        if not cells then
+          oldest = step.before
+        end
+        cells = step.after
+      end
+      if entry.seq == seq then
+        current = cells
+      end
+    end
+  end
+  walk(entries)
+  -- Forget the cells that undo can no longer bring back
+  undo.steps = steps
+  local known = seq ~= undo.seq and steps[seq] and steps[seq].sources
+  undo.seq = seq
+  return current or oldest or undo.cells, known
+end
+
+---Match parsed cells by their text when the recorded ones do not fit. This happens when
+---a line typed into a cell looks like a cell marker, so that there are more cells.
+---@param state NotebookState
+---@param recorded Cell[]
+---@param parsed Cell[]
+---@return Cell[]
+local function match_cells(state, recorded, parsed)
+  local cells, claimed = {}, {}
+  local function claim(i, cell, any_text)
+    if not cells[i] and cell and not claimed[cell.id] and cell.type == parsed[i].type
+      and (any_text or cell.source == parsed[i].source) then
+      cells[i], claimed[cell.id] = cell, true
+    end
+    return cells[i]
+  end
+
+  -- What is above and below the first and the last difference stays where it is
+  local first, last, shift = 1, #parsed, #parsed - #recorded
+  while first <= last and claim(first, recorded[first]) do
+    first = first + 1
+  end
+  while last >= first and claim(last, recorded[last - shift]) do
+    last = last - 1
+  end
+  -- In between, the same place counts more than the same text elsewhere
+  for i = first, last do
+    claim(i, recorded[i])
+  end
+  local others = vim.list_extend(vim.list_slice(recorded), state.cells)
+  for i = first, last do
+    for _, cell in ipairs(others) do
+      claim(i, cell)
+    end
+  end
+  for i = first, last do
+    if not claim(i, recorded[i], true) then
+      cells[i] = parsed[i]
+      cells[i].id = require('ipynb.state').generate_cell_id(state.cell_ids)
+      state.cell_ids[cells[i].id] = true
+    end
+  end
+  return cells
+end
+
 ---Sync cells from facade buffer back to state
 ---@param state NotebookState
 function M.sync_cells_from_facade(state)
-  local buf = state.facade_buf
-  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local io_mod = require('ipynb.io')
-  local state_mod = require('ipynb.state')
-  local new_cells = io_mod.jupytext_to_cells(lines)
+  local lines = vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false)
+  local parsed = require('ipynb.io').jupytext_to_cells(lines)
+  local previous = state.cells
+  local cells, known = recorded_cells(state)
 
-  -- Build lookup of old cells by source content for matching after undo
-  -- This handles cases where cell order changes (move, undo of add/delete)
-  local old_cells_by_source = {}
-  for _, cell in ipairs(state.cells) do
-    local key = cell.type .. ':' .. cell.source
-    if not old_cells_by_source[key] then
-      old_cells_by_source[key] = {}
-    end
-    table.insert(old_cells_by_source[key], cell)
+  local fits = #cells == #parsed
+  for i, cell in ipairs(parsed) do
+    fits = fits and cell.type == cells[i].type and (not known or known[i] == cell.source)
   end
+  state.cells = fits and vim.list_slice(cells) or match_cells(state, cells, parsed)
 
-  -- Store execution data by cell ID so they persist even when content changes
-  -- This is critical for undo - we want outputs to survive content changes
-  local cell_data_by_id = {}
-  for _, cell in ipairs(state.cells) do
-    if cell.id and cell.type == 'code' then
-      cell_data_by_id[cell.id] = {
-        outputs = cell.outputs,
-        execution_count = cell.execution_count,
-        execution_duration_ms = cell.execution_duration_ms,
-        namespace_state = cell.namespace_state,
-        execution_state = cell.execution_state,
-        stream_state = cell._stream_state,
-        outputs_unsaved = cell.outputs_unsaved,
-      }
+  for i, cell in ipairs(state.cells) do
+    cell.source = parsed[i].source
+    -- A cell that undo brings back may have been running, and have finished since
+    local running = state.kernel and state.kernel.pending_cells[cell.id]
+    if cell.execution_state and not running and not vim.list_contains(previous, cell) then
+      cell.execution_state = nil
     end
   end
 
-  -- Preserve id, metadata, outputs, edit buffers, and extmarks from matching old cells
-  for i, new_cell in ipairs(new_cells) do
-    local key = new_cell.type .. ':' .. new_cell.source
-    local matches = old_cells_by_source[key]
-
-    if matches and #matches > 0 then
-      -- Take first matching cell (handles duplicate content by FIFO)
-      local old_cell = table.remove(matches, 1)
-      new_cell.id = old_cell.id  -- Preserve unique ID
-      new_cell.metadata = old_cell.metadata
-      new_cell.attachments = old_cell.attachments
-      new_cell.edit_buf = old_cell.edit_buf
-      if new_cell.type == 'code' and old_cell.type == 'code' then
-        new_cell.outputs = old_cell.outputs
-        new_cell.execution_count = old_cell.execution_count
-        new_cell.execution_duration_ms = old_cell.execution_duration_ms
-        new_cell.namespace_state = old_cell.namespace_state
-        new_cell.execution_state = old_cell.execution_state
-        new_cell._stream_state = old_cell._stream_state
-        new_cell.outputs_unsaved = old_cell.outputs_unsaved
-        new_cell.output_extmark = old_cell.output_extmark
-      end
-    else
-      -- No content match - try to preserve identity by position
-      -- This helps with undo when content changes
-      local old_cell = state.cells[i]
-      if old_cell and old_cell.id and old_cell.type == new_cell.type then
-        -- Same position, same type - preserve identity
-        new_cell.id = old_cell.id
-        new_cell.edit_buf = old_cell.edit_buf
-        new_cell.metadata = old_cell.metadata
-        new_cell.attachments = old_cell.attachments
-        -- Preserve execution data if this is a code cell
-        if new_cell.type == 'code' then
-          local data = cell_data_by_id[old_cell.id]
-          if data then
-            new_cell.outputs = data.outputs
-            new_cell.execution_count = data.execution_count
-            new_cell.execution_duration_ms = data.execution_duration_ms
-            new_cell.namespace_state = data.namespace_state
-            new_cell.execution_state = data.execution_state
-            new_cell._stream_state = data.stream_state
-            new_cell.outputs_unsaved = data.outputs_unsaved
-          end
-          new_cell.output_extmark = old_cell.output_extmark
-        end
-      else
-        -- New cell with no match - generate a new ID
-        new_cell.id = state_mod.generate_cell_id()
-      end
-    end
+  if fits then
+    local undo = state.undo
+    undo.cells = cells
+    undo.steps[undo.seq] = undo.steps[undo.seq] or {}
+    undo.steps[undo.seq].sources = sources(cells)
+  else
+    M.record_cells(state, cells)
   end
+end
 
-  state.cells = new_cells
+---Check whether undo or redo changed the facade buffer without the plugin's doing
+---@param state NotebookState
+---@return boolean
+function M.is_undo_unsynced(state)
+  local _, seq = undotree(state)
+  return seq ~= state.undo.seq
 end
 
 ---Update cell boundaries after facade buffer changes

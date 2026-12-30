@@ -55,6 +55,7 @@ local M = {}
 ---@class NotebookState
 ---@field cells Cell[]
 ---@field cell_ids table<string, boolean> Set of cell IDs for collision avoidance
+---@field undo { seq: number, cells: Cell[], steps: table<number, { before: Cell[]|nil, after: Cell[]|nil, sources: string[]|nil }> } Cells that go with the text undo restores, by undo sequence number (see cells.record_cells)
 ---@field facade_buf number
 ---@field facade_win number|nil
 ---@field facade_path string Current .ipynb file path (same as source_path)
@@ -336,6 +337,9 @@ function M.set_cell_type(state, cell_idx, cell_type)
     if cell.type == cell_type then
       return -- no change
     end
+    -- Leave the old cell as it was, with its outputs, for undo to bring back
+    cell = vim.tbl_extend('force', {}, cell)
+    state.cells[cell_idx] = cell
     cell.type = cell_type
     if cell_type == 'code' then
       cell.outputs = cell.outputs or {}
