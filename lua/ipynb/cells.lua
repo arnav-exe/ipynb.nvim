@@ -228,18 +228,27 @@ function M.refresh_markers(state)
   M.place_markers(state)
 end
 
----Navigate to a cell by direction
+---Move the cursor to the first line of a cell, as a jump that <C-o> goes back from
+---@param state NotebookState
+---@param cell_idx number
+function M.jump_to(state, cell_idx)
+  local start_line = M.get_cell_range(state, cell_idx)
+  vim.cmd("normal! m'")
+  vim.api.nvim_win_set_cursor(0, { start_line + 2, 0 }) -- +2: 1-indexed + skip marker
+end
+
+---Navigate to a cell by direction, stopping at the first or last cell
 ---@param state NotebookState
 ---@param direction number 1 for next, -1 for previous
+---@param count number|nil Number of cells to move (default: 1)
 ---@return boolean success
-local function goto_cell(state, direction)
+local function goto_cell(state, direction, count)
   local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1 -- 0-indexed
   local current_idx = M.get_cell_at_line(state, cursor_line)
-  local target_idx = current_idx and current_idx + direction
+  local target_idx = current_idx and math.max(1, math.min(current_idx + direction * (count or 1), #state.cells))
 
-  if target_idx and target_idx >= 1 and target_idx <= #state.cells then
-    local start_line = M.get_cell_range(state, target_idx)
-    vim.api.nvim_win_set_cursor(0, { start_line + 2, 0 }) -- +2: 1-indexed + skip marker
+  if target_idx and target_idx ~= current_idx then
+    M.jump_to(state, target_idx)
     return true
   end
   return false
@@ -247,16 +256,18 @@ end
 
 ---Navigate to next cell
 ---@param state NotebookState
+---@param count number|nil Number of cells to move (default: 1)
 ---@return boolean success
-function M.goto_next_cell(state)
-  return goto_cell(state, 1)
+function M.goto_next_cell(state, count)
+  return goto_cell(state, 1, count)
 end
 
 ---Navigate to previous cell
 ---@param state NotebookState
+---@param count number|nil Number of cells to move (default: 1)
 ---@return boolean success
-function M.goto_prev_cell(state)
-  return goto_cell(state, -1)
+function M.goto_prev_cell(state, count)
+  return goto_cell(state, -1, count)
 end
 
 return M

@@ -265,7 +265,7 @@ function M.setup_buffer(state)
       table.insert(info, 'Current cell: ' .. cell_idx)
       table.insert(info, 'Cell type: ' .. cell.type)
       table.insert(info, 'Lines: ' .. (start_line + 1) .. '-' .. (end_line + 1))
-      if cell.execution_count then
+      if cell.execution_count and cell.execution_count ~= vim.NIL then
         table.insert(info, 'Execution count: ' .. cell.execution_count)
       end
       if cell.execution_state and cell.execution_state ~= 'idle' then
