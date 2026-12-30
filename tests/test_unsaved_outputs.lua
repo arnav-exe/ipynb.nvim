@@ -37,7 +37,7 @@ local function modified(state)
 end
 
 ---Open a notebook with a kernel whose messages the test sends itself.
----@return NotebookState state, string path, fun(cell_id: string, count: number|nil, text: string|nil) reply
+---@return NotebookState state, string path, fun(cell_id: string, count: number|nil, output: string|table|nil) reply
 local function open(cells)
   h.close_all_notebooks()
   local path = vim.fn.tempname() .. '.ipynb'
@@ -62,12 +62,15 @@ local function open(cells)
   send({ type = 'kernel_started', kernel_name = 'python3', language = 'python' })
   h.assert_false(modified(state), 'Opening a notebook and starting its kernel should not modify it')
 
-  return state, path, function(cell_id, count, text)
+  return state, path, function(cell_id, count, output)
     if count then
       send({ type = 'execute_input', cell_id = cell_id, execution_count = count })
     end
-    if text then
-      send({ type = 'output', cell_id = cell_id, output = { output_type = 'stream', name = 'stdout', text = text } })
+    if type(output) == 'string' then
+      output = { output_type = 'stream', name = 'stdout', text = output }
+    end
+    if output then
+      send({ type = 'output', cell_id = cell_id, output = output })
     end
   end
 end
@@ -235,6 +238,34 @@ h.run_test('output_while_editing_a_cell', function()
   h.assert_eq(state.cells[2].source, 'x = 1')
   h.assert_true(modified(state), 'The output is still unsaved')
   h.assert_true(h.is_in_edit_float(), 'The cell should stay open')
+end)
+
+-- Loading a figure runs the event loop, so more output of the cell can arrive before it is drawn.
+h.run_test('output_while_a_figure_loads', function()
+  local state, path, reply = open({ code_cell('c1', 'plot()') })
+  local images = require('ipynb.images')
+  local supports_placeholders, get_image_virt_lines = images.supports_placeholders, images.get_image_virt_lines
+  local late
+  images.supports_placeholders = function() return true end
+  images.get_image_virt_lines = function()
+    if not late then
+      vim.bo[state.facade_buf].modified = false
+      reply('c1', nil, 'late\n')
+      late = { modified = modified(state), outputs = #state.cells[1].outputs }
+    end
+    return { { { 'FIGURE' } } }
+  end
+  local ok, err = pcall(function()
+    run(state, 1)
+    reply('c1', 1, { output_type = 'display_data', data = { ['image/png'] = 'QUJD' }, metadata = vim.empty_dict() })
+    h.assert_eq(late and late.outputs, 2, 'The second output should arrive while the figure loads')
+    h.assert_true(late.modified, 'It should mark the notebook as modified')
+    press_ZZ(state)
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(path), '\n')).cells[1].outputs
+    h.assert_eq(#saved, 2, 'ZZ should save both')
+  end)
+  images.supports_placeholders, images.get_image_virt_lines = supports_placeholders, get_image_virt_lines
+  assert(ok, err)
 end)
 
 -- With unsaved output Neovim asks before it loads a file that another program
