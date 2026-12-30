@@ -750,6 +750,8 @@ function M.execute(state, cell_idx)
   cell.outputs_unsaved = true
   require("ipynb.state").mark_if_unsaved(state)
 
+  -- The kernel sends the new count when it starts the cell, and none if it skips it.
+  cell.execution_count = nil
   cell.execution_duration_ms = nil
   cell.execution_state = "queued"
   state.kernel.pending_cells[cell.id] = {

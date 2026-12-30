@@ -612,7 +612,7 @@ end
 All LSP entry points are wrapped at the API level:
 
 - `vim.lsp.buf_request`, `buf_request_all`, `get_clients`
-- `vim.lsp.util.make_position_params`, `make_text_document_params`
+- `vim.lsp.util.make_position_params`, `make_text_document_params`, and `make_floating_popup_options` (popups may be taller than the cell)
 - `vim.lsp.buf_detach_client` (suppresses detach warnings for facade/edit buffers)
 - client `request()` and `supports_method()`
 

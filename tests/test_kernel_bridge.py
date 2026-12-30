@@ -411,6 +411,32 @@ def test_error_handling():
         bridge.stop()
 
 
+def test_skipped_request_has_no_duration():
+    """After an error the kernel skips what is queued. That is not a run of 0 ms."""
+    bridge = KernelBridgeTest()
+    try:
+        bridge.start()
+        bridge.wait_for_message("ready", timeout=5)
+        bridge.send({"action": "start", "kernel_name": "python3"})
+        bridge.wait_for_message("kernel_started", timeout=30)
+
+        bridge.send({"action": "execute", "code": "import time; time.sleep(0.5); 1 / 0", "cell_id": "fails"})
+        bridge.send({"action": "execute", "code": "print(1)", "cell_id": "skipped"})
+        ended = {}
+        while "skipped" not in ended:
+            msg = bridge.read_message(timeout=10)
+            assert msg, f"No answer for both cells: {ended}"
+            assert (msg["type"], msg.get("cell_id")) != ("execute_input", "skipped"), "The kernel should skip it"
+            if msg["type"] == "status" and msg["state"] == "idle":
+                ended[msg["cell_id"]] = msg
+        assert ended["fails"]["duration_ms"] >= 500, ended
+        assert "duration_ms" not in ended["skipped"], ended
+        print("PASS: Skipped request has no duration")
+
+    finally:
+        bridge.stop()
+
+
 def test_stdin_input_request_reply():
     """Test input_request/input_reply roundtrip."""
     bridge = KernelBridgeTest()
@@ -602,6 +628,7 @@ def run_all_tests():
         test_execution_count,
         test_execute_result,
         test_error_handling,
+        test_skipped_request_has_no_duration,
         test_stdin_input_request_reply,
         test_interrupt,
         test_restart,
