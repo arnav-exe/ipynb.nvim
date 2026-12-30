@@ -29,7 +29,7 @@ local M = {}
 ---@field top_border_extmark number|nil Top border underline extmark
 ---@field output_extmark number|nil Output virtual lines extmark
 ---@field edit_buf number|nil Persistent edit buffer for this cell
----@field _stream_state { output_index: number, cursor: number }|nil Transient stream cursor state
+---@field _stream_state { text: string, line_start: number, cursor: number }|nil Transient stream cursor state, and the text it belongs to
 ---@field _rendering boolean|nil Whether render_outputs is drawing this cell
 ---@field outputs_unsaved boolean|nil Outputs or execution count changed since the notebook was last saved
 

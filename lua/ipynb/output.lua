@@ -16,37 +16,45 @@ local function to_string(text)
 end
 
 ---Apply terminal-style stream controls to text.
----The cursor is a Unicode codepoint offset so progress bars using block
----characters overwrite one character at a time instead of one UTF-8 byte.
+---They only affect the last line, so the rest of the text is not looked at: a cell
+---can print thousands of times, and each time must not cost more than the one before.
+---Text is overwritten one Unicode codepoint at a time, so progress bars using block
+---characters do not leave parts of a character behind.
 ---@param text string Existing normalized text
----@param cursor number Current cursor offset (0-based)
+---@param line_start number Offset of the last line in text, in bytes
+---@param cursor number Current cursor offset in the last line, in bytes
 ---@param new_text string Incoming stream text
 ---@return string text Normalized text
+---@return number line_start Updated offset of the last line
 ---@return number cursor Updated cursor offset
-local function process_stream_text(text, cursor, new_text)
-  local chars = vim.fn.str2list(text, true)
-  cursor = math.max(0, math.min(cursor, #chars))
+local function process_stream_text(text, line_start, cursor, new_text)
+  local parts = { text:sub(1, line_start) }
+  local line = text:sub(line_start + 1)
 
-  for _, char in ipairs(vim.fn.str2list(new_text, true)) do
-    if char == 8 then -- \b: remove the character before the cursor
-      if cursor > 0 and chars[cursor] ~= 10 then
-        table.remove(chars, cursor)
-        cursor = cursor - 1
-      end
-    elseif char == 13 then -- \r: return to the beginning of the current line
-      while cursor > 0 and chars[cursor] ~= 10 do
-        cursor = cursor - 1
-      end
-    elseif char == 10 then -- \n: finish the current logical line
-      table.insert(chars, char)
-      cursor = #chars
-    else
-      cursor = cursor + 1
-      chars[cursor] = char
+  for plain, control in new_text:gmatch('([^\b\n\r]*)([\b\n\r]?)') do
+    local rest = line:sub(cursor + 1)
+    if rest ~= '' and plain ~= '' then
+      local overwritten = vim.fn.byteidxcomp(rest, vim.fn.strchars(plain))
+      rest = overwritten < 0 and '' or rest:sub(overwritten + 1)
+    end
+    line = line:sub(1, cursor) .. plain .. rest
+    cursor = cursor + #plain
+
+    if control == '\b' and cursor > 0 then -- remove the character before the cursor
+      local start = cursor + vim.str_utf_start(line, cursor)
+      line = line:sub(1, start - 1) .. line:sub(cursor + 1)
+      cursor = start - 1
+    elseif control == '\r' then -- return to the beginning of the current line
+      cursor = 0
+    elseif control == '\n' then -- finish the current logical line
+      table.insert(parts, line .. '\n')
+      line_start = line_start + #line + 1
+      line, cursor = '', 0
     end
   end
 
-  return vim.fn.list2str(chars, true), cursor
+  table.insert(parts, line)
+  return table.concat(parts), line_start, cursor
 end
 
 ---Append an output to a cell, coalescing adjacent streams of the same kind.
@@ -69,31 +77,24 @@ function M.append_output(cell, output)
     and previous.output_type == 'stream'
     and previous.name == output.name
 
+  local text, line_start, cursor = '', 0, 0
   if can_coalesce then
     local stream_state = cell._stream_state
-    local cursor
-    if stream_state and stream_state.output_index == #cell.outputs then
-      cursor = stream_state.cursor
+    text = to_string(previous.text)
+    if stream_state and stream_state.text == text then
+      line_start, cursor = stream_state.line_start, stream_state.cursor
     else
       -- Recover sensibly for pre-existing output or transient state loss.
-      local normalized
-      normalized, cursor = process_stream_text('', 0, to_string(previous.text))
-      previous.text = normalized
+      text, line_start, cursor = process_stream_text('', 0, 0, text)
     end
-
-    previous.text, cursor = process_stream_text(
-      to_string(previous.text),
-      cursor,
-      to_string(output.text)
-    )
-    cell._stream_state = { output_index = #cell.outputs, cursor = cursor }
-    return
+  else
+    previous = output
+    table.insert(cell.outputs, output)
   end
 
-  local cursor
-  output.text, cursor = process_stream_text('', 0, to_string(output.text))
-  table.insert(cell.outputs, output)
-  cell._stream_state = { output_index = #cell.outputs, cursor = cursor }
+  text, line_start, cursor = process_stream_text(text, line_start, cursor, to_string(output.text))
+  previous.text = text
+  cell._stream_state = { text = text, line_start = line_start, cursor = cursor }
 end
 
 ---Helper to add text/plain data as virtual lines (handles string or table)

@@ -342,6 +342,76 @@ h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
   end)
 end)
 
+h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
+  for name, line in pairs({ ['many lines'] = ('x'):rep(35) .. '\n', ['one long line'] = ('x'):rep(36) }) do
+    local cell, printed = {}, line:rep(3000)
+    output.append_output(cell, stream('stdout', printed))
+
+    -- Memory use is a measure of the work that does not depend on the speed of the machine.
+    -- The new text itself needs one copy, and a list of its characters takes at least eight.
+    collectgarbage()
+    collectgarbage('stop')
+    local before = collectgarbage('count')
+    for _ = 1, 10 do
+      output.append_output(cell, stream('stdout', line))
+    end
+    local copies = (collectgarbage('count') - before) * 1024 / 10 / #printed
+    collectgarbage('restart')
+
+    h.assert_true(copies < 4, ('%s: each piece needed the memory of %.1f copies'):format(name, copies))
+    h.assert_eq(cell.outputs[1].text, printed .. line:rep(10))
+  end
+end)
+
+h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
+  ---The same rules, applied to one character at a time
+  local function expected_text(chars)
+    local done, line, cursor = {}, {}, 0
+    for _, char in ipairs(chars) do
+      if char == '\n' then
+        table.insert(done, table.concat(line) .. char)
+        line, cursor = {}, 0
+      elseif char == '\r' then
+        cursor = 0
+      elseif char == '\b' then
+        if cursor > 0 then
+          table.remove(line, cursor)
+          cursor = cursor - 1
+        end
+      else
+        cursor = cursor + 1
+        line[cursor] = char
+      end
+    end
+    return table.concat(done) .. table.concat(line)
+  end
+
+  local alphabet = { 'a', 'b', ' ', '\t', 'é', '█', '日', '👩', '\226\128\141', '\204\129', '\r', '\r', '\b', '\n' }
+  for seed = 1, 2000 do
+    math.randomseed(seed)
+    local cell, chars, piece = {}, {}, ''
+    for i = 1, 40 do
+      chars[i] = alphabet[math.random(#alphabet)]
+      piece = piece .. chars[i]
+      if i == 40 or math.random(4) == 1 then
+        output.append_output(cell, stream('stdout', piece))
+        piece = ''
+      end
+    end
+    h.assert_eq(cell.outputs[1].text, expected_text(chars), vim.inspect(chars))
+  end
+end)
+
+h.run_test('pieces_continue_text_that_was_not_streamed', function()
+  local cell = { outputs = { stream('stdout', { 'saved\n', 'line' }) } }
+  output.append_output(cell, stream('stdout', '\bk\rL'))
+  h.assert_eq(cell.outputs[1].text, 'saved\nLink')
+
+  cell.outputs = { stream('stdout', 'x') } -- the cursor is not where it was in the text above
+  output.append_output(cell, stream('stdout', '\by'))
+  h.assert_eq(cell.outputs[1].text, 'y')
+end)
+
 ---Number of screen rows that show a row of the long output
 local function visible_rows()
   vim.cmd('redraw')
