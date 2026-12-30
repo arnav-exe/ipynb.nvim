@@ -368,6 +368,38 @@ for name, finish in pairs({
   end)
 end
 
+-- Output is added to its cell a moment after it has arrived, and a key can be handled in between.
+for key, expected in pairs({
+  ['\\k0'] = 'new, ',
+  ['\\kC'] = 'new, ',
+  ['\\kc'] = 'new, old old ',
+  ['<C-CR>'] = 'new, old old ',
+}) do
+  test('output_that_arrived_before_' .. key .. '_does_not_come_back', function()
+    keys('gg')
+    lua([[
+      local function output(text)
+        for _, i in ipairs({ 2, 1 }) do
+          receive({ type = 'output', cell_id = state.cells[i].id,
+            output = { output_type = 'stream', name = 'stdout', text = text } })
+        end
+      end
+      output('old ')
+      output('old ')
+      vim.api.nvim_feedkeys(vim.keycode(...), 'mx', false)
+      receive({ type = 'restarted' })
+      receive({ type = 'output', cell_id = state.cells[1].id,
+        output = { output_type = 'stream', name = 'stdout', text = 'new' } })
+    ]], key)
+    vim.wait(50)
+    h.assert_eq(lua([[
+      return table.concat(vim.tbl_map(function(cell)
+        return table.concat(vim.tbl_map(function(o) return o.text end, cell.outputs or {}), '|')
+      end, vim.list_slice(state.cells, 1, 2)), ', ')
+    ]]), expected)
+  end)
+end
+
 --------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------

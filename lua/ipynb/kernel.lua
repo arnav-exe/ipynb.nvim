@@ -14,7 +14,7 @@ local M = {}
 ---@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
----@field waiting_stream table|nil Last message with stream text, until it is added to its cell
+---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
 ---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
 
 ---Create a new kernel state for a notebook
@@ -256,20 +256,21 @@ end
 ---@param msg table Parsed JSON message
 local function receive_output(state, msg)
   local kernel, output = state.kernel, msg.output
-  local is_stream = output.output_type == "stream"
-  if is_stream then
-    local waiting = kernel.waiting_stream
-    if waiting and waiting.cell_id == msg.cell_id and waiting.output.name == output.name then
-      table.insert(waiting.output.text, output.text)
+  kernel.waiting_outputs = kernel.waiting_outputs or {}
+  if output.output_type == "stream" then
+    local last = kernel.waiting_outputs[#kernel.waiting_outputs]
+    if last and not last.cleared and last.cell_id == msg.cell_id and last.output.name == output.name then
+      table.insert(last.output.text, output.text)
       return
     end
     output.text = { output.text }
   end
-  kernel.waiting_stream = is_stream and msg or nil
+  table.insert(kernel.waiting_outputs, msg)
 
   vim.schedule(function()
-    if kernel.waiting_stream == msg then
-      kernel.waiting_stream = nil
+    table.remove(kernel.waiting_outputs, 1)
+    if msg.cleared then
+      return
     end
     -- Not sooner, because the cell may have been moved since the message arrived
     local _, cell = resolve_message_cell(state, msg)
