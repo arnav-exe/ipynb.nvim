@@ -687,7 +687,11 @@ function M.save_notebook(buf, path)
 
   -- Write to file
   local hash = M.write_ipynb(path, state.cells, state.metadata)
-  if source_file then state.disk_hash = hash end
+  vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
+
+  -- After writing a copy (:w other.ipynb) the notebook itself is still unsaved
+  if not source_file then return end
+  state.disk_hash = hash
 
   -- Mark buffer as saved
   vim.bo[buf].modified = false
@@ -695,8 +699,6 @@ function M.save_notebook(buf, path)
     cell.outputs_unsaved = nil
   end
   state.metadata_unsaved = nil
-
-  vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
 end
 
 return M
