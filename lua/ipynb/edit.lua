@@ -734,36 +734,16 @@ function M.open(state, mode)
   -- Position cursor and enter appropriate mode
   vim.api.nvim_win_set_cursor(state.edit_state.win, { relative_line, target_col })
 
-  if mode == 'i' then
-    -- insert at cursor
-    vim.cmd('startinsert')
-  elseif mode == 'a' then
-    -- append after cursor
-    vim.cmd('normal! l')
-    vim.cmd('startinsert')
-  elseif mode == 'A' then
-    -- append at end of line
-    vim.cmd('startinsert!')
-  elseif mode == 'I' then
-    -- insert at beginning of line (first non-blank)
-    vim.cmd('normal! ^')
-    vim.cmd('startinsert')
-  elseif mode == 'o' then
-    -- open line below (but if cursor was on top border, open above to insert at top)
-    if was_before_content then
-      vim.cmd('normal! O')
-    else
-      vim.cmd('normal! o')
-    end
-    vim.cmd('startinsert')
-  elseif mode == 'O' then
-    -- open line above (but if cursor was on bottom border, open below to insert at bottom)
-    if was_after_content then
-      vim.cmd('normal! o')
-    else
-      vim.cmd('normal! O')
-    end
-    vim.cmd('startinsert')
+  -- On a border, 'o' and 'O' must stay inside the cell
+  if mode == 'o' and was_before_content then
+    mode = 'O'
+  elseif mode == 'O' and was_after_content then
+    mode = 'o'
+  end
+  -- Press the real key, before the keys that are already waiting. `normal!` would end Insert mode, and with it
+  -- the undo step and the automatic indentation of the new line.
+  if mode then
+    vim.api.nvim_feedkeys(mode, 'ni', false)
   end
   -- mode == nil: stay in normal mode at cursor position
 end
