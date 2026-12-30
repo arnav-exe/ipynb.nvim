@@ -328,7 +328,7 @@ end
 
 for name, finish in pairs({
   restart = 'receive({ type = "restarted" })',
-  failed_restart = 'receive({ type = "error", error = "Failed to restart" })',
+  failed_restart = 'receive({ type = "error", error = "Failed to restart", action = "restart" })',
   new_bridge = [[
     require("ipynb.kernel").shutdown(state)
     require("ipynb.kernel").start_bridge(state, vim.v.progpath)
@@ -349,6 +349,7 @@ for name, finish in pairs({
       _G.output = { type = 'output', cell_id = state.cells[1].id }
       output.output = { output_type = 'error', ename = 'KeyboardInterrupt', evalue = '', traceback = {} }
       require('ipynb.kernel').restart(state, true)
+      receive({ type = 'error', error = 'Inspection failed' }) -- asked before the restart
       receive({ type = 'interrupted' })
       receive({ type = 'execute_input', cell_id = output.cell_id, execution_count = 7 })
       receive(output)

@@ -440,7 +440,8 @@ class KernelBridge:
             except Exception as e:
                 self.send_message({
                     "type": "error",
-                    "error": f"Failed to restart: {str(e)}"
+                    "error": f"Failed to restart: {str(e)}",
+                    "action": "restart"
                 })
 
     def shutdown(self):

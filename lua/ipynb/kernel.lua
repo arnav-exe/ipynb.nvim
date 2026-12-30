@@ -408,7 +408,9 @@ local function handle_message(state, msg)
     close_input_prompt(state)
 
   elseif msg_type == "error" then
-    kernel.restarting = nil
+    if msg.action == "restart" then -- and not an earlier command that failed before the restart began
+      kernel.restarting = nil
+    end
     local text = "Kernel error: " .. (msg.error or "Unknown error")
     if kernel.starting then
       text = start_error(kernel.python_path, msg.error or "Unknown error")
