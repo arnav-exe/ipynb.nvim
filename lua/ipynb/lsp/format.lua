@@ -265,7 +265,8 @@ end
 ---@param state NotebookState
 ---@param cell_idx number
 ---@param callback fun(changed: boolean|nil)|nil Called after formatting completes, without `changed` if it failed
-function M.format_cell(state, cell_idx, callback)
+---@param join_tick number|nil Join the undo step before this one if the notebook still has this changedtick
+function M.format_cell(state, cell_idx, callback, join_tick)
   local cells_mod = require('ipynb.cells')
   local shadow = require('ipynb.lsp.shadow')
   local diagnostics = require('ipynb.lsp.diagnostics')
@@ -401,11 +402,15 @@ function M.format_cell(state, cell_idx, callback)
         vim.bo[state.facade_buf].modifiable = true
         local folding = require('ipynb.folding')
         folding.remember(state)
+        if join_tick == vim.api.nvim_buf_get_changedtick(state.facade_buf) then
+          vim.api.nvim_buf_call(state.facade_buf, function() vim.cmd('undojoin') end)
+        end
         pcall(vim.api.nvim_buf_set_lines, state.facade_buf, current_start, current_end + 1, false, new_lines)
         folding.restore(state)
         if not in_edit_session then
           vim.bo[state.facade_buf].modifiable = false
         end
+        require('ipynb.edit').end_undo_step(state)
 
         -- Update edit buffer if the cell is being edited (for when formatting from edit float)
         -- Skip sync since we already updated facade above
@@ -462,6 +467,7 @@ function M.format_all_cells(state, callback)
   end
 
   local formatted = 0
+  local last_tick -- of the notebook after the last change, so that all cells are one undo step
 
   local function format_next(idx)
     if idx > #code_cells then
@@ -478,10 +484,13 @@ function M.format_all_cells(state, callback)
 
     local cell_idx = code_cells[idx]
     M.format_cell(state, cell_idx, function(changed)
-      if changed then formatted = formatted + 1 end
+      if changed then
+        formatted = formatted + 1
+        last_tick = vim.api.nvim_buf_get_changedtick(state.facade_buf)
+      end
       -- Process next cell
       format_next(idx + 1)
-    end)
+    end, last_tick)
   end
 
   format_next(1)

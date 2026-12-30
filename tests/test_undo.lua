@@ -809,8 +809,7 @@ h.run_test("undo_tree_commands_keep_cells_in_sync", function()
 	end)
 end)
 
--- Neovim puts the edit into the undo step of the conversion, so that step ends with other text than it began with
-h.run_test("going_back_to_a_conversion_and_an_edit_in_one_step_keeps_cells", function()
+h.run_test("going_back_to_an_edit_after_a_conversion_keeps_cells", function()
 	in_another_nvim(function(cells, press)
 		press("gg]]<CR>")
 		press("\\km")

@@ -253,7 +253,9 @@ function M.set_cell_type(state, cell_idx, cell_type)
   local state_mod = require('ipynb.state')
   state_mod.set_cell_type(state, cell_idx, cell_type)
   M.refresh(state)
-  require('ipynb.edit').refresh_cell_type(state)
+  local edit_mod = require('ipynb.edit')
+  edit_mod.end_undo_step(state)
+  edit_mod.refresh_cell_type(state)
 end
 
 return M

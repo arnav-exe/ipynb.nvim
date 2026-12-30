@@ -777,6 +777,16 @@ local function sync_pending_edit(state, edit)
   return true
 end
 
+---End the notebook's undo step, so that the next change can be undone on its own. Neovim does this between two
+---commands, but only for the current buffer, and in Cell mode that is the cell's buffer.
+---@param state NotebookState
+function M.end_undo_step(state)
+  if state.edit_state then state.edit_state.insert_synced = false end
+  vim.api.nvim_buf_call(state.facade_buf, function()
+    vim.cmd('let &undolevels = &undolevels')
+  end)
+end
+
 -- Completion can request the current text before the TextChangedI callback.
 -- Both callers must update undo grouping, cell boundaries and the shadow together.
 function M.sync_edit(state, inserting)
@@ -799,10 +809,7 @@ function M.sync_edit(state, inserting)
   if inserting then
     edit.insert_synced = edit.insert_synced or changed
   elseif changed or edit.insert_synced then
-    edit.insert_synced = false
-    vim.api.nvim_buf_call(state.facade_buf, function()
-      vim.cmd('let &undolevels = &undolevels')
-    end)
+    M.end_undo_step(state)
   end
 end
 
