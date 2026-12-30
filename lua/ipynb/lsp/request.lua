@@ -112,6 +112,15 @@ function M.register_interceptor(method, handler)
   table.insert(interceptors[method], handler)
 end
 
+-- Neovim handles the answers to these in the window that asked, which is gone if it was a cell that was left
+local window_methods = {
+  ['textDocument/declaration'] = true,
+  ['textDocument/definition'] = true,
+  ['textDocument/implementation'] = true,
+  ['textDocument/prepareRename'] = true,
+  ['textDocument/typeDefinition'] = true,
+}
+
 -- Some pickers build params in the notebook window, then omit the request
 -- buffer when dispatching asynchronously from the cell editor.
 local position_buffers = setmetatable({}, { __mode = 'k' })
@@ -164,9 +173,11 @@ local function wrap_client(client, shadow_buf)
   local function orig_request(self, method, params, handler, bufnr)
     local state = handler and state_mod.get_by_shadow(bufnr)
     if state then
-      local answer = handler
+      local answer, win = handler, vim.api.nvim_get_current_win()
       handler = function(...)
-        if state.shadow_buf == bufnr then return answer(...) end
+        if state.shadow_buf ~= bufnr then return end
+        if window_methods[method] and not vim.api.nvim_win_is_valid(win) then return end
+        return answer(...)
       end
     end
     return send(self, method, params, handler, bufnr)

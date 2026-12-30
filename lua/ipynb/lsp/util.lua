@@ -71,13 +71,11 @@ function M.attach_client(client, bufnr)
   end
   client.attached_buffers[bufnr] = true
   -- Let Neovim map K if nothing else does, but not set its other defaults, which are for real clients
-  if vim.lsp._set_defaults then
-    vim.lsp._set_defaults({
-      supports_method = function(_, method)
-        return method == 'textDocument/hover' and client:supports_method(method)
-      end,
-    }, bufnr)
-  end
+  pcall(vim.lsp._set_defaults, {
+    supports_method = function(_, method)
+      return method == 'textDocument/hover' and client:supports_method(method)
+    end,
+  }, bufnr)
   vim.api.nvim_exec_autocmds('LspAttach', {
     buffer = bufnr,
     modeline = false,

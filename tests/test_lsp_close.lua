@@ -36,11 +36,14 @@ local function server_cmd(dispatchers)
           documentHighlightProvider = true,
           hoverProvider = true,
           completionProvider = vim.empty_dict(),
+          declarationProvider = true,
           definitionProvider = true,
           documentRangeFormattingProvider = true,
           documentSymbolProvider = true,
           referencesProvider = true,
-          renameProvider = true,
+          implementationProvider = true,
+          renameProvider = { prepareProvider = true },
+          typeDefinitionProvider = true,
           signatureHelpProvider = vim.empty_dict(),
         } }
       elseif uri then
@@ -350,6 +353,54 @@ h.run_test('every_buffer_is_attached_once', function()
   end
 end)
 
+-- :bdelete keeps the buffer of a cell, but removes its keys (:bwipeout removes the buffer)
+h.run_test('cell_gets_its_keys_again_after_it_was_deleted', function()
+  with_lsp_keys(function()
+    local events = {}
+    local group = vim.api.nvim_create_augroup('test_lsp_close', { clear = true })
+    vim.api.nvim_create_autocmd({ 'LspAttach', 'LspDetach' }, { group = group, callback = function(args)
+      if args.buf ~= h.get_facade_buf() then table.insert(events, args.event) end
+    end })
+    local ok, err = pcall(function()
+      open('deleted')
+      h.enter_cell(1)
+      for _, close in ipairs({ 'bdelete', 'bdelete!', 'bwipeout', 'bwipeout!' }) do
+        events = {}
+        vim.cmd(close)
+        vim.wait(50)
+        h.assert_false(h.is_in_edit_float(), close .. ' should close the cell')
+        for _ = 1, 2 do
+          h.enter_cell(1)
+          h.assert_true(has_key('gd'), 'gd after :' .. close)
+          h.assert_true(has_key('K'), 'K after :' .. close)
+          h.exit_cell()
+        end
+        h.assert_eq(table.concat(events, ' '), 'LspDetach LspAttach', close)
+        h.enter_cell(1)
+      end
+    end)
+    vim.api.nvim_del_augroup_by_id(group)
+    assert(ok, err)
+  end)
+end)
+
+h.run_test('cell_gets_its_keys_if_neovim_cannot_set_its_defaults', function()
+  local set_defaults = vim.lsp._set_defaults
+  vim.lsp._set_defaults = function(real_client, buf)
+    if not real_client.id then error('a stand-in no longer works') end
+    set_defaults(real_client, buf)
+  end
+  local ok, err = pcall(with_lsp_keys, function()
+    open('defaults')
+    h.assert_true(has_key('gd'), 'gd in the notebook')
+    h.enter_cell(1)
+    h.assert_true(has_key('gd'), 'gd in a cell')
+    assert_no_error('After opening a cell')
+  end)
+  vim.lsp._set_defaults = set_defaults
+  assert(ok, err)
+end)
+
 h.run_test('k_shows_hover_without_a_mapping', function()
   open('hover')
   local function press_k(what)
@@ -404,6 +455,26 @@ h.run_test('answers_for_a_closed_notebook_are_dropped', function()
       for _, answer in ipairs(answers) do answer() end
       assert_no_error(name .. (in_cell and ' in a cell' or ' in the notebook'))
     end
+  end
+end)
+
+h.run_test('answers_for_a_cell_that_was_left_are_dropped', function()
+  local lsp = vim.lsp.buf
+  for name, action in pairs({
+    declaration = lsp.declaration, definition = lsp.definition, implementation = lsp.implementation,
+    rename = lsp.rename, type_definition = lsp.type_definition,
+  }) do
+    local state = open('left')
+    h.enter_cell(2)
+    held = {}
+    action()
+    local answers = held
+    held = nil
+    h.assert_true(#answers > 0, name .. ' should ask the server')
+    h.feedkeys('<Esc>')
+    h.assert_eq(state.edit_state, nil, '<Esc> should close the cell')
+    for _, answer in ipairs(answers) do answer() end
+    assert_no_error(name)
   end
 end)
 

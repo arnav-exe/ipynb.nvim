@@ -407,7 +407,6 @@ local function get_or_create_edit_buf(cell, lines)
     -- :bdelete and reopening that is another one, although the notebook's buffer number is the same.
     vim.b[existing].notebook_sync_attached = nil
     vim.b[existing].notebook_keymaps_set = nil
-    require('ipynb.lsp.util').detach_clients(existing)
     cell.edit_buf = existing
     return existing
   end
@@ -617,6 +616,8 @@ function M.open(state, mode)
 
   -- Setup keymaps (once per buffer)
   if vim.b[buf].notebook_keymaps_set ~= state.facade_buf then
+    -- :bdelete removes the keys of the buffer, also those from LspAttach, which has to fire again then
+    require('ipynb.lsp.util').detach_clients(buf)
     M.setup_edit_keymaps(state)
     vim.b[buf].notebook_keymaps_set = state.facade_buf
   end
