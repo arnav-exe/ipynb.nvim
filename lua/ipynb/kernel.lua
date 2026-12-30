@@ -6,6 +6,7 @@ local M = {}
 ---@class KernelState
 ---@field job_id number|nil Job handle for Python bridge
 ---@field connected boolean Whether kernel is connected
+---@field starting boolean Whether a start was requested and has not succeeded or failed yet
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
 ---@field execution_state string Current state: "idle", "busy", "starting"
@@ -19,6 +20,7 @@ local function create_kernel_state()
   return {
     job_id = nil,
     connected = false,
+    starting = false,
     kernel_id = nil,
     kernel_name = "python3",
     execution_state = "idle",
@@ -245,6 +247,7 @@ local function handle_message(state, msg)
 
   elseif msg_type == "kernel_started" then
     kernel.connected = true
+    kernel.starting = false
     kernel.kernel_id = msg.kernel_id
     kernel.kernel_name = msg.kernel_name
     kernel.execution_state = "idle"
@@ -270,6 +273,7 @@ local function handle_message(state, msg)
 
   elseif msg_type == "kernel_connected" then
     kernel.connected = true
+    kernel.starting = false
     kernel.execution_state = "idle"
     redraw_execution(state)
     vim.schedule(function()
@@ -349,6 +353,7 @@ local function handle_message(state, msg)
     close_input_prompt(state)
 
   elseif msg_type == "error" then
+    kernel.starting = false
     vim.schedule(function()
       vim.notify("Kernel error: " .. (msg.error or "Unknown error"), vim.log.levels.ERROR)
     end)
@@ -518,6 +523,7 @@ function M.start_bridge(state, python_path)
       end
       state.kernel.job_id = nil
       state.kernel.connected = false
+      state.kernel.starting = false
       reset_execution(state)
       vim.schedule(function()
         close_input_prompt(state)
@@ -608,13 +614,24 @@ function M.connect(state, opts)
     return true
   end
 
+  if state.kernel and state.kernel.starting then
+    vim.notify('Kernel is still starting. Use :NotebookKernelShutdown to cancel.', vim.log.levels.WARN)
+    return true
+  end
+
   if not M.start_bridge(state, opts.python_path) then
     return false
   end
+  state.kernel.starting = true
 
+  local job = state.kernel.job_id
   local kernel_name = M.get_kernel_name(state)
 
   vim.defer_fn(function()
+    -- This start failed or was shut down; the current bridge may belong to a newer one.
+    if state.kernel.job_id ~= job then
+      return
+    end
     if opts.connection_file then
       send_command(state, {
         action = "connect",
@@ -754,6 +771,7 @@ function M.shutdown(state)
   end
   if state.kernel then
     state.kernel.connected = false
+    state.kernel.starting = false
     reset_execution(state)
   end
 end
