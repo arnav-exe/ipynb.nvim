@@ -8,6 +8,14 @@ M.results = {
 	errors = {},
 }
 
+---Tell tests/run_all.lua how a test went, if it started this file
+---@param result { status: "pass"|"fail"|"retry"|"done", name: string?, error: string? }
+local function report(result)
+	if vim.env.IPYNB_TEST_RESULTS then
+		vim.fn.writefile({ vim.json.encode(result) }, vim.env.IPYNB_TEST_RESULTS, "a")
+	end
+end
+
 ---Run a single test with error handling
 ---@param name string Test name
 ---@param fn function Test function
@@ -16,6 +24,14 @@ function M.run_test(name, fn)
 	M.close_all_notebooks()
 
 	local ok, err = pcall(fn)
+	if not ok and vim.list_contains(vim.split(vim.env.IPYNB_TEST_RETRIES or "", ","), name) then
+		print("  RETRY: " .. name)
+		print("        " .. tostring(err))
+		report({ status = "retry", name = name, error = tostring(err) })
+		M.close_all_notebooks()
+		ok, err = pcall(fn)
+	end
+	report({ status = ok and "pass" or "fail", name = name, error = not ok and tostring(err) or nil })
 	if ok then
 		print("  PASS: " .. name)
 		M.results.passed = M.results.passed + 1
@@ -29,6 +45,7 @@ end
 
 ---Print final test summary
 function M.summary()
+	report({ status = "done" })
 	print("")
 	print(string.rep("=", 60))
 	print(string.format("Results: %d passed, %d failed", M.results.passed, M.results.failed))

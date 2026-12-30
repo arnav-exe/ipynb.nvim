@@ -125,7 +125,7 @@ end
 require('ipynb').setup({
   shadow = {
     location = 'workspace',
-    dir = 'ipynb.nvim',
+    dir = vim.env.IPYNB_TEST_SHADOW_DIR or 'ipynb.nvim',
   },
 })
 

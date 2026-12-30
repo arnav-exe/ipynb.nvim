@@ -16,6 +16,7 @@ wheels/
 
 # Test sandbox
 tests/.nvim-test/
+tests/fixtures/ipynb.nvim/
 
 # Tree-sitter build artifacts and CLI
 tree-sitter-ipynb/tree-sitter
