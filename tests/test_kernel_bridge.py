@@ -10,6 +10,7 @@ import subprocess
 import time
 import json
 import os
+import queue
 import sys
 import threading
 from unittest.mock import Mock
@@ -197,6 +198,7 @@ def test_large_stderr_is_read_and_only_its_end_kept():
 def test_failed_restart_says_which_command_failed():
     """The plugin hides the old kernel's output until it knows how the restart ended."""
     manager, client = Mock(), Mock()
+    client.get_shell_msg.side_effect = client.get_iopub_msg.side_effect = queue.Empty
     for failing in (manager.restart_kernel, client.wait_for_ready):
         failing.side_effect = RuntimeError("no kernel")
         bridge = new_bridge()

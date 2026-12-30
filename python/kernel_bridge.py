@@ -6,6 +6,7 @@ Communicates with Neovim via JSON over stdin/stdout.
 Uses jupyter_client to manage kernel connections.
 """
 
+import asyncio
 from datetime import datetime
 import json
 import os
@@ -22,6 +23,7 @@ from inspect_parsers import get_parser
 
 try:
     import jupyter_client
+    import zmq
 except ImportError:
     print(json.dumps({
         "type": "error",
@@ -51,6 +53,7 @@ class KernelBridge:
         self.running = True
         self.shutting_down = False
         self.owns_kernel = False
+        self.disconnected: Optional[zmq.Socket] = None
         self.kernel_stderr = bytearray()
         self.stderr_thread: Optional[threading.Thread] = None
         self.output_queue = queue.Queue()
@@ -95,6 +98,7 @@ class KernelBridge:
             self.stderr_thread.join(timeout=1)  # ends when the kernel is dead
             lines = self.kernel_stderr.decode(errors="replace").strip().splitlines()
             raise RuntimeError("\n".join([str(e), *lines[-10:]])) from e
+        self.kernel_stderr.clear()  # What it says from now on may explain its death.
 
     def start_kernel(self, kernel_name: str = "python3") -> bool:
         """Start a new Jupyter kernel."""
@@ -142,6 +146,10 @@ class KernelBridge:
             self.kernel_manager.load_connection_file()
             self.kernel_client = self.kernel_manager.client()
             self.kernel_client.start_channels()
+            # Gets a message when the kernel's end of the connection is closed.
+            monitor = self.kernel_client.shell_channel.socket.get_monitor_socket(zmq.EVENT_DISCONNECTED)
+            # jupyter_client 7 has asyncio sockets, whose poll() does not answer directly.
+            self.disconnected = zmq.Socket.shadow(monitor.underlying)
             self.kernel_client.wait_for_ready(timeout=30)
 
             self._start_iopub_listener()
@@ -166,6 +174,29 @@ class KernelBridge:
             })
             return False
 
+    def _cause_of_death(self) -> Optional[str]:
+        """What to tell the user if the kernel is gone, or None if it is still there."""
+        if not self.owns_kernel:
+            # Only the owner can see the process. A missing heartbeat would prove
+            # nothing, because some kernels answer it only between two cells.
+            if self.disconnected.poll(0):
+                return "Lost the connection to the kernel: it has ended or was restarted"
+            return None
+        if self.kernel_manager.is_alive():
+            return None
+        code = asyncio.run(self.kernel_manager.provisioner.poll())
+        if code == -9:
+            cause = "killed, maybe out of memory"
+        elif code < 0:
+            cause = signal.strsignal(-code) or f"signal {-code}"
+        else:
+            cause = f"exit code {code}"
+        self.stderr_thread.join(timeout=1)
+        lines = self.kernel_stderr.decode(errors="replace").strip().splitlines()
+        if lines:
+            cause += ": " + lines[-1][:200]
+        return f"Kernel died ({cause}). Use :NotebookKernelStart"
+
     def _start_iopub_listener(self):
         """Start a thread to listen for iopub messages."""
         def listener():
@@ -174,7 +205,11 @@ class KernelBridge:
                     msg = self.kernel_client.get_iopub_msg(timeout=0.5)
                     self._handle_iopub_message(msg)
                 except queue.Empty:
-                    continue
+                    cause = self._cause_of_death()
+                    # Not if a restart or shutdown() ends it.
+                    if cause and self.running and not self.pause_iopub.is_set():
+                        self.send_message({"type": "kernel_died", "error": cause})
+                        return
                 except Exception as e:
                     if self.running:
                         self.send_message({
@@ -447,7 +482,7 @@ class KernelBridge:
                 self.send_message({"type": "restarted"})
             except Exception as e:
                 self.send_message({
-                    "type": "error",
+                    "type": "kernel_died" if self.owns_kernel else "error",
                     "error": f"Failed to restart: {str(e)}",
                     "action": "restart"
                 })

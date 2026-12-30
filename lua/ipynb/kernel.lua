@@ -408,6 +408,13 @@ local function handle_message(state, msg)
     reset_execution(state)
     close_input_prompt(state)
 
+  elseif msg_type == "kernel_died" then
+    -- Stop the bridge too: the next start may be given another Python.
+    M.shutdown(state)
+    vim.schedule(function()
+      vim.notify(msg.error, vim.log.levels.ERROR)
+    end)
+
   elseif msg_type == "error" then
     if msg.action == "restart" then -- and not an earlier command that failed before the restart began
       kernel.restarting = nil
@@ -556,12 +563,12 @@ function M.start_bridge(state, python_path)
     on_stdout = function(job, data, _)
       data[1] = stdout_pending .. (data[1] or "")
       stdout_pending = table.remove(data) or ""
-      -- Drop the last words of a bridge being shut down (its "shutdown"
-      -- message would mark a newer kernel disconnected).
-      if not (state.kernel and state.kernel.job_id == job) then
-        return
-      end
       for _, line in ipairs(data) do
+        -- Drop the last words of a bridge being shut down (its "shutdown"
+        -- message would mark a newer kernel disconnected).
+        if not (state.kernel and state.kernel.job_id == job) then
+          return
+        end
         if line ~= "" then
           local ok, msg = pcall(vim.json.decode, line)
           if ok and msg then
@@ -823,7 +830,7 @@ function M.restart(state, clear_outputs)
   if state._input_state then
     M.interrupt(state)
   end
-  if state.kernel and state.kernel.job_id then
+  if state.kernel then
     if clear_outputs then
       state.kernel.restarting = state.kernel.connected
       require("ipynb.output").clear_all_outputs(state)
@@ -837,7 +844,11 @@ function M.restart(state, clear_outputs)
       require("ipynb.state").mark_if_unsaved(state)
       require("ipynb.visuals").render_all(state)
     end
-    send_command(state, { action = "restart" })
+    if state.kernel.job_id then
+      send_command(state, { action = "restart" })
+    else -- it died or was shut down
+      M.connect(state, { python_path = state.kernel.python_path })
+    end
   end
 end
 
