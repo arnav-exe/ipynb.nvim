@@ -43,6 +43,17 @@ local function encode_string(str)
   end) .. '"'
 end
 
+---@param num number
+---@return string
+local function encode_number(num)
+  if num ~= num then
+    return 'NaN'
+  elseif math.abs(num) == math.huge then
+    return num > 0 and 'Infinity' or '-Infinity'
+  end
+  return vim.json.encode(num)
+end
+
 ---Encode like nbformat.write (sorted keys, 1-space indent, compact empty
 ---containers), except for what the file had in another style
 ---@param value any
@@ -52,6 +63,8 @@ end
 local function encode_json(value, nl, style)
   if type(value) == 'string' then
     return style.strings[value] or encode_string(value)
+  elseif type(value) == 'number' then
+    return encode_number(value)
   elseif type(value) ~= 'table' then
     return vim.json.encode(value)
   elseif next(value) == nil then

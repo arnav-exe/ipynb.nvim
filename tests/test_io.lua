@@ -1011,6 +1011,11 @@ local JUPYTER = ([==[
     {
      "data": {
       "application/json": {
+       "B": [
+        NaN,
+        Infinity,
+        -Infinity
+       ],
        "empty": [
         [],
         {}
@@ -1131,6 +1136,21 @@ local function numbers_notebook(numbers)
     .. ' {"cell_type": "raw", "id": "b", "metadata": {}, "source": []}],'
     .. ' "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'):format(numbers[1], table.concat(numbers, ', '))
 end
+
+---The numbers in the output of the notebook's only code cell
+local function saved_numbers(path)
+  return vim.split(save(path):match('"application/json": %[%s*(.-)%s*%]'), ',%s*')
+end
+
+h.run_test('notebook_with_nan_can_be_saved', function()
+  local numbers = { 'NaN', 'Infinity', '-Infinity' }
+  local path = open_text(numbers_notebook(numbers))
+  h.enter_cell(1)
+  h.append_line_to_edit('b')
+  h.exit_cell()
+  h.assert_eq(table.concat(saved_numbers(path), ' '), table.concat(numbers, ' '))
+  h.assert_false(vim.bo.modified, 'saved')
+end)
 
 -- Not valid in a notebook, but it can be opened: the last value counts.
 h.run_test('object_with_a_key_twice_can_be_saved', function()
