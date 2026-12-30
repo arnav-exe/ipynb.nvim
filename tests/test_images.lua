@@ -60,6 +60,28 @@ local function open_with_outputs(outputs)
   return state
 end
 
+---What is drawn under each cell. A figure is its size in columns x rows.
+local function drawn(state)
+  local ns = vim.api.nvim_create_namespace('notebook_outputs')
+  local cells = {}
+  for i, cell in ipairs(state.cells) do
+    local mark = vim.api.nvim_buf_get_extmark_by_id(state.facade_buf, ns, cell.output_extmark, { details = true })
+    local parts, last = {}, nil
+    for row = 2, #mark[3].virt_lines do -- the first row is the separator
+      local content, group = unpack(mark[3].virt_lines[row][1])
+      if group:match('^IpynbImage') then
+        if group ~= last then table.insert(parts, { vim.fn.strdisplaywidth(content), 0 }) end
+        parts[#parts][2] = parts[#parts][2] + 1
+      else
+        table.insert(parts, { content })
+      end
+      last = group
+    end
+    cells[i] = table.concat(vim.tbl_map(function(part) return table.concat(part, 'x') end, parts), '/')
+  end
+  return table.concat(cells, ', ')
+end
+
 ---The highlight group, and the image and placement id in its colors, of all figures
 local function ids(state)
   local result = {}
@@ -114,6 +136,18 @@ h.run_test('an_output_window_never_shows_the_figure_of_another_cell', function()
   local id = state.images['cell-2'][1].placement_id
   vim.cmd('close')
   h.assert_true(id ~= shown, 'The figure of cell 2 would appear in the output window of cell 1')
+end)
+
+h.run_test('max_width_limits_the_width_of_figures', function()
+  local images = require('ipynb.config').get().images
+  images.max_width = 25
+  local ok, err = pcall(function()
+    h.assert_eq(drawn(open_with_outputs({ { figure(50, 10), figure(20, 5) } })), '25x5/20x5')
+    images.max_width = 1000
+    h.assert_eq(drawn(open_with_outputs({ { figure(200, 10) } })), '78x4', 'The window is still a limit')
+  end)
+  images.max_width = nil
+  assert(ok, err)
 end)
 
 local success = h.summary()

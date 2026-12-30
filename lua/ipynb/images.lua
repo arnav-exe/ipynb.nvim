@@ -419,6 +419,8 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 		max_img_height = img_config.max_height or (vim.o.lines - height_padding)
 	end
 
+	text_width = math.min(text_width, img_config.max_width or text_width)
+
 	-- Calculate scaled dimensions
 	local img_width = native_width_cells or text_width
 	local img_height = native_height_cells or max_img_height
