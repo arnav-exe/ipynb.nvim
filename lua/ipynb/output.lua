@@ -386,6 +386,10 @@ end
 ---@param state NotebookState
 function M.render_all(state)
   vim.api.nvim_buf_clear_namespace(state.facade_buf, output_ns, 0, -1)
+  -- Ids start again from 1 now, so an id from before can name another cell's new mark
+  for _, cell in ipairs(state.cells) do
+    cell.output_extmark = nil
+  end
   -- Render each cell's outputs fully (including images) before moving to next cell
   -- This maintains correct text/image interleaving within each cell
   for i, cell in ipairs(state.cells) do

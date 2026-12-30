@@ -207,6 +207,66 @@ h.run_test('output_float_scrolls_through_every_row', function()
   vim.cmd('close')
 end)
 
+---Open a notebook with one code cell for each given text, which is the cell's saved output
+local function open_with_outputs(texts)
+  local cells = {}
+  for i, text in ipairs(texts) do
+    cells[i] = {
+      cell_type = 'code',
+      id = 'cell-' .. i,
+      metadata = vim.empty_dict(),
+      execution_count = i,
+      source = 'x = ' .. i,
+      outputs = { stream('stdout', text) },
+    }
+  end
+  local path = vim.fn.tempname() .. '.ipynb'
+  local notebook = { cells = cells, metadata = vim.empty_dict(), nbformat = 4, nbformat_minor = 5 }
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  return h.open_notebook_path(path)
+end
+
+---What is drawn under each cell: rows joined by "/", and by " + " if there are several marks
+local function drawn(state)
+  local ns = vim.api.nvim_create_namespace('notebook_outputs')
+  local cells = {}
+  for i in ipairs(state.cells) do
+    local first, last = require('ipynb.cells').get_cell_range(state, i)
+    local marks = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(state.facade_buf, ns, { first, 0 }, { last, -1 }, { details = true })) do
+      local rows = {}
+      for row = 2, #mark[4].virt_lines do -- the first row is the separator
+        local text, group = unpack(mark[4].virt_lines[row][1])
+        rows[#rows + 1] = group:match('^IpynbImage') and 'FIGURE' or text
+      end
+      marks[#marks + 1] = table.concat(rows, '/')
+    end
+    cells[i] = table.concat(marks, ' + ')
+  end
+  return table.concat(cells, ', ')
+end
+
+h.run_test('outputs_stay_drawn_when_cells_are_moved_and_pasted', function()
+  local state = open_with_outputs({ 'A', 'B', 'C', 'D' })
+  h.assert_eq(drawn(state), 'A, B, C, D')
+
+  h.feedkeys(']]<M-j>')
+  h.assert_eq(drawn(state), 'A, C, B, D', 'After moving cell 2 down')
+
+  h.feedkeys('gg]]dd')
+  h.assert_eq(drawn(state), 'A, B, D', 'After cutting cell 2')
+  h.feedkeys('Gp')
+  h.assert_eq(drawn(state), 'A, B, D, C', 'After pasting it at the end')
+end)
+
+h.run_test('clearing_a_converted_cell_keeps_the_other_outputs', function()
+  local state = open_with_outputs({ 'A', 'B', 'C' })
+  h.feedkeys(']]\\km')
+  h.feedkeys('\\ky')
+  h.feedkeys('\\kc')
+  h.assert_eq(drawn(state), 'A, , C')
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')
