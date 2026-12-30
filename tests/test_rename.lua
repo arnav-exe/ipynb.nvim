@@ -364,9 +364,28 @@ h.run_test('rename_skips_rows_of_saved_notebooks', function()
   cursor_on(state, 1, 'greet')
   rename('welcome')
   assert_notebook(state, IMPORT_RENAMED)
-  h.assert_eq(messages[1].text, 'Renamed 2 occurrences, but not in closed notebooks: closed.ipynb')
+  h.assert_eq(messages[1].text, 'Renamed 2 occurrences, but not in ' .. vim.fn.fnamemodify(closed, ':~:.'))
   h.assert_eq(vim.fn.bufnr(closed), -1, 'The closed notebook should not be opened')
   h.assert_true(vim.deep_equal(vim.fn.readfile(closed), before), 'The closed notebook should not change')
+end)
+
+h.run_test('rename_names_an_open_notebook_that_it_did_not_reach', function()
+  new_server()
+  -- In a nested project, the other notebook has a client of its own. This one only knows the saved file.
+  local other = open(IMPORT, new_dir() .. '/nested.ipynb')
+  local state = open(IMPORT)
+  server.docs[vim.uri_from_fname(other.shadow_path)] = nil
+  server.extra = {
+    document_change(vim.uri_from_fname(state.source_path) .. '#0', 0, 6, 11, 'welcome'),
+    document_change(vim.uri_from_fname(other.source_path) .. '#0', 0, 6, 11, 'welcome'),
+    document_change(vim.uri_from_fname(other.source_path) .. '#1', 0, 6, 11, 'welcome'),
+  }
+  cursor_on(state, 1, 'greet')
+  rename('welcome')
+  assert_notebook(state, IMPORT_RENAMED)
+  assert_notebook(other, IMPORT)
+  h.assert_eq(messages[1].text, 'Renamed 2 occurrences, but not in ' .. vim.fn.fnamemodify(other.source_path, ':~:.'))
+  h.assert_eq(messages[1].level, vim.log.levels.WARN)
 end)
 
 h.run_test('rename_of_a_module_renames_its_file', function()

@@ -862,7 +862,8 @@ end
 function M.apply_workspace_edit(workspace_edit, client)
   -- Sort the document changes by owner:
   --   shadow document of an open notebook -> that notebook
-  --   cells of a saved .ipynb file        -> skipped, closed notebooks are named in the message
+  --   cells of a saved .ipynb file        -> skipped, and the message names the file, unless
+  --                                          that notebook got edits for its shadow document
   --   everything else                     -> vim.lsp.util.apply_workspace_edit
   -- Stage the notebook edits with action_edits.stage, then apply them with cell_edits.apply
 end

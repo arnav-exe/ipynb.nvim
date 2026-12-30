@@ -67,7 +67,7 @@ function M.apply_workspace_edit(workspace_edit, client)
     end
   end
 
-  local notebooks, others, closed, count = {}, {}, {}, 0
+  local notebooks, others, saved, count = {}, {}, {}, 0
   for _, change in ipairs(changes) do
     local path = change.edits and vim.uri_to_fname(change.textDocument.uri)
     local state = path and require('ipynb.state').get_by_path(path)
@@ -76,9 +76,8 @@ function M.apply_workspace_edit(workspace_edit, client)
       table.insert(notebooks[state], change)
       count = count + #change.edits
     elseif path and path:match('%.ipynb$') then
-      -- Some servers also read saved notebooks. Those rows are relative to a
-      -- cell of the saved file, and an open notebook has its shadow document.
-      if not state then closed[vim.fs.basename(path)] = true end
+      -- Some servers also read saved notebooks, with rows relative to a cell.
+      saved[path] = state or false
     else
       -- Another file, or a file operation (renaming a module renames its file).
       table.insert(others, change)
@@ -114,10 +113,16 @@ function M.apply_workspace_edit(workspace_edit, client)
   end
 
   local message = string.format('Renamed %d occurrence%s', count, count == 1 and '' or 's')
-  if next(closed) then
-    message = message .. ', but not in closed notebooks: ' .. table.concat(vim.tbl_keys(closed), ', ')
+  -- Closed notebooks, and open ones that belong to another client.
+  local missed = {}
+  for path, state in pairs(saved) do
+    if not notebooks[state] then table.insert(missed, vim.fn.fnamemodify(path, ':~:.')) end
   end
-  vim.notify(message, next(closed) and vim.log.levels.WARN or vim.log.levels.INFO)
+  if #missed > 0 then
+    table.sort(missed)
+    message = message .. ', but not in ' .. table.concat(missed, ', ')
+  end
+  vim.notify(message, #missed > 0 and vim.log.levels.WARN or vim.log.levels.INFO)
 end
 
 ---Install the rename interceptor
