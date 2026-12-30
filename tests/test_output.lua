@@ -419,74 +419,135 @@ h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
   end
 end)
 
-h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
-  local function is_escape(item) return item ~= nil and #item > 1 and item:sub(1, 1) == '\27' end
-
-  ---The same rules, applied to one character or escape sequence at a time
-  local function expected_text(items)
-    local done, line, cursor = {}, {}, 0
-    for _, char in ipairs(items) do
-      if char == '\n' then
-        table.insert(done, table.concat(line) .. char)
-        line, cursor = {}, 0
-      elseif char == '\r' then
-        cursor = 0
-      elseif char == '\b' then
-        local last, reset = cursor, false
-        while is_escape(line[last]) do
-          reset = reset or line[last] == '\27[0m'
-          last = last - 1
-        end
-        if last > 0 then
-          table.remove(line, last)
-          cursor = cursor - 1
-          while reset and is_escape(line[last - 1]) do
-            last = last - 1
-            table.remove(line, last)
-            cursor = cursor - 1
-          end
-        end
-      elseif is_escape(char) then
-        cursor = cursor + 1
-        table.insert(line, cursor, char)
-      elseif char ~= '\0' then
-        for i = #line, cursor + 1, -1 do
-          if is_escape(line[i]) then table.remove(line, i) end
-        end
-        cursor = cursor + 1
-        line[cursor] = char
+---Apply carriage returns and so on to one character at a time. Escape sequences are just characters here.
+local function expected_text(chars)
+  local done, line, cursor = {}, {}, 0
+  for _, char in ipairs(chars) do
+    if char == '\n' then
+      table.insert(done, table.concat(line) .. char)
+      line, cursor = {}, 0
+    elseif char == '\r' then
+      cursor = 0
+    elseif char == '\b' then
+      if cursor > 0 then
+        table.remove(line, cursor)
+        cursor = cursor - 1
       end
+    elseif char ~= '\0' then
+      cursor = cursor + 1
+      line[cursor] = char
     end
-    return table.concat(done) .. table.concat(line)
   end
+  return table.concat(done) .. table.concat(line)
+end
 
+h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
   local alphabet = { 'a', 'b', ' ', '\t', 'é', '█', '日', '👩', '\226\128\141', '\204\129', '\r', '\r', '\b', '\n', '\0' }
-  local escapes = { '\27[31m', '\27[0m', '\27[38;5;214m', '\27[2K', '\27[A', '\27(B', '\27]8;;http://é.org\a', '\27]8;;\27\\', '\27=' }
-  for seed = 1, 4000 do
+  for seed = 1, 2000 do
     math.randomseed(seed)
-    local items, chars = {}, {}
+    local cell, chars, piece = {}, {}, ''
     for i = 1, 40 do
-      -- Half of the streams have escape sequences, which can be split at any place
-      local from = seed % 2 == 0 and math.random(4) == 1 and escapes or alphabet
-      items[i] = from[math.random(#from)]
-      vim.list_extend(chars, items[i] == '\0' and { '\0' } or vim.fn.split(items[i], '\\zs'))
-    end
-    local cell, piece = {}, ''
-    for i, char in ipairs(chars) do
-      piece = piece .. char
-      if i == #chars or math.random(4) == 1 then
+      chars[i] = alphabet[math.random(#alphabet)]
+      piece = piece .. chars[i]
+      if i == 40 or math.random(4) == 1 then
         output.append_output(cell, stream('stdout', piece))
         piece = ''
       end
     end
-    h.assert_eq(cell.outputs[1].text, expected_text(items), vim.inspect(items))
-    local rows = {}
-    for i, row in ipairs(output.render_output(cell.outputs[1])) do
-      rows[i] = row[1][1]
-    end
-    local expected_rows = vim.iter(items):filter(function(item) return not is_escape(item) end):totable()
-    h.assert_eq(table.concat(rows, '\n'), (expected_text(expected_rows):gsub('\n$', '')), vim.inspect(items))
+    h.assert_eq(cell.outputs[1].text, expected_text(chars), vim.inspect(chars))
   end
+end)
+
+---A slow and simple terminal: shows rows of characters, each with its color
+---@param text string
+---@return string
+local function on_a_terminal(text)
+  local codes = {
+    [''] = { color = '', bold = '' }, ['0'] = { color = '', bold = '' }, ['1'] = { bold = '!' }, ['22'] = { bold = '' },
+    ['31'] = { color = 'red' }, ['32'] = { color = 'green' }, ['orange'] = { color = 'orange' }, ['39'] = { color = '' },
+  }
+  local rows, row, cursor, style = {}, {}, 0, { color = '', bold = '' }
+  while text ~= '' do
+    local sequence, last = text:match('^\27%[([%d;]*)([A-Za-z])')
+    local link = text:match('^\27%][^\a]*\a')
+    local char = vim.fn.strcharpart(text, 0, 1)
+    text = text:sub(1 + #(link or sequence and '\27[' .. sequence .. last or char))
+    if last == 'm' then
+      for _, code in ipairs(vim.split(sequence:gsub('38;5;214', 'orange'), ';')) do
+        style = vim.tbl_extend('force', style, codes[code] or { color = code })
+      end
+    elseif last == 'K' then
+      row = vim.list_slice(row, 1, cursor)
+    elseif char == '\n' then
+      table.insert(rows, table.concat(row, ' '))
+      row, cursor = {}, 0
+    elseif char == '\r' then
+      cursor = 0
+    elseif char == '\b' then
+      table.remove(row, cursor)
+      cursor = math.max(cursor - 1, 0)
+    elseif not sequence and not link then
+      cursor = cursor + 1
+      row[cursor] = char .. style.color .. style.bold
+    end
+  end
+  return table.concat(rows, '\n') .. '\n' .. table.concat(row, ' ')
+end
+
+h.run_test('colored_text_is_saved_as_a_terminal_shows_it', function()
+  local parts = {
+    'a', 'bc', ' ', '█', '日', '\27[31m', '\27[1;32m', '\27[38;5;214m', '\27[39m', '\27[22m', '\27[0m', '\27[m',
+    '\27[31mr\27[0m', '\27[1;32mg\27[39m', '\27[K', '\r\27[K', '\27[A', '\27]8;;http://a.b\a', '\r', '\r', '\r', '\b', '\n',
+  }
+  local right, same = 0, 0
+  for seed = 1, 1000 do
+    math.randomseed(seed)
+    local text = ''
+    for _ = 1, 12 do text = text .. parts[math.random(#parts)] end
+    local chars = vim.fn.split(text, '\\zs')
+
+    -- In one piece, with a cut in any place, and in as many pieces as possible
+    local saved
+    for cut = 0, #chars do
+      local cell = {}
+      local pieces = cut == 0 and chars or { table.concat(chars, '', 1, cut), table.concat(chars, '', cut + 1) }
+      for _, piece in ipairs(pieces) do output.append_output(cell, stream('stdout', piece)) end
+      saved = saved or cell.outputs[1].text
+      h.assert_eq(cell.outputs[1].text, saved, ('%s, cut %d'):format(vim.inspect(text), cut))
+    end
+    h.assert_eq(on_a_terminal(saved), on_a_terminal(text), vim.inspect(text))
+
+    -- Treating codes as characters is right too when they cover codes of the same length
+    local as_characters = expected_text(chars)
+    if on_a_terminal(as_characters) == on_a_terminal(text) then
+      right, same = right + 1, same + (saved == as_characters and 1 or 0)
+    end
+  end
+  -- The others differ in codes that have no effect, because the text they were for is gone
+  h.assert_true(right > 300 and same / right > 0.9, ('%d of %d streams are saved in the same way'):format(same, right))
+end)
+
+h.run_test('only_text_that_is_overwritten_loses_its_color', function()
+  for _, case in ipairs({
+    { '2/9 \27[32m####\27[0m', '1/9 \27[32m####\27[0m', '\r2/9' },
+    { '/ Installing \27[1mnumpy\27[0m', '| Installing \27[1mnumpy\27[0m', '\r/' },
+    { 'X\27[31m123456789\27[0m', '\27[31m0123456789\27[0m\r', 'X' },
+    { '\27[1mNO\27[0m \27[31mfail\27[0m', '\27[32mOK\27[0m \27[31mfail\27[0m', '\r\27[1mNO\27[0m' },
+    { '\27[31mX\27[0m\27[31med\n\27[0mnext', '\27[31mred\r', 'X\27[0m\n', 'next' }, -- X is red, "next" is not
+    { 'XY\27]8;;http://a.b\27\\nk\27]8;;\27\\ end', '\27]8;;http://a.b\27\\link\27]8;;\27\\ end\r', 'X', 'Y' },
+    { '\27[Kstep 11 ok\n', 'step 10 done\r', '\27[Kstep 11 ok\n' },
+    { '\27[2KDone', 'Downloading \27[32m100%\27[0m\r\27', '[2KDone' },
+  }) do
+    local cell = {}
+    for i = 2, #case do output.append_output(cell, stream('stdout', case[i])) end
+    h.assert_eq(cell.outputs[1].text, case[1])
+  end
+
+  local cell = { outputs = { stream('stdout', '\27[31m| Installing\27[39m \27[1mnumpy\27[0m') } }
+  for i = 1, 100 do
+    output.append_output(cell, stream('stdout', '\r' .. (i % 2 == 0 and '\27[31m|\27[39m' or '\27[32m/\27[0m')))
+  end
+  h.assert_eq(cell.outputs[1].text, '\27[31m|\27[39m\27[31m Installing\27[39m \27[1mnumpy\27[0m', 'The codes of earlier updates should not add up')
 end)
 
 h.run_test('pieces_continue_text_that_was_not_streamed', function()
@@ -690,8 +751,7 @@ h.run_test('colored_progress_bars_stay_on_one_clean_row', function()
       end
     end
     output.append_output(cell, stream('stderr', '\n'))
-    local text = cell.outputs[1].text:gsub('^\27%[0m', '') -- the end of the color of what was removed
-    h.assert_eq(text, bar(9) .. '\n', name .. ': only the last state should be kept')
+    h.assert_eq(cell.outputs[1].text, bar(9) .. '\n', name .. ': only the last state should be kept')
     h.assert_eq(output.build_output_text(cell)[1], '9/9 ━━━━━━━━━')
   end
 

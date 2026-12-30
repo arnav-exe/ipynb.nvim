@@ -11,6 +11,14 @@ local M = {}
 ---@field evalue string|nil For error
 ---@field traceback string[]|nil For error
 
+---@class StreamState
+---@field text string
+---@field line_start number Offset of the last line in text, in bytes
+---@field cursor number Offset of the cursor in the last line, in bytes
+---@field line_style string Colors in effect at the start of the last line, as the numbers of an escape sequence
+---@field style string|nil Colors of the text to come, if they are not those in effect at the cursor
+---@field unfinished string Start of an escape sequence that is to overwrite text, and is not in text yet
+
 ---@class Cell
 ---@field id string Unique cell identifier
 ---@field type "code" | "markdown" | "raw"
@@ -29,7 +37,7 @@ local M = {}
 ---@field top_border_extmark number|nil Top border underline extmark
 ---@field output_extmark number|nil Output virtual lines extmark
 ---@field edit_buf number|nil Persistent edit buffer for this cell
----@field _stream_state { text: string, line_start: number, cursor: number }|nil Transient stream cursor state, and the text it belongs to
+---@field _stream_state StreamState|nil Transient stream cursor state, and the text it belongs to
 ---@field _rendering boolean|nil Whether render_outputs is drawing this cell
 ---@field outputs_unsaved boolean|nil Outputs or execution count changed since the notebook was last saved
 
