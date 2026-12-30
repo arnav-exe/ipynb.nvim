@@ -19,8 +19,7 @@ local function set_facade_lines(buf, start_line, end_line, lines)
   end
 end
 
----Fire LspAttach autocmd for edit buffer so user's keymaps work
----We set client.attached_buffers so buf_is_attached() returns true for keymaps.
+---Fire LspAttach autocmd for edit buffer so user's keymaps work, unless it was fired for that client before
 ---To prevent change tracking errors, we also install a handler to suppress them.
 ---@param state NotebookState
 ---@param edit_buf number
@@ -29,17 +28,8 @@ function M.fire_lsp_attach(state, edit_buf)
     return
   end
 
-  -- Get clients attached to shadow buffer and fire LspAttach for each
   for _, client in ipairs(vim.lsp.get_clients({ bufnr = state.shadow_buf })) do
-    -- Mark as attached so buf_is_attached() returns true (needed for keymaps)
-    client.attached_buffers[edit_buf] = true
-
-    -- Fire LspAttach autocmd to trigger user's keymap setup (LazyVim/Snacks)
-    vim.api.nvim_exec_autocmds('LspAttach', {
-      buffer = edit_buf,
-      modeline = false,
-      data = { client_id = client.id },
-    })
+    require('ipynb.lsp.util').attach_client(client, edit_buf)
   end
 end
 
@@ -417,7 +407,7 @@ local function get_or_create_edit_buf(cell, lines)
     -- :bdelete and reopening that is another one, although the notebook's buffer number is the same.
     vim.b[existing].notebook_sync_attached = nil
     vim.b[existing].notebook_keymaps_set = nil
-    vim.b[existing].notebook_lsp_attach_fired = nil
+    require('ipynb.lsp.util').detach_clients(existing)
     cell.edit_buf = existing
     return existing
   end
@@ -635,12 +625,8 @@ function M.open(state, mode)
   -- Fire LspAttach for code cells so user's LSP keymaps (gr, gd, K, etc.) get set up
   -- This is needed because user's keymaps are typically set in LspAttach callbacks,
   -- not FileType callbacks. Setting filetype alone isn't enough.
-  if cell.type == 'code' and not vim.b[buf].notebook_lsp_attach_fired then
-    vim.b[buf].notebook_lsp_attach_fired = true
-    M.fire_lsp_attach(state, buf)
-  end
-
   if cell.type == 'code' then
+    M.fire_lsp_attach(state, buf)
     require('ipynb.lsp.references').setup_keys(state)
   end
 

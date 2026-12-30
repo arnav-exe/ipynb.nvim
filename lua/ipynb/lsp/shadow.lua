@@ -204,35 +204,18 @@ function M.create_shadow(state)
         return
       end
 
-      -- Avoid duplicate LspAttach emissions per buffer/client
-      state._lsp_attach_emitted = state._lsp_attach_emitted or {}
-      local function emit_for_buf(bufnr)
-        if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
-          return
-        end
-        state._lsp_attach_emitted[bufnr] = state._lsp_attach_emitted[bufnr] or {}
-        if state._lsp_attach_emitted[bufnr][client_id] then
-          return
-        end
-        -- Mark as attached so Snacks.util.lsp.on can see it
-        local client = vim.lsp.get_client_by_id(client_id)
-        if client and client.attached_buffers then
-          client.attached_buffers[bufnr] = true
-        end
-        state._lsp_attach_emitted[bufnr][client_id] = true
-        vim.api.nvim_exec_autocmds('LspAttach', {
-          buffer = bufnr,
-          data = { client_id = client_id },
-        })
+      local client = vim.lsp.get_client_by_id(client_id)
+      if not client then
+        return
       end
 
-      -- Emit LspAttach for facade buffer
-      emit_for_buf(state.facade_buf)
+      local util = require('ipynb.lsp.util')
+      util.attach_client(client, state.facade_buf)
+      -- Closed cells follow when they are opened (see edit.lua)
       if state.edit_state and state.cells[state.edit_state.cell_idx].type == 'code' then
+        util.attach_client(client, state.edit_state.buf)
         require('ipynb.lsp.references').setup_keys(state)
       end
-
-      -- Edit buffers already fire LspAttach in edit.lua (see M.fire_lsp_attach).
     end,
   })
 
