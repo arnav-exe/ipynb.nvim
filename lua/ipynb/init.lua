@@ -172,6 +172,16 @@ function M.setup(opts)
     end,
   })
 
+  -- With a range or >> Neovim does not trigger BufWriteCmd and would write the raw buffer text
+  vim.api.nvim_create_autocmd({ 'FileWriteCmd', 'FileAppendCmd' }, {
+    pattern = '*.ipynb',
+    group = 'NotebookWrite',
+    callback = function()
+      -- Not error(), which adds a stack trace. This also makes :write fail in scripts.
+      vim.api.nvim_echo({ { 'Only the whole notebook can be written: use :w without a range or >>' } }, true, { err = true })
+    end,
+  })
+
   -- Buffers are unloaded but never deleted on exit, so the BufDelete cleanup
   -- in facade.create does not run: clean up every open notebook here.
   vim.api.nvim_create_autocmd('VimLeavePre', {
