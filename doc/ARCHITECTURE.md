@@ -147,7 +147,7 @@ tree-sitter-ipynb/
 │   ├── highlights.scm # Syntax highlighting queries
 │   ├── injections.scm # Dynamic language injection via custom directive
 │   └── folds.scm      # Folding queries (cell content only)
-└── parser.so          # Local dev build (not shipped - auto-compiled via nvim-treesitter)
+└── parser.so          # Local dev build (not shipped)
 
 tests/
 ├── run_all.sh             # Test runner script (./tests/run_all.sh)
@@ -164,7 +164,7 @@ tests/
 ├── test_lsp.lua           # LSP proxy and shadow buffer tests
 ├── test_lsp_go.lua        # LSP navigation tests
 ├── test_treesitter.lua    # Treesitter parser tests
-├── test_treesitter_autoinstall.lua # Treesitter auto-install tests
+├── test_parser_update.lua # Tests for compiling a missing or outdated parser
 ├── test_source_splitting.py # Source splitting tests (Python)
 └── test_kernel_bridge.py  # Kernel bridge tests (Python)
 ```
@@ -1030,14 +1030,7 @@ vim.treesitter.start(buf, 'ipynb')
 
 **Building the parser:**
 
-The parser is automatically compiled via nvim-treesitter on first plugin load. No manual steps required:
-
-```lua
-{
-  "user/ipynb.nvim",
-  dependencies = { "nvim-treesitter/nvim-treesitter" },
-}
-```
+The plugin compiles the parser with `cc` when the first notebook is opened (`ensure_parser()` in `init.lua`), and again at startup when its sources are newer. No manual steps required.
 
 **Development: Regenerating the parser**
 
@@ -1068,9 +1061,9 @@ tree-sitter test
 tree-sitter build -o parser.so
 ```
 
-Then in Neovim, run `:TSInstall! ipynb` to recompile, or restart Neovim (auto-compiles on load).
+Then restart Neovim, which recompiles the outdated parser.
 
-**Important:** The `src/` directory contains generated C code and must be committed to git. Users don't need tree-sitter-cli installed - nvim-treesitter compiles directly from `src/parser.c` and `src/scanner.c`.
+**Important:** The `src/` directory contains generated C code and must be committed to git. Users don't need tree-sitter-cli installed - the plugin compiles directly from `src/parser.c` and `src/scanner.c`.
 
 **Note:** If you rename the grammar (change `name` in `grammar.js`), you must also update the function names in `src/scanner.c` to match (e.g., `tree_sitter_<name>_external_scanner_*`).
 
@@ -1586,7 +1579,8 @@ require('ipynb').setup({
 **Required:**
 
 - Neovim 0.10+ (extmark features)
-- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) (parser compilation)
+- A C compiler that runs as `cc` (parser compilation)
+- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) (parsers of the notebook languages)
 - LSP server for your notebook language (pyright for Python, julials for Julia, etc.)
 - `jupyter_client` Python package (for kernel execution)
 

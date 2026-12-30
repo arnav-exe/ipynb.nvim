@@ -26,21 +26,22 @@ local function is_outdated(path, parser_dir)
   return false
 end
 
----Compile the parser again. The old file is replaced in one step, and only by one that loads:
----other Neovim instances may be loading or recompiling it at the same time.
+---Compile the parser. An old file is replaced in one step, and only by one that loads:
+---other Neovim instances may be loading or compiling it at the same time.
 ---@param path string
 ---@param parser_dir string
 ---@return boolean success
-local function recompile_parser(path, parser_dir)
+local function compile_parser(path, parser_dir)
   local src = parser_dir .. '/src'
   -- Not in the parser folder, where nvim-treesitter takes every file for a parser
   local new = ('%s/ipynb-%d.so'):format(vim.fn.fnamemodify(path, ':h:h'), vim.uv.hrtime())
   local cmd = { 'cc', '-O2', '-shared', '-fPIC', '-I', src, src .. '/parser.c', src .. '/scanner.c', '-o', new }
-  local ok, result = pcall(function()
-    return vim.system(cmd):wait(60000)
+  local ok, compiled = pcall(function()
+    -- Without pipes, because wait() waits for all processes that have them open, also after a timeout
+    return vim.system(cmd, { stdout = false, stderr = false }):wait(10000).code == 0
   end)
   -- loadlib() does not register the parser with Neovim
-  if ok and result.code == 0 and package.loadlib(new, 'tree_sitter_ipynb') and vim.uv.fs_rename(new, path) then
+  if ok and compiled and package.loadlib(new, 'tree_sitter_ipynb') and vim.uv.fs_rename(new, path) then
     return true
   end
   vim.uv.fs_unlink(new)
@@ -86,7 +87,7 @@ local function setup_treesitter()
 
   -- Before the parser is loaded, because Neovim cannot replace a loaded one
   local parser = vim.api.nvim_get_runtime_file('parser/ipynb.*', false)[1]
-  if is_outdated(parser, parser_dir) and not recompile_parser(parser, parser_dir) then
+  if is_outdated(parser, parser_dir) and not compile_parser(parser, parser_dir) then
     vim.notify('[ipynb.nvim] Outdated parser, see :help ipynb-outdated-parser', vim.log.levels.WARN)
   end
 
@@ -96,46 +97,53 @@ local function setup_treesitter()
   if parser and vim.uv.fs_realpath(parser) ~= vim.uv.fs_realpath(build) and is_outdated(build, parser_dir) then
     vim.uv.fs_unlink(build)
   end
+end
 
-  -- Check if parser is already compiled and available
+---Compile the parser if Neovim has none that loads, as on a new installation
+function M.ensure_parser()
   if parser_available() then
-    return true
+    return
+  end
+  if vim.fn.executable('cc') == 0 then
+    vim.notify('[ipynb.nvim] Install a C compiler (cc), then :e for highlighting', vim.log.levels.WARN)
+    return
   end
 
-  -- Register with nvim-treesitter for compilation
-  local ok, parsers = pcall(require, 'nvim-treesitter.parsers')
-  if not ok then
-    vim.notify(
-      '[ipynb.nvim] Treesitter parser not found. Install nvim-treesitter and run :TSInstall ipynb',
-      vim.log.levels.WARN
-    )
-    return false
-  end
-
-  -- Also register immediately for TSInstall to work now
-  parsers.ipynb = {
-    install_info = {
-      path = parser_dir,
-    },
-  }
-
-  -- Auto-install parser if not available
-  vim.defer_fn(function()
-    if not parser_available() then
-      vim.notify('[ipynb.nvim] Compiling treesitter parser...', vim.log.levels.INFO)
-      -- Use pcall in case nvim-treesitter API changes
-      local install_ok, install_mod = pcall(require, 'nvim-treesitter.install')
-      if install_ok and install_mod.ensure_installed then
-        -- ensure_installed returns a function that takes language names
-        install_mod.ensure_installed('ipynb')
-      else
-        -- Fallback to command
-        vim.cmd('TSInstall! ipynb')
-      end
+  local plugin_root = util.get_plugin_root()
+  -- The second one is for a plugin folder without write permission
+  for _, dir in ipairs({ plugin_root, vim.fn.stdpath('data') .. '/site' }) do
+    local path = dir .. '/parser/ipynb.so'
+    pcall(vim.fn.mkdir, dir .. '/parser', 'p') -- fails if another instance creates it at the same time
+    -- Loaded by its path: Neovim does not search a `site` folder that was created after it started
+    if
+      compile_parser(path, plugin_root .. '/tree-sitter-ipynb')
+      and pcall(vim.treesitter.language.add, 'ipynb', { path = path })
+    then
+      return
     end
-  end, 100)
+  end
+  vim.notify('[ipynb.nvim] No parser, see :help ipynb-no-parser', vim.log.levels.WARN)
+end
 
-  return false
+---Start the highlighter, if there is a parser
+---@param buf number
+---@return string|nil err
+function M.try_highlighter(buf)
+  local ok, err = pcall(function()
+    vim.treesitter.query.get('ipynb', 'injections') -- start() does not say what is wrong with this one
+    vim.treesitter.start(buf, 'ipynb')
+  end)
+  -- ensure_parser() tells the user about a missing parser
+  return not ok and parser_available() and err or nil
+end
+
+---Highlight a notebook, which also works without, but then has no folds either
+---@param buf number
+function M.start_highlighter(buf)
+  local err = M.try_highlighter(buf)
+  if err then
+    vim.notify_once('[ipynb.nvim] No highlighting: ' .. err, vim.log.levels.ERROR)
+  end
 end
 
 ---Setup the notebook plugin

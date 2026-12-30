@@ -31,7 +31,6 @@ local NOT_A_TEST = 'test_treesitter.lua'
 -- Files that count as one test, with the text that each prints at its end.
 local SINGLE_TEST = {
   ['test_source_splitting.py'] = '"unicode_japanese"',
-  ['test_treesitter_autoinstall.lua'] = 'Auto-install succeeded.',
 }
 
 local function run(cmd, opts)
