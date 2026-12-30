@@ -366,12 +366,57 @@ local function replace_with_notebook(win, buf)
   end)
 end
 
+---Get the language in which a cell is edited
+---@param state NotebookState|nil
+---@param cell Cell
+---@return string
+local function get_edit_language(state, cell)
+  if cell.type ~= 'code' then
+    return 'markdown'
+  end
+  return state and state.facade_buf and vim.b[state.facade_buf].ipynb_language or 'python'
+end
+
+---Set the language of an edit buffer: its highlighting, indentation and filetype plugins
+---@param buf number
+---@param lang string
+---@return boolean changed False if the buffer has this language already
+local function set_edit_language(buf, lang)
+  if vim.b[buf].ipynb_edit_lang == lang then
+    return false
+  end
+  -- LspAttach will fire again. Let the user's handlers clean up first, or their autocommands add up.
+  require('ipynb.lsp.util').detach_clients(buf)
+
+  -- Without a parser for the new language, the highlighting of the old one would stay
+  vim.treesitter.stop(buf)
+
+  -- Set filetype to enable user's FileType autocmds (for LSP keymaps like gr, gd)
+  -- Our buffer name pattern [notebook.ipynb:cell_id] doesn't match lspconfig's
+  -- bufname_valid() check, so LSP won't try to attach directly
+  -- Our get_clients/buf_request wrappers proxy LSP requests to the shadow buffer
+  vim.bo[buf].filetype = lang
+
+  -- Also start treesitter explicitly in case filetype autocmd doesn't
+  pcall(vim.treesitter.start, buf, lang)
+
+  -- Store the language for reference (used by our LSP wrappers)
+  vim.b[buf].ipynb_edit_lang = lang
+
+  -- Filetype plugins can map the same keys as M.open, which therefore has to map its own again
+  vim.b[buf].notebook_keymaps_set = nil
+  return true
+end
+
 local function get_or_create_edit_buf(cell, lines)
   -- `:bdelete` in a cell leaves its buffer without options, variables and keys. Remove the rest of it, so that
   -- the cell gets a new buffer with the same name.
   if cell.edit_buf and vim.api.nvim_buf_is_valid(cell.edit_buf) and not vim.b[cell.edit_buf].ipynb_is_edit_buffer then
     vim.api.nvim_buf_delete(cell.edit_buf, { force = true })
   end
+
+  local state = require('ipynb.state').get()
+  local lang = get_edit_language(state, cell)
 
   -- Reuse existing buffer if valid (preserves undo history)
   if cell.edit_buf and vim.api.nvim_buf_is_valid(cell.edit_buf) then
@@ -380,18 +425,8 @@ local function get_or_create_edit_buf(cell, lines)
     if table.concat(current, '\n') ~= table.concat(lines, '\n') then
       replace_buf_lines(cell.edit_buf, lines)
     end
+    set_edit_language(cell.edit_buf, lang)
     return cell.edit_buf
-  end
-
-  -- Resolve language before creating a new buffer.
-  local state = require('ipynb.state').get()
-  local lang = 'python' -- default
-  if cell.type == 'code' then
-    if state and state.facade_buf then
-      lang = vim.b[state.facade_buf].ipynb_language or 'python'
-    end
-  else
-    lang = 'markdown'
   end
 
   -- Reuse the hidden edit buffer from the same notebook/cell after reload/reopen.
@@ -401,9 +436,7 @@ local function get_or_create_edit_buf(cell, lines)
     vim.bo[existing].bufhidden = 'hide'
     vim.bo[existing].buftype = 'acwrite'
     vim.bo[existing].swapfile = false
-    vim.bo[existing].filetype = lang
-    pcall(vim.treesitter.start, existing, lang)
-    vim.b[existing].ipynb_edit_lang = lang
+    set_edit_language(existing, lang)
     local current = vim.api.nvim_buf_get_lines(existing, 0, -1, false)
     if table.concat(current, '\n') ~= table.concat(lines, '\n') then
       replace_buf_lines(existing, lines)
@@ -430,17 +463,7 @@ local function get_or_create_edit_buf(cell, lines)
   vim.bo[buf].buftype = 'acwrite'
   vim.bo[buf].swapfile = false
 
-  -- Set filetype to enable user's FileType autocmds (for LSP keymaps like gr, gd)
-  -- Our buffer name pattern [notebook.ipynb:cell_id] doesn't match lspconfig's
-  -- bufname_valid() check, so LSP won't try to attach directly
-  -- Our get_clients/buf_request wrappers proxy LSP requests to the shadow buffer
-  vim.bo[buf].filetype = lang
-
-  -- Also start treesitter explicitly in case filetype autocmd doesn't
-  pcall(vim.treesitter.start, buf, lang)
-
-  -- Store the language for reference (used by our LSP wrappers)
-  vim.b[buf].ipynb_edit_lang = lang
+  set_edit_language(buf, lang)
   set_edit_buffer_identity(buf, state and state.source_path, cell.id)
 
   -- Repeat a write command given in the edit buffer in the notebook buffer. Neovim then handles file
@@ -533,6 +556,44 @@ local function get_or_create_edit_buf(cell, lines)
   return buf
 end
 
+---Set up the keys, completion and diagnostics of the cell that is being edited
+---@param state NotebookState
+local function setup_cell(state)
+  local buf, cell = state.edit_state.buf, state.cells[state.edit_state.cell_idx]
+
+  -- Setup keymaps (once per buffer)
+  if vim.b[buf].notebook_keymaps_set ~= state.facade_buf then
+    -- :bdelete removes the keys of the buffer, also those from LspAttach, which has to fire again then
+    require('ipynb.lsp.util').detach_clients(buf)
+    M.setup_edit_keymaps(state)
+    vim.b[buf].notebook_keymaps_set = state.facade_buf
+  end
+  require('ipynb.commands').setup_buffer(state, buf)
+
+  -- Fire LspAttach for code cells so user's LSP keymaps (gr, gd, K, etc.) get set up
+  -- This is needed because user's keymaps are typically set in LspAttach callbacks,
+  -- not FileType callbacks. Setting filetype alone isn't enough.
+  if cell.type == 'code' then
+    M.fire_lsp_attach(state, buf)
+    require('ipynb.lsp.references').setup_keys(state)
+  end
+
+  -- Setup LSP completion and diagnostics for code cells
+  local lsp_mod = require('ipynb.lsp')
+  lsp_mod.setup_completion(state)
+  lsp_mod.setup_edit_diagnostics(state)
+end
+
+---Match the open editor to its cell after the type of the cell changed
+---@param state NotebookState
+function M.refresh_cell_type(state)
+  local edit = state.edit_state
+  if edit and set_edit_language(edit.buf, get_edit_language(state, state.cells[edit.cell_idx])) then
+    setup_cell(state)
+    refresh_edit_window(state)
+  end
+end
+
 ---Open edit float for current cell
 ---@param state NotebookState
 ---@param mode string|nil "append" to position cursor at end
@@ -623,27 +684,7 @@ function M.open(state, mode)
   M.setup_cursor_sync(state)
   M.setup_window_sync(state)
 
-  -- Setup keymaps (once per buffer)
-  if vim.b[buf].notebook_keymaps_set ~= state.facade_buf then
-    -- :bdelete removes the keys of the buffer, also those from LspAttach, which has to fire again then
-    require('ipynb.lsp.util').detach_clients(buf)
-    M.setup_edit_keymaps(state)
-    vim.b[buf].notebook_keymaps_set = state.facade_buf
-  end
-  require('ipynb.commands').setup_buffer(state, buf)
-
-  -- Fire LspAttach for code cells so user's LSP keymaps (gr, gd, K, etc.) get set up
-  -- This is needed because user's keymaps are typically set in LspAttach callbacks,
-  -- not FileType callbacks. Setting filetype alone isn't enough.
-  if cell.type == 'code' then
-    M.fire_lsp_attach(state, buf)
-    require('ipynb.lsp.references').setup_keys(state)
-  end
-
-  -- Setup LSP completion and diagnostics for code cells
-  local lsp_mod = require('ipynb.lsp')
-  lsp_mod.setup_completion(state)
-  lsp_mod.setup_edit_diagnostics(state)
+  setup_cell(state)
 
   -- Calculate relative position within cell content
   local relative_line = cursor_line - content_start + 1  -- 1-indexed for nvim_win_set_cursor
@@ -1213,6 +1254,7 @@ function M.refresh_after_undo(state)
           state.edit_state.start_line = content_start
           state.edit_state.end_line = content_end
 
+          M.refresh_cell_type(state)
           refresh_edit_window(state)
         end
         found = true
