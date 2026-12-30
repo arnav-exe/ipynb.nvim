@@ -260,6 +260,34 @@ local function set_edit_buffer_identity(buf, source_path, cell_id)
   vim.b[buf].ipynb_edit_cell_id = cell_id
 end
 
+---Name an edit buffer [notebook.ipynb:cell_id] (required for :w to work with acwrite)
+---@param buf number
+---@param source_path string|nil
+---@param cell_id string|nil
+local function set_edit_buffer_name(buf, source_path, cell_id)
+  local notebook_name = source_path and vim.fn.fnamemodify(source_path, ':t') or 'notebook'
+  local buffer_name = string.format('[%s:%s]', notebook_name, cell_id or 'cell')
+  local ok_named = pcall(vim.api.nvim_buf_set_name, buf, buffer_name)
+  if not ok_named then
+    -- Last-resort suffix avoids hard failure if another buffer races this name.
+    vim.api.nvim_buf_set_name(buf, string.format('%s#%d', buffer_name, buf))
+  end
+  vim.b[buf].ipynb_edit_name = vim.api.nvim_buf_get_name(buf)
+end
+
+---Move the edit buffers of a notebook along when it gets another file name.
+---@param old_path string
+---@param new_path string
+function M.rename_notebook(old_path, new_path)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.b[buf].ipynb_edit_source_path == old_path then
+      local cell_id = vim.b[buf].ipynb_edit_cell_id
+      set_edit_buffer_name(buf, new_path, cell_id)
+      set_edit_buffer_identity(buf, new_path, cell_id)
+    end
+  end
+end
+
 ---@param source_path string|nil
 ---@param cell_id string|nil
 ---@return number|nil
@@ -292,7 +320,7 @@ local function get_or_create_edit_buf(cell, lines)
     return cell.edit_buf
   end
 
-  -- Resolve language and intended buffer name before creating a new buffer.
+  -- Resolve language before creating a new buffer.
   local state = require('ipynb.state').get()
   local lang = 'python' -- default
   if cell.type == 'code' then
@@ -302,8 +330,6 @@ local function get_or_create_edit_buf(cell, lines)
   else
     lang = 'markdown'
   end
-  local notebook_name = state and state.source_path and vim.fn.fnamemodify(state.source_path, ':t') or 'notebook'
-  local buffer_name = string.format('[%s:%s]', notebook_name, cell.id or 'cell')
 
   -- Reuse the hidden edit buffer from the same notebook/cell after reload/reopen.
   local existing = find_reusable_edit_buf(state and state.source_path, cell.id)
@@ -335,12 +361,7 @@ local function get_or_create_edit_buf(cell, lines)
   -- Register as edit buffer to suppress change tracking errors
   M.register_edit_buffer(buf)
 
-  -- Give buffer a name (required for :w to work with acwrite)
-  local ok_named = pcall(vim.api.nvim_buf_set_name, buf, buffer_name)
-  if not ok_named then
-    -- Last-resort suffix avoids hard failure if another buffer races this name.
-    vim.api.nvim_buf_set_name(buf, string.format('%s#%d', buffer_name, buf))
-  end
+  set_edit_buffer_name(buf, state and state.source_path, cell.id)
 
   vim.bo[buf].bufhidden = 'hide' -- Keep buffer when window closes
   -- Use 'acwrite' so :w triggers BufWriteCmd instead of E382 error
