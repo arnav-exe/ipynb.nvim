@@ -724,6 +724,10 @@ function M.execute(state, cell_idx)
     return false
   end
 
+  -- The cell being edited can have text that is not in the notebook yet: while Neovim's completion
+  -- menu is open or more keys are waiting, no TextChangedI fires.
+  require("ipynb.edit").sync_edit(state, vim.fn.mode():match("^[iR]") ~= nil)
+
   local cell = state.cells[cell_idx]
   if not cell or cell.type ~= "code" then
     return false
