@@ -753,6 +753,7 @@ function M.execute(state, cell_idx)
   }
 
   require("ipynb.visuals").render_all(state)
+  require("ipynb.input").expect_prompt(state)
 
   return send_command(state, {
     action = "execute",

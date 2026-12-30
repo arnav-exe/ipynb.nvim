@@ -479,8 +479,7 @@ For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 **`input()` appears stuck**
 
 The kernel is waiting for stdin. Enter text in the floating prompt and press `<CR>`.
-The prompt opens once you are in Normal mode and pause typing, so that it does not take text meant for a cell.
-Until then, a line at the top right says that a cell is waiting.
+If you are typing something else when the cell asks, the prompt waits until you pause in Normal mode, and a line at the top right says that a cell is waiting.
 Press `<Esc>` / `<C-c>` to cancel (the plugin interrupts the kernel).
 
 **Images not showing**

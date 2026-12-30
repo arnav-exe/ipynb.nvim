@@ -2,12 +2,15 @@
 
 local M = {}
 
--- A prompt takes the focus only after this long without a key press.
+-- A user who is typing something else has to stop for this long before a prompt takes the focus.
 local PAUSE_MS = 400
 local CHECK_MS = 50
 
--- When a prompt was last answered, in vim.uv.now() time.
-local answered_at = -PAUSE_MS
+-- Number of keys pressed so far, to know whether the user has done anything since running a cell.
+local keys = 0
+vim.on_key(function()
+  keys = keys + 1
+end, vim.api.nvim_create_namespace("ipynb_input"))
 
 local function leave_insert_mode()
   local mode = vim.api.nvim_get_mode().mode
@@ -29,20 +32,25 @@ local function normalize_prompt(prompt)
   return p
 end
 
+---Remember that the user has just run a cell or answered it. Until the next key,
+---nobody is typing, and what comes next may well be the answer to a prompt.
+---@param state NotebookState
+function M.expect_prompt(state)
+  state._keys_before_prompt = keys
+end
+
 ---What the user has to do before a prompt can take the focus, or nil if it can now.
+---@param expected boolean Whether no key was pressed since the cell was run or answered
 ---@return string|nil
-local function blocked_by()
+local function blocked_by(expected)
   local mode = vim.api.nvim_get_mode().mode
   -- getcmdtype() is "@" for input() and "-" for inputsecret().
   if vim.w.ipynb_input_prompt or vim.fn.getcmdtype():find("[@-]") then
     return "answer this prompt first"
-  elseif vim.fn.reg_recording() ~= "" then
-    -- The answer, even a password, would be recorded in the register.
-    return "stop recording to answer"
   elseif vim.fn.getcmdwintype() ~= "" then
     return "close the command-line window to answer"
-  elseif mode ~= "n" and mode ~= "nt" then
-    return "go to Normal mode to answer"
+  elseif mode ~= "n" and mode ~= "nt" and not (expected and mode:sub(1, 1) == "i") then
+    return "pause in Normal mode to answer"
   end
 end
 
@@ -71,22 +79,30 @@ local function open_notice(todo)
   return win
 end
 
----Call open() once the user is in Normal mode and has stopped typing, so that
----the prompt does not catch keys meant for something else.
+---Call open() at once if the user is not doing anything else, and otherwise when
+---they are in Normal mode and have stopped typing, so that the prompt does not
+---catch keys meant for something else.
 ---@param state NotebookState
 ---@param prompt_state table The request, dropped when it is no longer state._input_state
+---@param is_password boolean
 ---@param open fun()
-local function open_when_free(state, prompt_state, open)
-  -- Someone answering several prompts in a row may already be typing the next answer.
-  local quiet_ms = vim.uv.now() - answered_at < PAUSE_MS and PAUSE_MS or 0
+local function open_when_free(state, prompt_state, is_password, open)
+  local seen = keys
+  local expected = state._keys_before_prompt == keys
+  -- A password typed too early must not run as commands, which soon open a cell and
+  -- write the rest into it. So in Normal mode its prompt does not wait for a pause.
+  local quiet_ms = (expected or is_password) and PAUSE_MS or 0
   local notice, shown
-  local ns = vim.on_key(function()
-    quiet_ms = 0
-  end, vim.api.nvim_create_namespace(""))
 
   local function check()
+    if keys ~= seen then
+      seen, expected, quiet_ms = keys, false, 0
+    end
     local waiting = state._input_state == prompt_state
-    local todo = waiting and blocked_by() or nil
+    local todo
+    if waiting then
+      todo = blocked_by(expected) or quiet_ms < PAUSE_MS and "pause in Normal mode to answer" or nil
+    end
     -- Floats belong to one tabpage, so the notice has to follow the user.
     local show = todo and todo .. vim.api.nvim_get_current_tabpage()
     if show ~= shown then
@@ -98,17 +114,30 @@ local function open_when_free(state, prompt_state, open)
       vim.cmd("redraw")
     end
 
-    if waiting and (todo or quiet_ms < PAUSE_MS) then
+    if todo then
       quiet_ms = quiet_ms + CHECK_MS
       vim.defer_fn(check, CHECK_MS)
-      return
-    end
-    vim.on_key(nil, ns)
-    if waiting then
+    elseif waiting then
       open()
     end
   end
   check()
+end
+
+---After an answer, leave the next keys in Neovim's input buffer for a moment,
+---until the cell asks again or ends. Then an answer typed ahead gets its prompt.
+---@param state NotebookState
+local function hold_keys(state)
+  M.expect_prompt(state)
+  state._input_held = true
+  vim.cmd("redraw")
+  vim.wait(PAUSE_MS, function()
+    return state._input_state ~= nil or not state.kernel or state.kernel.execution_state ~= "busy"
+  end, 5)
+  state._input_held = nil
+  if state._input_state then
+    state._input_state.start()
+  end
 end
 
 ---@param state NotebookState
@@ -126,7 +155,8 @@ local function close_state_prompt(state)
 
   -- The user may have left the prompt open and be typing somewhere else.
   local focused = prompt_state.win == vim.api.nvim_get_current_win()
-  if focused then
+  local has_parent = prompt_state.parent_win and vim.api.nvim_win_is_valid(prompt_state.parent_win)
+  if focused and not (has_parent and prompt_state.from_insert) then
     leave_insert_mode()
   end
 
@@ -137,7 +167,7 @@ local function close_state_prompt(state)
     pcall(vim.api.nvim_buf_delete, prompt_state.buf, { force = true })
   end
 
-  if focused and prompt_state.parent_win and vim.api.nvim_win_is_valid(prompt_state.parent_win) then
+  if focused and has_parent then
     pcall(vim.api.nvim_set_current_win, prompt_state.parent_win)
   end
 end
@@ -160,15 +190,23 @@ local function open_prompt(state, prompt_state, request, on_submit, on_cancel)
 
   if is_password then
     prompt_state.in_cmdline = true
+    -- A recording would keep the password in its register, and Neovim on disk.
+    local was_recording = vim.fn.reg_recording() ~= ""
+    if was_recording then
+      vim.cmd("normal! q")
+    end
     -- A cancelled prompt returns cancelreturn, by default the same "" as an empty password.
     local ok, value = pcall(vim.fn.inputsecret, { prompt = prompt, cancelreturn = vim.NIL })
+    if was_recording then
+      vim.notify("Recording stopped, to keep the password out of the register", vim.log.levels.WARN)
+    end
     if state._input_state ~= prompt_state then
       return -- closed meanwhile, so nobody waits for this answer
     end
     state._input_state = nil
     if ok and value ~= vim.NIL then
-      answered_at = vim.uv.now()
       on_submit(value or "")
+      hold_keys(state)
     else
       if on_cancel then
         on_cancel()
@@ -178,6 +216,7 @@ local function open_prompt(state, prompt_state, request, on_submit, on_cancel)
   end
 
   local parent_win = vim.api.nvim_get_current_win()
+  prompt_state.from_insert = vim.api.nvim_get_mode().mode:sub(1, 1) == "i"
   local buf = vim.api.nvim_create_buf(false, true)
 
   vim.bo[buf].buftype = "nofile"
@@ -240,8 +279,10 @@ local function open_prompt(state, prompt_state, request, on_submit, on_cancel)
       line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
     end
     close_state_prompt(state)
-    answered_at = vim.uv.now()
     on_submit(line)
+    vim.schedule(function() -- when Insert mode has ended
+      hold_keys(state)
+    end)
   end
 
   local group = vim.api.nvim_create_augroup("IpynbInput_" .. tostring(buf), { clear = true })
@@ -273,10 +314,15 @@ function M.request(state, request, on_submit, on_cancel)
   close_state_prompt(state)
 
   local prompt_state = { request_id = request and request.request_id or nil }
+  function prompt_state.start()
+    open_when_free(state, prompt_state, request and request.password == true, function()
+      open_prompt(state, prompt_state, request, on_submit, on_cancel)
+    end)
+  end
   state._input_state = prompt_state
-  open_when_free(state, prompt_state, function()
-    open_prompt(state, prompt_state, request, on_submit, on_cancel)
-  end)
+  if not state._input_held then
+    prompt_state.start()
+  end
 end
 
 return M
