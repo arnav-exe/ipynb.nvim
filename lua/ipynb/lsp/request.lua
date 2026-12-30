@@ -159,8 +159,20 @@ local function wrap_client(client, shadow_buf)
     return orig_supports_method(client, method, bufnr)
   end
 
+  -- A server can answer after the notebook was closed. Nobody needs the answer then.
+  local send = client.request
+  local function orig_request(self, method, params, handler, bufnr)
+    local state = handler and state_mod.get_by_shadow(bufnr)
+    if state then
+      local answer = handler
+      handler = function(...)
+        if state.shadow_buf == bufnr then return answer(...) end
+      end
+    end
+    return send(self, method, params, handler, bufnr)
+  end
+
   -- Wrap client.request to intercept LSP requests
-  local orig_request = client.request
   client.request = function(self, method, params, handler, req_bufnr)
     -- Resolve the buffer number
     local bufnr = util.resolve_bufnr(req_bufnr)
