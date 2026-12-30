@@ -519,6 +519,12 @@ local function get_or_create_edit_buf(cell, lines)
     end,
   })
 
+  -- `:edit` puts the buffer in the buffer list, where `:bnext` and tab lines find it.
+  vim.api.nvim_create_autocmd('BufAdd', {
+    buffer = buf,
+    callback = function() vim.bo[buf].buflisted = false end,
+  })
+
   -- Enable undo in edit buffers for natural undo behavior while typing
   -- Facade undo syncs at natural break points (InsertLeave, etc.)
   replace_buf_lines(buf, lines)
