@@ -392,6 +392,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
   vim.bo[state.facade_buf].undolevels = -1
   require('ipynb.facade').refresh(state)
   vim.bo[state.facade_buf].undolevels = undolevels
+  state_mod.mark_if_unsaved(state)
 end
 
 ---Open a notebook file (or create new if doesn't exist)
