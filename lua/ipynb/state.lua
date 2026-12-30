@@ -30,7 +30,8 @@ local M = {}
 ---@field output_extmark number|nil Output virtual lines extmark
 ---@field edit_buf number|nil Persistent edit buffer for this cell
 ---@field _stream_state { output_index: number, cursor: number }|nil Transient stream cursor state
----@field outputs_unsaved boolean|nil Outputs changed since the notebook was last saved
+---@field _rendering boolean|nil Whether render_outputs is drawing this cell
+---@field outputs_unsaved boolean|nil Outputs or execution count changed since the notebook was last saved
 
 ---@class EditState
 ---@field buf number Float buffer
@@ -60,6 +61,7 @@ local M = {}
 ---@field reference_origin {edit: EditState}|nil Lookup that originated in a cell editor
 ---@field kernel table|nil Kernel connection
 ---@field metadata table Notebook-level metadata
+---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
 ---@field images table|nil Image objects indexed by cell.id (string)
 ---@field skip_sync boolean|nil Temporarily skip sync during undo/redo
 
@@ -193,6 +195,23 @@ function M.get_by_path(path)
     end
   end
   return nil
+end
+
+---Set 'modified' if the notebook has unsaved outputs, execution counts or
+---metadata. They are not part of the buffer's text, so Neovim does not notice
+---them, and it resets the option when an undo or a reload restores the text.
+---@param state NotebookState
+function M.mark_if_unsaved(state)
+  if M.notebooks[state.facade_buf] ~= state then
+    return -- closed in the meantime
+  end
+  local unsaved = state.metadata_unsaved
+  for _, cell in ipairs(state.cells) do
+    unsaved = unsaved or cell.outputs_unsaved
+  end
+  if unsaved then
+    vim.bo[state.facade_buf].modified = true
+  end
 end
 
 ---Remove notebook state

@@ -370,6 +370,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
 
   state.cells = cells
   state.metadata = metadata
+  state.metadata_unsaved = nil
   state.cell_ids = cell_ids
 
   local language = metadata.language_info and metadata.language_info.name or 'python'
@@ -391,6 +392,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
   vim.bo[state.facade_buf].undolevels = -1
   require('ipynb.facade').refresh(state)
   vim.bo[state.facade_buf].undolevels = undolevels
+  state_mod.mark_if_unsaved(state)
 end
 
 ---Open a notebook file (or create new if doesn't exist)
@@ -494,6 +496,7 @@ function M.save_notebook(buf, path)
   for _, cell in ipairs(state.cells) do
     cell.outputs_unsaved = nil
   end
+  state.metadata_unsaved = nil
 
   vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
 end

@@ -207,6 +207,171 @@ h.run_test('output_float_scrolls_through_every_row', function()
   vim.cmd('close')
 end)
 
+---Open a notebook with one code cell for each given text, which is the cell's saved output
+local function open_with_outputs(texts)
+  local cells = {}
+  for i, text in ipairs(texts) do
+    cells[i] = {
+      cell_type = 'code',
+      id = 'cell-' .. i,
+      metadata = vim.empty_dict(),
+      execution_count = i,
+      source = 'x = ' .. i,
+      outputs = { stream('stdout', text) },
+    }
+  end
+  local path = vim.fn.tempname() .. '.ipynb'
+  local notebook = { cells = cells, metadata = vim.empty_dict(), nbformat = 4, nbformat_minor = 5 }
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  return h.open_notebook_path(path)
+end
+
+---What is drawn under each cell: rows joined by "/", and by " + " if there are several marks
+local function drawn(state)
+  local ns = vim.api.nvim_create_namespace('notebook_outputs')
+  local cells = {}
+  for i in ipairs(state.cells) do
+    local first, last = require('ipynb.cells').get_cell_range(state, i)
+    local marks = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(state.facade_buf, ns, { first, 0 }, { last, -1 }, { details = true })) do
+      local rows = {}
+      for row = 2, #mark[4].virt_lines do -- the first row is the separator
+        local text, group = unpack(mark[4].virt_lines[row][1])
+        rows[#rows + 1] = group:match('^IpynbImage') and 'FIGURE' or text
+      end
+      marks[#marks + 1] = table.concat(rows, '/')
+    end
+    cells[i] = table.concat(marks, ' + ')
+  end
+  return table.concat(cells, ', ')
+end
+
+h.run_test('outputs_stay_drawn_when_cells_are_moved_and_pasted', function()
+  local state = open_with_outputs({ 'A', 'B', 'C', 'D' })
+  h.assert_eq(drawn(state), 'A, B, C, D')
+
+  h.feedkeys(']]<M-j>')
+  h.assert_eq(drawn(state), 'A, C, B, D', 'After moving cell 2 down')
+
+  h.feedkeys('gg]]dd')
+  h.assert_eq(drawn(state), 'A, B, D', 'After cutting cell 2')
+  h.feedkeys('Gp')
+  h.assert_eq(drawn(state), 'A, B, D, C', 'After pasting it at the end')
+end)
+
+h.run_test('clearing_a_converted_cell_keeps_the_other_outputs', function()
+  local state = open_with_outputs({ 'A', 'B', 'C' })
+  h.feedkeys(']]\\km')
+  h.feedkeys('\\ky')
+  h.feedkeys('\\kc')
+  h.assert_eq(drawn(state), 'A, , C')
+end)
+
+---Run the real image code with a stand-in for snacks.nvim that needs time to ask the terminal
+---what it supports, and to load an image. Until the terminal answers, nothing is supported.
+local function with_slow_images(callback)
+  local images, snacks = package.loaded['ipynb.images'], package.loaded.snacks
+  local terminal, placed = nil, {}
+  local function env()
+    if not terminal then
+      terminal = {}
+      vim.defer_fn(function() terminal.placeholders = true end, 30)
+      vim.wait(1000, function() return terminal.placeholders end, 5)
+    end
+    return terminal
+  end
+  package.loaded['ipynb.images'] = nil
+  package.loaded.snacks = { image = {
+    placement = {},
+    supports_terminal = function() return env().placeholders end,
+    terminal = {
+      env = env,
+      size = function() end,
+      request = function(request) placed[request.p] = request.a == 'p' or nil end,
+    },
+    image = { new = function()
+      local loaded = false
+      vim.defer_fn(function() loaded = true end, 30)
+      return {
+        id = 1, info = { size = { width = 8, height = 16 } },
+        failed = function() return false end, ready = function() return loaded end,
+      }
+    end },
+  } }
+  local ok, err = xpcall(callback, debug.traceback, placed)
+  package.loaded['ipynb.images'], package.loaded.snacks = images, snacks
+  assert(ok, err)
+end
+
+local figure = { output_type = 'display_data', data = { ['image/svg+xml'] = '<svg/>' } }
+
+---Handle a kernel output message as kernel.lua does
+local function receive(state, cell_idx, message)
+  output.append_output(state.cells[cell_idx], message)
+  output.render_outputs(state, cell_idx)
+end
+
+h.run_test('output_that_arrives_while_a_figure_loads_is_drawn_once', function()
+  with_slow_images(function(placed)
+    local state = open_with_outputs({ 'A', 'B', 'C' })
+    h.feedkeys(']]\\kc')
+    vim.defer_fn(function() receive(state, 2, stream('stdout', 'while asking the terminal')) end, 10)
+    receive(state, 2, figure)
+    h.assert_eq(drawn(state), 'A, FIGURE/while asking the terminal, C')
+
+    vim.defer_fn(function() receive(state, 2, stream('stdout', 'while loading')) end, 10)
+    vim.defer_fn(function() receive(state, 3, stream('stdout', '2')) end, 10)
+    receive(state, 2, figure)
+    h.assert_eq(drawn(state), 'A, FIGURE/while asking the terminal/FIGURE/while loading, C2')
+
+    h.feedkeys('\\kc')
+    h.assert_eq(drawn(state), 'A, , C2', 'Clearing the cell should leave nothing')
+    h.assert_eq(next(placed), nil, 'The terminal should have been told to drop the figure')
+  end)
+end)
+
+h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A' })
+    package.loaded.snacks.image.image.new = function() error('no space left on device') end
+    h.assert_false(pcall(receive, state, 1, figure), 'The error should be reported')
+
+    h.feedkeys('\\kc')
+    receive(state, 1, stream('stdout', 'next run'))
+    h.assert_eq(drawn(state), 'next run')
+  end)
+end)
+
+---Number of screen rows that show a row of the long output
+local function visible_rows()
+  vim.cmd('redraw')
+  local count = 0
+  for row = 1, vim.o.lines do
+    local text = ''
+    for col = 1, 20 do
+      text = text .. vim.fn.screenstring(row, col)
+    end
+    if text:find('row %d') then count = count + 1 end
+  end
+  return count
+end
+
+h.run_test('cleared_output_leaves_the_screen_when_it_ran_past_the_window', function()
+  local rows = {}
+  for i = 1, vim.o.lines * 2 do
+    rows[i] = 'row ' .. i
+  end
+  for _, clear in ipairs({ '\\kc', '\\kC', '<CR>\\kc' }) do
+    local state = open_with_outputs({ 'A', table.concat(rows, '\n'), 'C' })
+    h.feedkeys(']]')
+    h.assert_true(visible_rows() > 0, 'The output should be on screen')
+    h.feedkeys(clear)
+    h.assert_eq(visible_rows(), 0, 'Rows left on screen after ' .. clear)
+    h.assert_eq(#state.cells[2].outputs, 0)
+    h.close_all_notebooks()
+  end
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')

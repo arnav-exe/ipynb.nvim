@@ -380,8 +380,8 @@ Notebook mode only (entering Cell mode, cell operations): ~
     `dd`         [N]   Cut cell
     `p`          [N]   Paste cell below
     `P`          [N]   Paste cell above
-    `]]`         [N]   Jump to next cell
-    `[[`         [N]   Jump to previous cell
+    `]]`         [N]   Jump to next cell (takes a count)
+    `[[`         [N]   Jump to previous cell (takes a count)
     `<M-j>`      [N]   Move cell down
     `<M-k>`      [N]   Move cell up
     `<M-CR>`     [N]   Execute cell, insert below
@@ -390,8 +390,8 @@ Notebook mode only (entering Cell mode, cell operations): ~
 Cell mode only: ~
 
     `<Esc>`      [C]   Exit cell, return to Notebook mode
-    `<C-j>`      [C]   Enter next cell
-    `<C-k>`      [C]   Enter previous cell
+    `<C-j>`      [C]   Enter next cell (takes a count)
+    `<C-k>`      [C]   Enter previous cell (takes a count)
 
 Both Notebook mode and Cell mode: ~
 
@@ -551,6 +551,23 @@ Parser not found ~
     The parser should auto-compile on first load. If it fails:
     - Ensure nvim-treesitter is installed
     - Run `:TSInstall! ipynb` to manually compile
+
+Outdated parser ~
+                                                       *ipynb-outdated-parser*
+
+    When an update has changed the parser's sources, the plugin recompiles the
+    parser at the next start of Neovim, with `cc`. If that fails, the old
+    parser stays in use and a warning appears at every start. An old parser can
+    crash Neovim, so compile it yourself:
+
+    1. See which file Neovim loads: >vim
+        :echo nvim_get_runtime_file('parser/ipynb.*', 0)[0]
+<
+    2. In the plugin's directory, write a new parser to that file, then restart
+       Neovim: >sh
+        cc -O2 -shared -fPIC -I tree-sitter-ipynb/src \
+            tree-sitter-ipynb/src/*.c -o /path/from/step/1
+<
 
 No LSP ~
 

@@ -96,6 +96,15 @@ function M.create(state, buf)
     end,
   })
 
+  -- After a reload (see io.open_notebook) Neovim resets 'modified', but outputs
+  -- that are only in memory survive the reload.
+  vim.api.nvim_create_autocmd('FileChangedShellPost', {
+    buffer = buf,
+    callback = function()
+      require('ipynb.state').mark_if_unsaved(state)
+    end,
+  })
+
   -- Cleanup on deletion only: BufUnload also fires when :edit! reloads the
   -- notebook, and the state must survive that (see io.open_notebook). Exit is
   -- covered by the VimLeavePre handler in init.lua.

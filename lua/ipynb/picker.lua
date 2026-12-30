@@ -30,6 +30,9 @@ function M.jump_to_cell()
       end
     end
 
+    -- The default vim.ui.select rejects text with a NUL, so show it as Vim does
+    preview = preview:gsub('%z', '^@')
+
     -- Truncate long previews
     if #preview > 60 then
       preview = preview:sub(1, 57) .. '...'
@@ -42,7 +45,7 @@ function M.jump_to_cell()
         prefix = '[*]'
       elseif cell.execution_state == 'queued' then
         prefix = '[.]'
-      elseif cell.execution_count then
+      elseif cell.execution_count and cell.execution_count ~= vim.NIL then
         prefix = string.format('[%d]', cell.execution_count)
       else
         prefix = '[ ]'
@@ -71,8 +74,7 @@ function M.jump_to_cell()
     end
 
     -- Navigate to cell (first content line, after marker)
-    local start_line = cells.get_cell_range(state, choice.idx)
-    vim.api.nvim_win_set_cursor(0, { start_line + 2, 0 })
+    cells.jump_to(state, choice.idx)
   end)
 end
 

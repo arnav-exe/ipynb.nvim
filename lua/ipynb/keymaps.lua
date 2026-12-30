@@ -110,11 +110,11 @@ function M.setup_facade_keymaps(state)
 
   -- Cell navigation
   vim.keymap.set('n', km.next_cell, function()
-    require('ipynb.cells').goto_next_cell(state)
+    require('ipynb.cells').goto_next_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Next cell' }))
 
   vim.keymap.set('n', km.prev_cell, function()
-    require('ipynb.cells').goto_prev_cell(state)
+    require('ipynb.cells').goto_prev_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Previous cell' }))
 
   -- Enter edit mode - hardcoded keys (these are blocked by modifiable=false anyway)
@@ -554,9 +554,13 @@ function M.clear_all_outputs(state)
 
   -- Clear execution counts
   for _, cell in ipairs(state.cells) do
+    if type(cell.execution_count) == 'number' then
+      cell.outputs_unsaved = true
+    end
     cell.execution_count = nil
     cell.execution_duration_ms = nil
   end
+  require('ipynb.state').mark_if_unsaved(state)
 
   -- Re-render visuals
   local visuals = require('ipynb.visuals')

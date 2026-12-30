@@ -369,6 +369,21 @@ local function get_or_create_edit_buf(cell, lines)
     end,
   })
 
+  -- There is no file to read, so `:e` and `:e!` would leave the cell empty.
+  vim.api.nvim_create_autocmd('BufReadCmd', {
+    buffer = buf,
+    callback = function(args)
+      local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
+      if current_state then
+        local edit = current_state.edit_state
+        replace_buf_lines(args.buf,
+          vim.api.nvim_buf_get_lines(current_state.facade_buf, edit.start_line, edit.end_line + 1, false))
+      end
+      -- Unloading the buffer, also with `:q!`, stopped its highlighting.
+      pcall(vim.treesitter.start, args.buf)
+    end,
+  })
+
   -- Enable undo in edit buffers for natural undo behavior while typing
   -- Facade undo syncs at natural break points (InsertLeave, etc.)
   replace_buf_lines(buf, lines)
@@ -546,6 +561,8 @@ end
 -- TextChanged events can still be pending when focus moves or the float
 -- closes. Share the write path so the final change reaches all three copies.
 local function sync_pending_edit(state, edit)
+  -- `:q!` unloads the buffer, which then reads as empty. That is not an edit.
+  if not vim.api.nvim_buf_is_loaded(edit.buf) then return false end
   local tick = vim.api.nvim_buf_get_changedtick(edit.buf)
   if tick == edit.last_changedtick then return false end
 
@@ -601,7 +618,7 @@ end
 ---Setup real-time sync from edit buffer to facade and shadow.
 function M.setup_sync(state, buf)
   local group = vim.api.nvim_create_augroup('NotebookSync_' .. buf, { clear = true })
-  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'InsertLeave' }, {
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'InsertLeave', 'QuitPre' }, {
     group = group,
     buffer = buf,
     callback = function(ev)
@@ -767,11 +784,11 @@ function M.setup_edit_keymaps(state)
 
   -- Navigate to adjacent cells
   vim.keymap.set('n', '<C-j>', function()
-    M.edit_next_cell(state)
+    M.edit_next_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Edit next cell' }))
 
   vim.keymap.set('n', '<C-k>', function()
-    M.edit_prev_cell(state)
+    M.edit_prev_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Edit previous cell' }))
 
   -- Global undo/redo (operates on facade buffer)
@@ -968,6 +985,7 @@ local function global_undo_redo(state, cmd)
   local cells_mod = require('ipynb.cells')
   cells_mod.sync_cells_from_facade(state)
   cells_mod.place_markers(state)
+  require('ipynb.state').mark_if_unsaved(state)
 
   -- Correct cursor position if it landed on a cell border after undo/redo
   -- Find the facade window and ensure cursor is inside cell content, not on marker
@@ -1109,22 +1127,21 @@ function M.close(state)
   end
 end
 
----Edit adjacent cell (next or previous)
+---Edit another cell by direction, stopping at the first or last cell
 ---@param state NotebookState
 ---@param direction number 1 for next, -1 for previous
-local function edit_adjacent_cell(state, direction)
+---@param count number|nil Number of cells to move (default: 1)
+local function edit_adjacent_cell(state, direction, count)
   if not state.edit_state then
     return
   end
 
-  local target_idx = state.edit_state.cell_idx + direction
-  local valid = (direction > 0 and target_idx <= #state.cells) or (direction < 0 and target_idx >= 1)
+  local cell_idx = state.edit_state.cell_idx
+  local target_idx = math.max(1, math.min(cell_idx + direction * (count or 1), #state.cells))
 
-  if valid then
+  if target_idx ~= cell_idx then
     M.close(state)
-    local cells_mod = require('ipynb.cells')
-    local start_line = cells_mod.get_cell_range(state, target_idx)
-    vim.api.nvim_win_set_cursor(0, { start_line + 2, 0 })
+    require('ipynb.cells').jump_to(state, target_idx)
     vim.schedule(function()
       M.open(state)
     end)
@@ -1133,14 +1150,16 @@ end
 
 ---Edit next cell
 ---@param state NotebookState
-function M.edit_next_cell(state)
-  edit_adjacent_cell(state, 1)
+---@param count number|nil Number of cells to move (default: 1)
+function M.edit_next_cell(state, count)
+  edit_adjacent_cell(state, 1, count)
 end
 
 ---Edit previous cell
 ---@param state NotebookState
-function M.edit_prev_cell(state)
-  edit_adjacent_cell(state, -1)
+---@param count number|nil Number of cells to move (default: 1)
+function M.edit_prev_cell(state, count)
+  edit_adjacent_cell(state, -1, count)
 end
 
 return M
