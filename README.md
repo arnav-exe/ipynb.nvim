@@ -540,3 +540,5 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 🚫 **Not Supported:**
 
 - Notebook code actions outside the allowlist. Fix All is disabled by default.
+- Notebooks in format 3 or older, from before 2015. Convert them with `jupyter nbconvert --to notebook --nbformat 4 old.ipynb`, which writes `old.nbconvert.ipynb`.
+- Cell types other than code, Markdown and raw, which some tools add. Such a cell is shown as a raw cell and saved with everything it had.
