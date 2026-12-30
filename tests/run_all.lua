@@ -14,6 +14,8 @@ local known = dofile(tests_dir .. '/known_failures.lua')
 
 local JOBS = 4
 local TIMEOUT_MS = 300000
+-- Shorter, because other runs may be waiting for the kernel lock. These files need about 20 seconds.
+local KERNEL_TIMEOUT_MS = 90000
 
 -- Fixed versions, so that a pull request is only ever tested against its own changes.
 local PLUGINS = {
@@ -26,8 +28,11 @@ local gopls_dir = sandbox .. '/gopls-' .. GOPLS
 
 -- Not a test: prints a parse tree to look at, and never fails.
 local NOT_A_TEST = 'test_treesitter.lua'
--- Files that count as one test and report through their exit code alone.
-local SINGLE_TEST = { ['test_source_splitting.py'] = true, ['test_treesitter_autoinstall.lua'] = true }
+-- Files that count as one test, with the text that each prints at its end.
+local SINGLE_TEST = {
+  ['test_source_splitting.py'] = '"unicode_japanese"',
+  ['test_treesitter_autoinstall.lua'] = 'Auto-install succeeded.',
+}
 
 local function run(cmd, opts)
   local res = vim.system(cmd, vim.tbl_extend('force', { cwd = root, text = true }, opts or {})):wait()
@@ -42,8 +47,12 @@ local function prepare()
       error('The tests need ' .. tool .. ' (see CONTRIBUTING.md)', 0)
     end
   end
-  vim.fn.mkdir(sandbox .. '/logs', 'p')
-  vim.fn.mkdir(sandbox .. '/home', 'p')
+  -- Neovim's mkdir() fails if another process creates the same folder at that moment, so everything
+  -- that test files share has to exist before they start side by side.
+  for _, dir in ipairs({ 'logs', 'home', 'cache/ipynb-test/ipynb.nvim', 'config/ipynb-test', 'state/ipynb-test' }) do
+    vim.fn.mkdir(sandbox .. '/' .. dir, 'p')
+  end
+  vim.fn.mkdir(tests_dir .. '/fixtures/ipynb.nvim', 'p')
 
   -- Always rebuilt, because the sources may have changed. Renamed into place, because another
   -- Neovim may have the old one loaded.
@@ -79,9 +88,14 @@ end
 
 ---Nothing else from the caller's environment reaches the tests.
 local function test_env(file, results)
+  local tmp = sandbox .. '/tmp/' .. file
+  vim.fn.delete(tmp, 'rf')
+  vim.fn.mkdir(tmp, 'p')
   local env = {
     PATH = venv_bin .. ':' .. vim.env.PATH,
-    TMPDIR = vim.env.TMPDIR,
+    TMPDIR = tmp,
+    -- For Neovim's sockets. Relative, because the path of a socket cannot be longer than 107 bytes.
+    XDG_RUNTIME_DIR = 'tests/.nvim-test/tmp/' .. file,
     HOME = sandbox .. '/home',
     XDG_DATA_HOME = sandbox .. '/share',
     XDG_STATE_HOME = sandbox .. '/state',
@@ -107,8 +121,13 @@ local function test_env(file, results)
   return list
 end
 
+local function uses_kernel(file)
+  return vim.startswith(file, 'test_kernel_')
+end
+
 local function start(file)
   local job = { file = file, log = sandbox .. '/logs/' .. file .. '.log', started = uv.now() }
+  job.timeout = uses_kernel(file) and KERNEL_TIMEOUT_MS or TIMEOUT_MS
   job.results = sandbox .. '/logs/' .. file .. '.jsonl'
   vim.fn.delete(job.results)
 
@@ -130,6 +149,10 @@ local function start(file)
   return job
 end
 
+-- Names of the tests that ran and reasons of the skips, to find entries of known_failures.lua that
+-- match nothing.
+local occurred = {}
+
 ---Compare what a finished file did with what it is allowed to do.
 ---@return string[] problems, integer passed, string[] notes
 local function judge(job)
@@ -141,9 +164,9 @@ local function judge(job)
   for _, line in ipairs(vim.fn.filereadable(job.results) == 1 and vim.fn.readfile(job.results) or {}) do
     local result = vim.json.decode(line)
     local allowed = known.failures[result.name]
-    if result.status == 'done' then
-      finished = true
-    elseif result.status == 'retry' then
+    finished = result.status == 'done' -- has to come last
+    occurred[result.name or ''] = true
+    if result.status == 'retry' then
       -- Nobody reads the log of a green check, so GitHub shows this one on the page of the run.
       local prefix = vim.env.GITHUB_ACTIONS and '::warning::' or ''
       notes[#notes + 1] = ('%ssecond try: %s, after: %s'):format(prefix, result.name, result.error:gsub('\n', ' '))
@@ -152,7 +175,7 @@ local function judge(job)
       if allowed then
         problem('%s passes now: delete it from tests/known_failures.lua', result.name)
       end
-    else
+    elseif result.status == 'fail' then
       failed = failed + 1
       if allowed and result.error:find(allowed.error, 1, true) then
         notes[#notes + 1] = ('known failure: %s (%s)'):format(result.name, allowed.reason)
@@ -163,7 +186,7 @@ local function judge(job)
   end
 
   if job.timed_out then
-    problem('stopped after %d seconds', TIMEOUT_MS / 1000)
+    problem('stopped after %d seconds', job.timeout / 1000)
   elseif not SINGLE_TEST[job.file] and not finished then
     problem('ended early, with exit code %d and signal %d', job.code, job.signal)
   elseif job.signal ~= 0 or job.code ~= (failed > 0 and 1 or 0) then
@@ -171,6 +194,7 @@ local function judge(job)
   end
   for _, line in ipairs(vim.fn.readfile(job.log)) do
     local reason = line:match('SKIP: (.*)')
+    occurred[reason or ''] = true
     if reason and known.skips[reason] then
       notes[#notes + 1] = ('known skip: %s (%s)'):format(reason, known.skips[reason])
     elseif reason then
@@ -178,32 +202,37 @@ local function judge(job)
     end
   end
   if SINGLE_TEST[job.file] and #problems == 0 then
-    passed = 1
+    if table.concat(vim.fn.readfile(job.log), '\n'):find(SINGLE_TEST[job.file], 1, true) then
+      passed = 1
+    else
+      problem('ended early, with exit code 0')
+    end
   end
   return problems, passed, notes
 end
 
 -- A kernel's ports are picked first and opened about half a second later, so kernels that start at
 -- the same time can get the same port, and one of them dies. The test_kernel_* files therefore run
--- one at a time, on the whole machine: other worktrees use the same lock.
+-- one at a time, on the whole machine: other worktrees use the same lock, so it is not in the sandbox.
 local ffi = require('ffi')
 ffi.cdef('int flock(int fd, int operation);')
 local LOCK_EX_NB, LOCK_UN = 6, 8
 local kernel_lock = assert(uv.fs_open('/tmp/ipynb.nvim-kernel-tests-' .. uv.getuid() .. '.lock', 'w', 384))
-local kernel_file_running = false
-
-local function uses_kernel(file)
-  return vim.startswith(file, 'test_kernel_')
-end
+local kernel_file_running, waiting = false, false
 
 ---Take the first file that may start now.
 local function next_file(files)
   for i, file in ipairs(files) do
     if not uses_kernel(file) then
       return table.remove(files, i)
-    elseif not kernel_file_running and ffi.C.flock(kernel_lock, LOCK_EX_NB) == 0 then
-      kernel_file_running = true
-      return table.remove(files, i)
+    elseif not kernel_file_running then
+      if ffi.C.flock(kernel_lock, LOCK_EX_NB) == 0 then
+        kernel_file_running, waiting = true, false
+        return table.remove(files, i)
+      elseif not waiting then
+        waiting = true
+        io.write('wait  for the kernel tests of another run on this machine\n')
+      end
     end
   end
 end
@@ -226,10 +255,22 @@ end
 table.sort(files)
 
 prepare()
+io.stdout:setvbuf('line')
 io.write(('Neovim %s, %d test files\n'):format(tostring(vim.version()), #files))
 
 local started, running, total = uv.now(), {}, 0
 local all_problems, all_notes = {}, {}
+
+-- No test loads health.lua or debug.lua, so a syntax error there would go unnoticed.
+for _, dir in ipairs({ root .. '/lua', root .. '/ftplugin' }) do
+  for name, type in vim.fs.dir(dir, { depth = math.huge }) do
+    if type == 'file' and vim.endswith(name, '.lua') then
+      local _, err = loadfile(dir .. '/' .. name)
+      all_problems[#all_problems + 1] = err
+    end
+  end
+end
+
 while #files > 0 or #running > 0 do
   while #running < JOBS do
     local file = next_file(files)
@@ -255,9 +296,18 @@ while #files > 0 or #running > 0 do
         io.write(('\n>>> %s, full output:\n%s\n'):format(job.file, table.concat(vim.fn.readfile(job.log), '\n')))
       end
       io.write(('%-4s  %-32s %3d passed  %5.1fs\n'):format(#problems > 0 and 'FAIL' or 'ok', job.file, passed, job.seconds))
-    elseif not job.timed_out and uv.now() - job.started > TIMEOUT_MS then
+    elseif not job.timed_out and uv.now() - job.started > job.timeout then
       job.timed_out = true
       job.handle:kill('sigkill')
+    end
+  end
+end
+
+if #arg == 0 then
+  local entries = vim.list_extend(vim.tbl_keys(known.failures), vim.tbl_keys(known.skips))
+  for _, entry in ipairs(vim.list_extend(entries, known.retries)) do
+    if not occurred[entry] then
+      all_problems[#all_problems + 1] = 'tests/known_failures.lua lists "' .. entry .. '", which did not run'
     end
   end
 end

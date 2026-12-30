@@ -152,7 +152,8 @@ tree-sitter-ipynb/
 tests/
 ├── run_all.sh             # Test runner script (./tests/run_all.sh)
 ├── run_all.lua            # Lua test runner entry
-├── bootstrap_init.lua     # Bootstraps minimal test runtime
+├── known_failures.lua     # Failures and skips that the runner tolerates
+├── requirements.txt       # Python packages for the tests
 ├── minimal_init.lua       # Minimal Neovim config for headless tests
 ├── helpers.lua            # Test helper functions
 ├── fixtures/              # Test notebook files (.ipynb)
