@@ -23,6 +23,11 @@ local number_texts = setmetatable({}, weak_keys) -- numbers as written, since Lu
 local cell_ranks = setmetatable({}, weak_keys) -- by metadata of a cell: key_ranks of the cell itself
 local styles = setmetatable({}, weak_keys) -- by metadata of a notebook: JsonStyle
 
+-- The cell types of the notebook format. A cell of any other type is shown as a raw cell.
+local cell_types = { code = true, markdown = true, raw = true }
+---@type table<table, { source: string, fields: table }>
+local foreign_cells = setmetatable({}, weak_keys) -- such cells as they are in the file, by metadata of the cell
+
 ---@class JsonStyle
 ---@field newline string
 ---@field indent string
@@ -202,6 +207,7 @@ local function copy_layout(from, to)
   key_ranks[to] = key_ranks[from]
   number_texts[to] = number_texts[from]
   cell_ranks[to] = cell_ranks[from]
+  foreign_cells[to] = foreign_cells[from]
 end
 
 ---vim.deepcopy() for outputs, metadata and attachments, which also keeps their layout
@@ -260,6 +266,8 @@ end
 ---Parse a .ipynb JSON file into cells
 ---Auto-upgrades to nbformat 4.5 and ensures all loaded cells have unique IDs
 ---(per JEP 62), repairing missing or duplicate IDs on read.
+---Raises an error if the cells would not hold all that is in the file. The message
+---is meant for the user, to complete "The file was not opened: ".
 ---@param path string Path to .ipynb file
 ---@return Cell[], table metadata, table<string, boolean> cell_ids
 ---@param json_str? string Contents already read by the caller
@@ -268,7 +276,17 @@ function M.read_ipynb(path, json_str)
 
   local ok, notebook = pcall(vim.json.decode, json_str)
   if not ok then
-    error('Failed to parse notebook JSON: ' .. tostring(notebook))
+    if ('\n' .. json_str):find('\n<<<<<<< ', 1, true) then
+      error('it has Git conflict markers', 0)
+    end
+    error('it is not valid JSON' .. (tostring(notebook):match(' at character %d+') or ''), 0)
+  end
+  local version = type(notebook) == 'table' and notebook.nbformat
+  if type(version) == 'number' and version ~= 4 then
+    error(('it has notebook format %d, and only 4 is supported. Convert it with: jupyter nbconvert --to notebook --nbformat 4 %s')
+      :format(version, vim.fn.fnamemodify(path, ':t:S')), 0)
+  elseif type(notebook) ~= 'table' or not vim.islist(notebook.cells) then
+    error('it has no list of cells', 0)
   end
   local style = read_style(json_str, notebook)
 
@@ -277,12 +295,20 @@ function M.read_ipynb(path, json_str)
   local existing_ids = {}
   local generated_ids = {}
   local cells = {}
-  for _, nb_cell in ipairs(notebook.cells or {}) do
+  for i, nb_cell in ipairs(notebook.cells) do
+    if type(nb_cell) ~= 'table' then
+      error(('cell %d is damaged'):format(i), 0)
+    end
     -- Source can be string or array of strings
     -- Trailing \n on last element means trailing blank line - preserve it
     local source = nb_cell.source
     if type(source) == 'table' then
-      source = table.concat(source, '')
+      local is_text, text = pcall(table.concat, source, '')
+      source = is_text and text
+    end
+    local is_foreign = not cell_types[nb_cell.cell_type]
+    if is_foreign and source == nil then
+      source = ''
     end
 
     -- Preserve the first valid cell ID, otherwise repair by generating a new one.
@@ -295,20 +321,35 @@ function M.read_ipynb(path, json_str)
 
     local cell = {
       id = id,
-      type = nb_cell.cell_type or 'code',
+      type = is_foreign and 'raw' or nb_cell.cell_type,
       source = source,
       metadata = nb_cell.metadata or {},
       outputs = nb_cell.outputs,
       execution_count = nb_cell.execution_count,
       attachments = nb_cell.attachments,
     }
+    if type(cell.source) ~= 'string' or type(cell.metadata) ~= 'table'
+      or (cell.type == 'code' and type(cell.outputs or {}) ~= 'table') then
+      error(('cell %d is damaged'):format(i), 0)
+    end
     table.insert(cells, cell)
     cell_ranks[cell.metadata] = key_ranks[nb_cell]
+    if is_foreign then
+      -- Without the metadata, since a value that refers to its weak key is never freed
+      local fields = vim.tbl_extend('force', nb_cell, {})
+      fields.metadata = nil
+      copy_layout(nb_cell, fields)
+      foreign_cells[cell.metadata] = { source = source, fields = fields }
+    end
   end
 
   -- Extract notebook metadata, preserving ALL fields (Colab, Kaggle, widgets, etc.)
   local default = M.default_metadata()
   local nb_meta = notebook.metadata or {}
+  local language = type(nb_meta) == 'table' and (nb_meta.language_info or {})
+  if type(language) ~= 'table' or type(language.name or '') ~= 'string' then
+    error('its metadata is damaged', 0)
+  end
 
   -- Start with all original metadata, then ensure required fields have defaults
   local metadata = vim.tbl_deep_extend('keep', nb_meta, {
@@ -374,6 +415,13 @@ function M.write_ipynb(path, cells, metadata)
     else
       -- nbformat does not allow attachments on code cells
       nb_cell.attachments = cell.attachments
+    end
+
+    local foreign = cell.type == 'raw' and foreign_cells[cell.metadata]
+    if foreign then
+      local source = cell.source ~= foreign.source and nb_cell.source or foreign.fields.source
+      nb_cell = vim.tbl_extend('force', foreign.fields, { id = id, metadata = nb_cell.metadata, source = source })
+      copy_layout(foreign.fields, nb_cell)
     end
 
     key_ranks[nb_cell] = cell_ranks[cell.metadata]
@@ -499,6 +547,24 @@ function M.jupytext_to_cells(lines)
   return cells
 end
 
+---Fill the buffer of an open notebook again, which Neovim empties for a reload.
+---@param state NotebookState
+local function show_notebook(state)
+  -- :edit! unloads the buffer first, which detaches its highlighter.
+  if not vim.treesitter.highlighter.active[state.facade_buf] then
+    require('ipynb').start_highlighter(state.facade_buf)
+  end
+  -- Like opening, reloading starts a fresh undo history: undo only restores
+  -- text, so undoing past a reload would bring back the old cells without
+  -- their outputs and metadata.
+  local undolevels = vim.bo[state.facade_buf].undolevels
+  vim.bo[state.facade_buf].undolevels = -1
+  state.undo = nil
+  require('ipynb.facade').refresh(state)
+  vim.bo[state.facade_buf].undolevels = undolevels
+  state_mod.mark_if_unsaved(state)
+end
+
 ---Replace the document of an open notebook in place.
 ---The kernel's message callbacks hold the state object, so reloading must keep
 ---it rather than build a new one: a fresh state would strand the kernel.
@@ -579,45 +645,76 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
     shadow.create_shadow(state)
   end
 
-  -- :edit! unloads the buffer first, which detaches its highlighter.
-  if not vim.treesitter.highlighter.active[state.facade_buf] then
-    vim.treesitter.start(state.facade_buf, 'ipynb')
+  show_notebook(state)
+end
+
+---Show why a notebook was not read or written. Unlike error(), this adds no stack
+---trace, and it also makes the command fail in scripts.
+---@param message string
+local function show_error(message)
+  vim.api.nvim_echo({ { message } }, true, { err = true })
+end
+
+---Read a notebook file, or create an empty notebook if there is none. Raises an error
+---like M.read_ipynb().
+---@param path string Path to .ipynb file
+---@param existing NotebookState|nil The notebook, if it is already open
+---@return string|nil disk_hash, Cell[], table metadata, table<string, boolean> cell_ids, table<string, boolean> generated_ids
+local function load_file(path, existing)
+  local contents
+  local _, _, missing = vim.uv.fs_stat(path)
+  if missing ~= 'ENOENT' then
+    local ok, lines = pcall(vim.fn.readfile, path, 'b')
+    if not ok then
+      error('it cannot be read. Check its permissions', 0)
+    end
+    contents = table.concat(lines, '\n')
   end
-  -- Like opening, reloading starts a fresh undo history: undo only restores
-  -- text, so undoing past a reload would bring back the old cells without
-  -- their outputs and metadata.
-  local undolevels = vim.bo[state.facade_buf].undolevels
-  vim.bo[state.facade_buf].undolevels = -1
-  require('ipynb.facade').refresh(state)
-  vim.bo[state.facade_buf].undolevels = undolevels
-  state_mod.mark_if_unsaved(state)
+  local disk_hash = contents and vim.fn.sha256(contents)
+  if contents and contents:find('%S') then
+    return disk_hash, M.read_ipynb(path, contents)
+  end
+
+  -- The file of an open notebook can be gone or empty only for a moment, while another program writes it
+  if existing and disk_hash ~= existing.disk_hash then
+    error(contents and 'it is empty' or 'it no longer exists', 0)
+  end
+  vim.notify('New notebook: ' .. vim.fn.fnamemodify(path, ':t'), vim.log.levels.INFO)
+  local cells, metadata, cell_ids = M.create_empty_notebook()
+  return disk_hash, cells, metadata, cell_ids, vim.deepcopy(cell_ids)
 end
 
 ---Open a notebook file (or create new if doesn't exist)
 ---@param buf number Buffer to populate
 ---@param path string Path to .ipynb file
 function M.open_notebook(buf, path)
-  local cells, metadata, cell_ids, generated_ids
-  local disk_hash
-
-  -- Check if file exists
-  if vim.fn.filereadable(path) == 1 then
-    -- Read existing notebook
-    local contents = table.concat(vim.fn.readfile(path, 'b'), '\n')
-    cells, metadata, cell_ids, generated_ids = M.read_ipynb(path, contents)
-    disk_hash = vim.fn.sha256(contents)
-  else
-    -- Create new empty notebook
-    cells, metadata, cell_ids = M.create_empty_notebook()
-    generated_ids = vim.deepcopy(cell_ids)
-    vim.notify('New notebook: ' .. vim.fn.fnamemodify(path, ':t'), vim.log.levels.INFO)
-  end
+  require('ipynb').ensure_parser()
 
   -- BufReadCmd re-fires on an open notebook when it is reloaded from disk
   -- (:edit!, or autoread after an external change).
   local existing = state_mod.notebooks[buf]
+  local ok, disk_hash, cells, metadata, cell_ids, generated_ids = pcall(load_file, path, existing)
+  if not ok then
+    local reason = vim.fn.fnamemodify(path, ':t') .. (' was not %s: %s'):format(existing and 'reloaded' or 'opened', disk_hash)
+    if not existing then
+      vim.b[buf].ipynb_load_error = reason
+      show_error(reason)
+      return
+    end
+    -- Keep the notebook as it was. It counts as modified, because the file is different.
+    existing.reload_failed = true
+    require('ipynb.images').clear_all_images(existing)
+    show_notebook(existing)
+    -- Later, because an error now would make :checktime in a script restore the text a second time
+    vim.schedule(function()
+      show_error(reason .. '. The notebook stays as it was. Use :e! when the file is repaired')
+    end)
+    return
+  end
+
   if existing then
     existing.disk_hash = disk_hash
+    existing.reload_failed = nil
     reload_notebook(existing, cells, metadata, cell_ids, generated_ids)
     return
   end
@@ -665,7 +762,15 @@ end
 function M.save_notebook(buf, path)
   local state = state_mod.get(buf)
   if not state then
-    vim.notify('No notebook state found for buffer', vim.log.levels.ERROR)
+    local reason = vim.b[buf].ipynb_load_error
+    show_error(reason and 'Not saved, because ' .. reason or 'No notebook state found for buffer')
+    return
+  end
+
+  -- Without its cells, the buffer shows something else, like the raw file after `:noautocmd edit`
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  if #M.jupytext_to_cells(lines) == 0 and (#state.cells > 0 or table.concat(lines) ~= '') then
+    show_error('Not saved, because this buffer does not show the notebook. Load it with :e!')
     return
   end
 
@@ -680,7 +785,8 @@ function M.save_notebook(buf, path)
     local current = vim.fn.filereadable(path) == 1
       and vim.fn.sha256(table.concat(vim.fn.readfile(path, 'b'), '\n')) or nil
     if current ~= state.disk_hash then
-      error('Notebook changed on disk. Reload it or use :write! to overwrite.')
+      show_error('Notebook changed on disk. Reload it or use :write! to overwrite.')
+      return
     end
   end
 
@@ -703,6 +809,7 @@ function M.save_notebook(buf, path)
     cell.outputs_unsaved = nil
   end
   state.metadata_unsaved = nil
+  state.reload_failed = nil
 end
 
 return M

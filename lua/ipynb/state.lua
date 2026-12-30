@@ -11,6 +11,14 @@ local M = {}
 ---@field evalue string|nil For error
 ---@field traceback string[]|nil For error
 
+---@class StreamState
+---@field text string
+---@field line_start number Offset of the last line in text, in bytes
+---@field cursor number Offset of the cursor in the last line, in bytes
+---@field line_style string Colors in effect at the start of the last line, as the numbers of an escape sequence
+---@field style string|nil Colors of the text to come, if they are not those in effect at the cursor
+---@field unfinished string Start of an escape sequence that is to overwrite text, and is not in text yet
+
 ---@class Cell
 ---@field id string Unique cell identifier
 ---@field type "code" | "markdown" | "raw"
@@ -29,7 +37,7 @@ local M = {}
 ---@field top_border_extmark number|nil Top border underline extmark
 ---@field output_extmark number|nil Output virtual lines extmark
 ---@field edit_buf number|nil Persistent edit buffer for this cell
----@field _stream_state { text: string, line_start: number, cursor: number }|nil Transient stream cursor state, and the text it belongs to
+---@field _stream_state StreamState|nil Transient stream cursor state, and the text it belongs to
 ---@field _rendering boolean|nil Whether render_outputs is drawing this cell
 ---@field outputs_unsaved boolean|nil Outputs or execution count changed since the notebook was last saved
 
@@ -47,6 +55,7 @@ local M = {}
 ---@class NotebookState
 ---@field cells Cell[]
 ---@field cell_ids table<string, boolean> Set of cell IDs for collision avoidance
+---@field undo { seq: number, cells: Cell[], steps: table<number, { before: Cell[]|nil, after: Cell[]|nil, sources: string[]|nil }> } Cells that go with the text undo restores, by undo sequence number (see cells.record_cells)
 ---@field facade_buf number
 ---@field facade_win number|nil
 ---@field facade_path string Current .ipynb file path (same as source_path)
@@ -62,6 +71,7 @@ local M = {}
 ---@field kernel table|nil Kernel connection
 ---@field metadata table Notebook-level metadata
 ---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
+---@field reload_failed boolean|nil The file could not be read again, so this is not what it holds
 ---@field images table|nil Image objects indexed by cell.id (string)
 ---@field output_draws table<string, "drawn"|"waiting">|nil Cells whose output was just drawn, by cell.id, and whether newer output waits
 ---@field skip_sync boolean|nil Temporarily skip sync while a formatted cell is written
@@ -206,7 +216,7 @@ function M.mark_if_unsaved(state)
   if M.notebooks[state.facade_buf] ~= state then
     return -- closed in the meantime
   end
-  local unsaved = state.metadata_unsaved
+  local unsaved = state.metadata_unsaved or state.reload_failed
   for _, cell in ipairs(state.cells) do
     unsaved = unsaved or cell.outputs_unsaved
   end
@@ -327,6 +337,9 @@ function M.set_cell_type(state, cell_idx, cell_type)
     if cell.type == cell_type then
       return -- no change
     end
+    -- Leave the old cell as it was, with its outputs, for undo to bring back
+    cell = vim.tbl_extend('force', {}, cell)
+    state.cells[cell_idx] = cell
     cell.type = cell_type
     if cell_type == 'code' then
       cell.outputs = cell.outputs or {}

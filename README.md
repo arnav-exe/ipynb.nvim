@@ -29,7 +29,8 @@ Under the hood, the notebook is rendered into a single buffer for display. Enter
 ## ⚡️ Requirements
 
 - Neovim 0.10+
-- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter)
+- A C compiler that runs as `cc` (e.g., GCC or Clang)
+- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) to install the parsers that highlight the code in your cells (e.g., `:TSInstall python`). Its `main` branch needs Neovim 0.12: use `master` with older versions
 - Python 3.x with `jupyter_client` (for kernel execution)
 
 ***Optional (but highly recommended):***
@@ -50,7 +51,10 @@ Run `:checkhealth ipynb` to verify your setup.
 {
   "ajbucci/ipynb.nvim",
   dependencies = {
-    "nvim-treesitter/nvim-treesitter",
+    {
+      "nvim-treesitter/nvim-treesitter",
+      branch = vim.fn.has("nvim-0.12") == 1 and "main" or "master",
+    },
     "neovim/nvim-lspconfig",
     -- "nvim-tree/nvim-web-devicons", -- optional, for language icons
     -- "folke/snacks.nvim", -- optional, for inline images
@@ -59,12 +63,13 @@ Run `:checkhealth ipynb` to verify your setup.
 }
 ```
 
-The treesitter parser is automatically compiled on first load.
+The plugin compiles its treesitter parser with `cc` when you open the first notebook. This takes less than a second.
 
 ### Manual
 
 1. Add the plugin to your runtime path
-2. Call `require("ipynb").setup()` (parser auto-compiles on first load)
+2. Call `require("ipynb").setup()` (the parser is compiled when you open the first notebook)
+3. Run `:helptags /path/to/ipynb.nvim/doc` once, so that `:help ipynb` works
 
 ## 🚀 Usage
 
@@ -436,12 +441,24 @@ Disable with `kernel.show_status = false` in setup.
 
 Run `:checkhealth ipynb` to verify all dependencies are properly configured.
 
-**Parser not found**
+**No highlighting**
 
-The parser should auto-compile on first load. If it fails:
+The plugin compiles its treesitter parser with `cc` when you open the first notebook. If that fails, a message
+appears and the notebook opens without highlighting and folds. Everything else works.
 
-- Ensure nvim-treesitter is installed
-- Run `:TSInstall! ipynb` to manually compile
+1. Install a C compiler that runs as `cc`, for example with `sudo apt install build-essential` on Debian and Ubuntu,
+   or `xcode-select --install` on macOS.
+2. Reload the notebook with `:e`.
+
+If `cc` is installed but fails, compile the parser yourself to see why. In the plugin's directory:
+
+```sh
+mkdir -p parser
+cc -O2 -shared -fPIC -I tree-sitter-ipynb/src tree-sitter-ipynb/src/*.c -o parser/ipynb.so
+```
+
+If only the code in the cells is not highlighted, install the parser of its language, for example with
+`:TSInstall python`.
 
 **Outdated parser**
 
@@ -523,3 +540,5 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 🚫 **Not Supported:**
 
 - Notebook code actions outside the allowlist. Fix All is disabled by default.
+- Notebooks in format 3 or older, from before 2015. Convert them with `jupyter nbconvert --to notebook --nbformat 4 old.ipynb`, which writes `old.nbconvert.ipynb`.
+- Cell types other than code, Markdown and raw, which some tools add. Such a cell is shown as a raw cell and saved with everything it had.

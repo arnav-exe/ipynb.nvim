@@ -280,6 +280,570 @@ h.run_test("undo_isolation_between_cells", function()
 end)
 
 --------------------------------------------------------------------------------
+-- Test 2: Undo restores cells, not just text
+-- Cells 3 to 5 have the same text, so that only their identity tells them apart.
+--------------------------------------------------------------------------------
+local function code(id, source, text)
+	return {
+		id = id,
+		cell_type = "code",
+		metadata = { tags = { "tag of " .. id } },
+		source = { source },
+		execution_count = text and 7 or vim.NIL,
+		outputs = text and { { output_type = "stream", name = "stdout", text = { text } } } or {},
+	}
+end
+
+local CELLS = {
+	code("first", "a = 1", "one"),
+	code("params", "alpha = 0.1", "two"),
+	code("twin1", "tick()", "tick 1"),
+	code("twin2", "tick()", "tick 2"),
+	code("twin3", "tick()", "tick 3"),
+	{
+		id = "note",
+		cell_type = "markdown",
+		metadata = { tags = { "tag of note" } },
+		attachments = { ["a.png"] = { ["image/png"] = "aVZCT1J3MA==" } },
+		source = { "![a.png](attachment:a.png)" },
+	},
+	{ id = "raw", cell_type = "raw", metadata = vim.empty_dict(), source = { "raw text" } },
+	code("empty1", ""),
+	code("empty2", "", "no text"),
+}
+
+---@return NotebookState state, string path
+local function open_cells(cells)
+	local path = vim.fn.tempname() .. ".ipynb"
+	local notebook = { nbformat = 4, nbformat_minor = 5, metadata = vim.empty_dict(), cells = cells or CELLS }
+	vim.fn.writefile({ vim.json.encode(notebook) }, path)
+	return h.open_notebook_path(path), path
+end
+
+local function goto_cell(idx)
+	vim.api.nvim_win_set_cursor(0, { h.get_all_cell_ranges()[idx].content_start + 1, 0 })
+end
+
+local function describe(cell, cell_type, source)
+	local outputs = {}
+	for _, output in ipairs(cell_type == "code" and cell.outputs or {}) do
+		outputs[#outputs + 1] = type(output.text) == "table" and table.concat(output.text) or output.text
+	end
+	return ("%s %s %q outputs=%s count=%s metadata=%s attachments=%s"):format(
+		cell.id,
+		cell_type,
+		source,
+		table.concat(outputs, "|"),
+		cell_type == "code" and tonumber(cell.execution_count) or "-",
+		vim.json.encode(cell.metadata.tags or {}),
+		cell_type ~= "code" and vim.json.encode(cell.attachments or {}) or "-"
+	)
+end
+
+---All cells, one per line. Fails if an id is used twice or the notebook shows other text than the cells have.
+local function snapshot()
+	local state = h.get_state()
+	local shown = require("ipynb.io").jupytext_to_cells(vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false))
+	h.assert_eq(#shown, #state.cells, "Number of cells in the notebook buffer")
+	local lines, seen = {}, {}
+	for i, cell in ipairs(state.cells) do
+		h.assert_eq(seen[cell.id], nil, "Cell " .. i .. " has the id of another cell")
+		seen[cell.id] = i
+		h.assert_eq(shown[i].type .. shown[i].source, cell.type .. cell.source, "Text of cell " .. i)
+		lines[i] = describe(cell, cell.type, cell.source)
+	end
+	return table.concat(lines, "\n")
+end
+
+local function saved(path)
+	vim.cmd("write")
+	local lines = {}
+	for i, cell in ipairs(vim.json.decode(table.concat(vim.fn.readfile(path), "\n")).cells) do
+		lines[i] = describe(cell, cell.cell_type, table.concat(cell.source))
+	end
+	return table.concat(lines, "\n")
+end
+
+local operations = {
+	cut = { "dd" },
+	delete_command = { "<Cmd>NotebookDeleteCell<CR>" },
+	cut_twice = { "dd", "dd" },
+	cut_and_paste_below = { "dd", "p" },
+	cut_and_paste_above = { "dd", "P" },
+	move = { "<M-j>", "<M-k>", "<M-k>" },
+	convert_to_markdown = { "\\km" },
+	convert_to_raw_and_code = { "\\kr", "\\ky" },
+	convert_and_cut = { "\\km", "dd", "p" },
+}
+local names = vim.tbl_keys(operations)
+table.sort(names)
+for _, name in ipairs(names) do
+	h.run_test("undo_and_redo_restore_whole_cells_after_" .. name, function()
+		local _, path = open_cells()
+		-- A cell with a tag, one with the text of its neighbours, and one with an image
+		for _, idx in ipairs({ 2, 4, 6 }) do
+			local states = { snapshot() }
+			goto_cell(idx)
+			for _, key in ipairs(operations[name]) do
+				h.feedkeys(key)
+				states[#states + 1] = snapshot()
+			end
+			local function step(key, position)
+				h.feedkeys(key)
+				h.assert_eq(snapshot(), states[position], ("Cell %d, state %d after %s"):format(idx, position, key))
+			end
+			for position = #states - 1, 1, -1 do
+				step("u", position)
+			end
+			h.assert_eq(saved(path), states[1], "Saved after undo")
+			for position = 2, #states do
+				step("<C-r>", position)
+			end
+			h.assert_eq(saved(path), states[#states], "Saved after redo")
+			-- Back to the start for the next cell, with the last step redone on the way: dd p u <C-r>
+			step("u", #states - 1)
+			step("<C-r>", #states)
+			for position = #states - 1, 1, -1 do
+				step("u", position)
+			end
+		end
+	end)
+end
+
+h.run_test("undo_of_a_paste_right_after_opening", function()
+	open_cells()
+	goto_cell(4)
+	h.feedkeys("dd")
+	vim.cmd("edit!")
+	local original = snapshot()
+	goto_cell(4)
+	h.feedkeys("p")
+	h.assert_eq(#h.get_state().cells, #CELLS + 1)
+	h.undo()
+	h.assert_eq(snapshot(), original)
+end)
+
+h.run_test("undo_across_branches_and_edits_restores_whole_cells", function()
+	open_cells()
+	local original = snapshot()
+	goto_cell(3)
+	h.feedkeys("dd")
+	h.undo()
+	-- A new change after an undo starts another branch of the undo tree
+	h.enter_cell(4)
+	make_change("edited")
+	h.exit_cell()
+	local edited = snapshot()
+	goto_cell(3)
+	h.feedkeys("<M-j>")
+	local moved = snapshot()
+	h.undo()
+	h.assert_eq(snapshot(), edited)
+	h.undo()
+	h.assert_eq(snapshot(), original)
+	h.redo()
+	h.redo()
+	h.assert_eq(snapshot(), moved)
+end)
+
+h.run_test("undo_brings_back_a_cell_that_is_not_running_any_more", function()
+	local state = open_cells()
+	for _, key in ipairs({ "dd", "\\km" }) do
+		state.kernel = { pending_cells = { params = {} } }
+		state.cells[2].execution_state = "busy"
+		goto_cell(2)
+		h.feedkeys(key)
+		state.kernel.pending_cells = {}
+		h.undo()
+		h.assert_eq(state.cells[2].id, "params")
+		h.assert_eq(state.cells[2].execution_state, nil, "State after " .. key .. " and undo")
+	end
+	state.kernel = nil
+end)
+
+h.run_test("undo_brings_back_unsaved_outputs", function()
+	local state, path = open_cells()
+	require("ipynb.output").append_output(state.cells[2], { output_type = "stream", name = "stdout", text = "new" })
+	h.assert_true(state.cells[2].outputs_unsaved)
+	goto_cell(2)
+	h.feedkeys("dd")
+	h.undo()
+	h.assert_true(state.cells[2].outputs_unsaved, "The outputs are still not in the file")
+	h.assert_true(vim.bo[state.facade_buf].modified, "The notebook should not look saved")
+	vim.cmd("edit!")
+	h.assert_true(snapshot():find("new", 1, true) ~= nil, "Reloading should keep outputs that are not in the file")
+	goto_cell(2)
+	h.feedkeys("dd")
+	h.undo()
+	vim.cmd("split")
+	h.feedkeys("ZZ")
+	h.assert_true(table.concat(vim.fn.readfile(path)):find('"twonew"', 1, true) ~= nil, "ZZ should save the outputs")
+end)
+
+h.run_test("deleted_cells_are_forgotten_when_undo_cannot_reach_them", function()
+	local state = open_cells()
+	local deleted = setmetatable({}, { __mode = "v" })
+	local function delete(idx)
+		deleted[1] = state.cells[idx]
+		goto_cell(idx)
+		h.feedkeys("dd")
+	end
+	local function is_forgotten()
+		collectgarbage()
+		collectgarbage()
+		return deleted[1] == nil
+	end
+
+	delete(2)
+	h.assert_false(is_forgotten(), "Undo needs the cell")
+	vim.cmd("edit!")
+	h.assert_true(is_forgotten(), "Reloading clears the undo history")
+
+	vim.bo[state.facade_buf].undolevels = 2
+	delete(2)
+	for _ = 1, 3 do
+		h.enter_cell(1)
+		make_change("more")
+		h.exit_cell()
+	end
+	h.assert_true(is_forgotten(), "The undo step was dropped")
+	local before = snapshot()
+	h.enter_cell(1)
+	make_change("again")
+	h.exit_cell()
+	h.undo()
+	h.assert_eq(snapshot(), before)
+end)
+
+-- A failed reload keeps the notebook that is on screen, but Neovim has forgotten its undo steps too
+h.run_test("undo_works_as_usual_after_a_reload_that_succeeds_or_fails", function()
+	for _, breaks in ipairs({ false, true }) do
+		local state, path = open_cells()
+		local original = snapshot()
+		goto_cell(2)
+		h.feedkeys("dd")
+		local cut = snapshot()
+		if breaks then
+			vim.fn.writefile({ "{" }, path)
+		end
+		h.feedkeys(":edit!<CR>")
+		local reloaded = breaks and cut or original
+		h.assert_eq(snapshot(), reloaded)
+		h.assert_eq(vim.bo[state.facade_buf].modified, breaks)
+		h.undo()
+		h.assert_eq(snapshot(), reloaded, "Nothing to undo right after the reload")
+
+		for _, idx in ipairs({ 2, 4 }) do
+			goto_cell(idx)
+			h.feedkeys("dd")
+			local cut_again = snapshot()
+			h.undo()
+			h.assert_eq(snapshot(), reloaded)
+			h.redo()
+			h.assert_eq(snapshot(), cut_again)
+			h.undo()
+		end
+	end
+end)
+
+h.run_test("typed_cell_marker_leaves_the_other_cells_alone", function()
+	open_cells()
+	local original = vim.split(snapshot(), "\n")
+	h.enter_cell(4)
+	make_change("# <<ipynb_nvim:code>>")
+	make_change("x = 1")
+	h.exit_cell()
+	local state = h.get_state()
+	h.assert_eq(#state.cells, #CELLS + 1)
+	h.assert_eq(state.cells[4].id, "twin2", "The first part stays the cell it was")
+	for i, line in ipairs(original) do
+		if i ~= 4 then
+			local cell = state.cells[i < 4 and i or i + 1]
+			h.assert_eq(describe(cell, cell.type, cell.source), line)
+		end
+	end
+	local split = snapshot()
+	goto_cell(2)
+	h.feedkeys("dd")
+	h.undo()
+	h.assert_eq(snapshot(), split)
+	h.undo()
+	h.undo()
+	h.assert_eq(snapshot(), table.concat(original, "\n"))
+end)
+
+---Several undo steps at once
+local function go_back(count)
+	h.feedkeys((":earlier %d<CR>"):format(count))
+	vim.api.nvim_exec_autocmds("TextChanged", { buffer = h.get_state().facade_buf })
+end
+
+-- A record that does not fit the text, whatever the reason, is not used: cells are matched by their text
+h.run_test("wrong_undo_position_does_not_mix_up_cells", function()
+	open_cells()
+	local original = snapshot()
+	goto_cell(1)
+	h.feedkeys("<M-j>")
+	h.undo()
+	for _, idx in ipairs({ 3, 5 }) do
+		h.enter_cell(idx)
+		make_change("new")
+		h.exit_cell()
+	end
+	local undotree = vim.fn.undotree
+	vim.fn.undotree = function()
+		return vim.tbl_extend("force", undotree(), { entries = { { seq = 1, newhead = 1 } } })
+	end
+	local ok, err = pcall(function()
+		go_back(3)
+		h.assert_eq(snapshot(), original)
+	end)
+	vim.fn.undotree = undotree
+	assert(ok, err)
+end)
+
+--------------------------------------------------------------------------------
+-- Test 3: Undo while a cell is open in the editor
+--------------------------------------------------------------------------------
+h.run_test("undo_in_a_cell_that_gets_the_text_of_another_cell", function()
+	for _, idx in ipairs({ 3, 4, 8 }) do
+		local _, path = open_cells()
+		local original = snapshot()
+		local text = h.get_cell_content(idx)
+		h.enter_cell(idx)
+		make_change("l1\nl2\nl3")
+		h.undo()
+		h.assert_eq(h.get_edit_buffer_content(), text, "Undo should show in the editor")
+		h.assert_eq(snapshot(), original)
+
+		-- The next edit goes into this cell
+		make_change("new")
+		h.exit_cell()
+		h.assert_eq(h.get_cell_content(idx), "new\n" .. text)
+		h.assert_eq(#h.get_state().cells, #CELLS)
+		h.undo()
+		h.assert_eq(saved(path), original)
+	end
+end)
+
+h.run_test("redo_restores_a_cell_converted_and_edited_in_the_editor", function()
+	open_cells()
+	local original = snapshot()
+	h.enter_cell(2)
+	h.feedkeys("\\km")
+	make_change("new")
+	local converted = snapshot()
+	for _ = 1, 2 do
+		h.undo()
+	end
+	h.assert_eq(snapshot(), original)
+	for _ = 1, 2 do
+		h.redo()
+	end
+	h.assert_eq(snapshot(), converted)
+end)
+
+h.run_test("undo_keeps_the_editor_on_its_cell", function()
+	open_cells()
+	goto_cell(2)
+	h.feedkeys("dd")
+	h.undo()
+	h.enter_cell(3)
+	make_change("X")
+	h.undo()
+	h.assert_eq(h.get_state().edit_state.cell_idx, 3)
+	make_change("Y")
+	h.assert_eq(h.get_cell_content(2), "alpha = 0.1")
+	h.assert_eq(h.get_cell_content(3), "Y\ntick()")
+end)
+
+-- `:undo` is not the plugin's `u`: it undoes what was changed in the cell's buffer
+h.run_test("undo_command_does_not_undo_the_filling_of_the_editor", function()
+	open_cells()
+	local original = snapshot()
+	local function assert_unchanged(when)
+		h.feedkeys(":silent! undo<CR>")
+		vim.api.nvim_exec_autocmds("TextChanged", { buffer = h.get_edit_buf() })
+		h.assert_eq(h.get_edit_buffer_content(), "alpha = 0.1", when)
+		h.assert_eq(snapshot(), original, when)
+	end
+	h.enter_cell(2)
+	assert_unchanged("Just opened")
+	vim.cmd("edit!")
+	assert_unchanged("After :edit!")
+	make_change("new")
+	assert_unchanged("After a change")
+	make_change("new")
+	h.exit_cell()
+	h.undo()
+	h.enter_cell(2)
+	assert_unchanged("Reopened after undo in the notebook")
+end)
+
+h.run_test("undo_or_redo_that_removes_the_open_cell_closes_its_editor", function()
+	local function add_below()
+		h.feedkeys("\\kb")
+	end
+	local routes = {
+		undo_of_add = { add_below, h.undo },
+		undo_of_add_after_an_edit = {
+			add_below,
+			function()
+				make_change("x = 1")
+			end,
+			h.undo,
+			h.undo,
+		},
+		undo_of_paste = {
+			function()
+				h.feedkeys("ddp")
+				h.enter_cell(3)
+			end,
+			h.undo,
+		},
+		redo_of_cut = {
+			function()
+				h.feedkeys("dd")
+				h.undo()
+				h.enter_cell(2)
+			end,
+			h.redo,
+		},
+	}
+	for name, route in pairs(routes) do
+		for _, idx in ipairs({ 2, #CELLS }) do
+			if idx == 2 or vim.startswith(name, "undo_of_add") then
+				local state = open_cells()
+				local original = vim.split(snapshot(), "\n")
+				goto_cell(idx)
+				for i, action in ipairs(route) do
+					if i == #route then
+						h.assert_true(h.is_in_edit_float(), name .. ": the cell should be open")
+					end
+					action()
+				end
+				h.assert_false(h.is_in_edit_float(), name .. ": the editor should be closed")
+				h.assert_eq(vim.api.nvim_get_current_buf(), state.facade_buf, name)
+				h.assert_false(vim.bo[state.facade_buf].modifiable, name .. ": the notebook should be locked again")
+				if name == "undo_of_paste" or name == "redo_of_cut" then
+					table.remove(original, 2)
+				end
+				h.assert_eq(snapshot(), table.concat(original, "\n"), name)
+			end
+		end
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- Test 4: g-, g+, :earlier and :later
+-- Neovim reports their changes only from its main loop, so this needs another
+-- Neovim that is sent the keys.
+--------------------------------------------------------------------------------
+---@param test fun(cells: (fun(): string), press: fun(keys: string))
+local function in_another_nvim(test)
+	local job = vim.fn.jobstart({
+		vim.v.progpath, "--embed", "--headless", "-u", vim.fn.fnamemodify(h.fixture_path("../minimal_init.lua"), ":p"),
+	}, { rpc = true })
+	local function remote(lua, ...)
+		return vim.rpcrequest(job, "nvim_exec_lua", lua, { ... })
+	end
+	local function cells()
+		return remote([[
+			local states = require('ipynb.state')
+			local state = states.get() or states.get_from_edit_buf(vim.api.nvim_get_current_buf())
+			local shown = require('ipynb.io').jupytext_to_cells(vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false))
+			local lines = {}
+			for i, cell in ipairs(state.cells) do
+				local first = require('ipynb.cells').get_cell_range(state, i)
+				local at_marker = vim.api.nvim_buf_get_lines(state.facade_buf, first, first + 1, false)[1]
+				assert(at_marker == '# <<ipynb_nvim:' .. cell.type .. '>>', 'cell ' .. i .. ' starts at: ' .. at_marker)
+				assert(shown[i].source == cell.source, 'text of cell ' .. i)
+				lines[i] = cell.id .. ' ' .. cell.type .. ' ' .. cell.source .. ' ' .. #(cell.outputs or {})
+			end
+			assert(#shown == #state.cells, 'number of cells')
+			return table.concat(lines, '\n')
+		]])
+	end
+	local function press(keys)
+		vim.rpcrequest(job, "nvim_input", keys)
+		vim.wait(100)
+	end
+	local ok, err = pcall(function()
+		local _, path = open_cells()
+		remote("vim.cmd.edit(...)", path)
+		test(cells, press)
+	end)
+	vim.fn.jobstop(job)
+	assert(ok, err)
+end
+
+h.run_test("undo_tree_commands_keep_cells_in_sync", function()
+	in_another_nvim(function(cells, press)
+		local original = cells()
+		press("]]dd")
+		local cut = cells()
+		h.assert_true(cut ~= original, "dd should cut a cell")
+		for _, keys in ipairs({ { "g-", "g+" }, { ":earlier<CR>", ":later<CR>" }, { ":earlier 1h<CR>", ":later 1h<CR>" } }) do
+			press(keys[1])
+			h.assert_eq(cells(), original, "After " .. keys[1])
+			press(keys[2])
+			h.assert_eq(cells(), cut, "After " .. keys[2])
+		end
+
+		-- g- also reaches changes that u and <C-r> cannot, as another change was made after undoing them
+		press("u")
+		press("gg]]]]dd")
+		local other = cells()
+		press("g-")
+		h.assert_eq(cells(), cut, "After g- to the other branch")
+		press("g-")
+		h.assert_eq(cells(), original, "After g- to the start")
+		press("2g+")
+		h.assert_eq(cells(), other, "After 2g+")
+	end)
+end)
+
+-- Neovim puts the edit into the undo step of the conversion, so that step ends with other text than it began with
+h.run_test("going_back_to_a_conversion_and_an_edit_in_one_step_keeps_cells", function()
+	in_another_nvim(function(cells, press)
+		press("gg]]<CR>")
+		press("\\km")
+		press("Onew<Esc>")
+		local converted = cells()
+		h.assert_true(converted:find("params markdown new", 1, true) ~= nil, "Cell 2 should be converted and edited")
+		press("Goend<Esc>")
+		press("<Esc>")
+		-- The pasted cell has the text that cell 3 had
+		press("gg]]]]<CR>")
+		press("Onew<Esc>")
+		press("<Esc>")
+		press("gg]]]]]]dd")
+		press("p")
+		press(":earlier 4<CR>")
+		h.assert_eq(cells(), converted)
+	end)
+end)
+
+-- With branches, undotree().seq_cur names a change that is not in the text after this
+h.run_test("going_back_by_time_restores_whole_cells", function()
+	in_another_nvim(function(cells, press)
+		local original = cells()
+		press("gg<M-j>")
+		local moved = cells()
+		press("u")
+		vim.wait(1100)
+		press("gg]]]]dd")
+		press("u")
+		vim.wait(2100)
+		press("gg]]]]]]]]<M-j>")
+		press(":earlier 3s<CR>")
+		h.assert_eq(cells(), original, "After :earlier 3s")
+		press(":undo 1<CR>")
+		h.assert_eq(cells(), moved, "After :undo 1")
+	end)
+end)
+
+--------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------
 local success = h.summary()

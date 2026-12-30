@@ -291,7 +291,7 @@ h.run_test('reload_of_deleted_file_keeps_notebook', function()
   vim.cmd('edit!')
 
   h.assert_true(state_mod.get(state.facade_buf) == state, 'Reload should keep the notebook state')
-  h.assert_eq(#state.cells, 1, 'A missing file reloads as an empty notebook')
+  h.assert_eq(sources(state), 'c1:a = 1', 'The open notebook may be the only copy left')
   h.assert_eq(plugin_autocmds(state.facade_buf), autocmds, 'Reload should not duplicate autocmds')
 end)
 

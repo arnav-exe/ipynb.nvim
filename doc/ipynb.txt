@@ -45,13 +45,19 @@ require('ipynb').setup({opts})
         {
             "ajbucci/ipynb.nvim",
             dependencies = {
-                "nvim-treesitter/nvim-treesitter",
+                {
+                    "nvim-treesitter/nvim-treesitter",
+                    branch = vim.fn.has("nvim-0.12") == 1 and "main" or "master",
+                },
                 "neovim/nvim-lspconfig",
             },
             opts = {},
         }
 <
-    The treesitter parser is automatically compiled on first load.
+    The plugin compiles its treesitter parser with `cc` when you open the first
+    notebook. This takes less than a second. If it fails, see
+    |ipynb-no-parser|.
+
     Example with defaults: >lua
         require('ipynb').setup({
             float = {
@@ -291,6 +297,10 @@ ImageConfig                                                        *ImageConfig*
 
     Requires snacks.nvim for inline image rendering in terminals that
     support the kitty graphics protocol.
+
+    Images that are larger than the window are scaled down, and follow it
+    when it changes size. A notebook in several windows shows them at one
+    size, which fits the smallest of these windows.
 
     Fields: ~
         {enabled}     (boolean)     Enable image rendering
@@ -555,11 +565,26 @@ Health check ~
     Run `:checkhealth ipynb` to verify all dependencies are properly
     configured.
 
-Parser not found ~
+No highlighting ~
+                                                             *ipynb-no-parser*
 
-    The parser should auto-compile on first load. If it fails:
-    - Ensure nvim-treesitter is installed
-    - Run `:TSInstall! ipynb` to manually compile
+    The plugin compiles its treesitter parser with `cc` when you open the first
+    notebook. If that fails, a message appears and the notebook opens without
+    highlighting and folds. Everything else works.
+
+    1. Install a C compiler that runs as `cc`, for example with
+       `sudo apt install build-essential` on Debian and Ubuntu, or
+       `xcode-select --install` on macOS.
+    2. Reload the notebook with `:e`.
+
+    If `cc` is installed but fails, compile the parser yourself to see why. In
+    the plugin's directory: >sh
+        mkdir -p parser
+        cc -O2 -shared -fPIC -I tree-sitter-ipynb/src \
+            tree-sitter-ipynb/src/*.c -o parser/ipynb.so
+<
+    If only the code in the cells is not highlighted, install the parser of its
+    language, for example with `:TSInstall python`.
 
 Outdated parser ~
                                                        *ipynb-outdated-parser*

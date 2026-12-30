@@ -147,7 +147,7 @@ tree-sitter-ipynb/
 │   ├── highlights.scm # Syntax highlighting queries
 │   ├── injections.scm # Dynamic language injection via custom directive
 │   └── folds.scm      # Folding queries (cell content only)
-└── parser.so          # Local dev build (not shipped - auto-compiled via nvim-treesitter)
+└── parser.so          # Local dev build (not shipped)
 
 tests/
 ├── run_all.sh             # Test runner script (./tests/run_all.sh)
@@ -164,7 +164,7 @@ tests/
 ├── test_lsp.lua           # LSP proxy and shadow buffer tests
 ├── test_lsp_go.lua        # LSP navigation tests
 ├── test_treesitter.lua    # Treesitter parser tests
-├── test_treesitter_autoinstall.lua # Treesitter auto-install tests
+├── test_parser_update.lua # Tests for compiling a missing or outdated parser
 ├── test_source_splitting.py # Source splitting tests (Python)
 └── test_kernel_bridge.py  # Kernel bridge tests (Python)
 ```
@@ -1030,14 +1030,7 @@ vim.treesitter.start(buf, 'ipynb')
 
 **Building the parser:**
 
-The parser is automatically compiled via nvim-treesitter on first plugin load. No manual steps required:
-
-```lua
-{
-  "user/ipynb.nvim",
-  dependencies = { "nvim-treesitter/nvim-treesitter" },
-}
-```
+The plugin compiles the parser with `cc` when the first notebook is opened (`ensure_parser()` in `init.lua`), and again at startup when its sources are newer. No manual steps required.
 
 **Development: Regenerating the parser**
 
@@ -1068,9 +1061,9 @@ tree-sitter test
 tree-sitter build -o parser.so
 ```
 
-Then in Neovim, run `:TSInstall! ipynb` to recompile, or restart Neovim (auto-compiles on load).
+Then restart Neovim, which recompiles the outdated parser.
 
-**Important:** The `src/` directory contains generated C code and must be committed to git. Users don't need tree-sitter-cli installed - nvim-treesitter compiles directly from `src/parser.c` and `src/scanner.c`.
+**Important:** The `src/` directory contains generated C code and must be committed to git. Users don't need tree-sitter-cli installed - the plugin compiles directly from `src/parser.c` and `src/scanner.c`.
 
 **Note:** If you rename the grammar (change `name` in `grammar.js`), you must also update the function names in `src/scanner.c` to match (e.g., `tree_sitter_<name>_external_scanner_*`).
 
@@ -1226,8 +1219,9 @@ function M.render_output(output)
     end
 
   elseif output.output_type == 'execute_result' then
+    -- 'Out: ' in front of the first row, and the same width in front of the others
     local text = output.data['text/plain'] or vim.inspect(output.data)
-    table.insert(lines, {{ 'Out: ' .. text, 'IpynbOutput' }})
+    add_text_plain_lines(lines, text, 'Out: ', 'IpynbOutput')
 
   elseif output.output_type == 'error' then
     table.insert(lines, {{ output.ename .. ': ' .. output.evalue, 'IpynbOutputError' }})
@@ -1293,7 +1287,11 @@ Images are rendered inline within cell outputs using the Kitty Graphics Protocol
 
 4. **Actual terminal cell dimensions**: Uses `Snacks.image.terminal.size()` to get real terminal cell dimensions for accurate pixel-to-cell conversion. This ensures the placeholder grid size matches what the terminal allocates.
 
-5. **Snacks dimensions as source of truth**: We use `img.info.size` from snacks' converted image for dimensions. For SVGs, ImageMagick converts at 192 DPI which may differ from declared pt values. Using snacks' dimensions ensures the placeholder grid matches the actual image pixels, preventing placement misalignment. Images are scaled down proportionally to fit the terminal width.
+5. **Snacks dimensions as source of truth**: We use `img.info.size` from snacks' converted image for dimensions. For SVGs, ImageMagick converts at 192 DPI which may differ from declared pt values. Using snacks' dimensions ensures the placeholder grid matches the actual image pixels, preventing placement misalignment. Images are scaled down proportionally to fit the notebook's windows, `images.max_width` and `images.max_height`.
+
+6. **One size for all windows**: Virtual lines belong to the buffer, so every window shows an image at the same size: the one that fits the smallest window of the notebook in the current tab page (windows with almost no room are ignored). `output.refit_images()` runs 100 ms after the last change to the windows. It places the loaded images again under the same ids, which resizes them in the terminal, and replaces their rows in the extmark. It waits while an output window is open, because that shows the same placements.
+
+7. **Ids live in highlight groups**: `:colorscheme` clears them, so a `ColorScheme` autocommand sets them again. Neovim never frees a highlight group and has room for about 20,000, so the placement ids of cleared images are used again, each for the same image only. Rows of a cleared image that are still on screen can then be blank, but never show another image.
 
 **How Kitty Graphics Protocol placeholders work:**
 
@@ -1582,7 +1580,8 @@ require('ipynb').setup({
 **Required:**
 
 - Neovim 0.10+ (extmark features)
-- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) (parser compilation)
+- A C compiler that runs as `cc` (parser compilation)
+- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) (parsers of the notebook languages)
 - LSP server for your notebook language (pyright for Python, julials for Julia, etc.)
 - `jupyter_client` Python package (for kernel execution)
 
