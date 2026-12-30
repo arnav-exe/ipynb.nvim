@@ -315,6 +315,14 @@ function M.setup_facade_keymaps(state)
   register_which_key(buf)
 end
 
+---Delete a cell and move the cursor to the next one (or the previous one if it was the last)
+---@param state NotebookState
+---@param cell_idx number
+function M.delete_cell(state, cell_idx)
+  require('ipynb.facade').delete_cell(state, cell_idx)
+  move_cursor_to_cell(state, math.min(cell_idx, #state.cells))
+end
+
 ---Cut current cell to register
 ---@param state NotebookState
 function M.cut_cell(state)
@@ -325,7 +333,6 @@ function M.cut_cell(state)
   M.leave_cell(state)
 
   local cells_mod = require('ipynb.cells')
-  local facade_mod = require('ipynb.facade')
   local io_mod = require('ipynb.io')
 
   local cell_idx, cell = get_cell_at_cursor(state)
@@ -342,11 +349,7 @@ function M.cut_cell(state)
       folded = require('ipynb.folding').is_folded(state, cell),
     }
 
-    facade_mod.delete_cell(state, cell_idx)
-
-    -- Move cursor to next cell (or previous if at end)
-    local target_idx = math.min(cell_idx, #state.cells)
-    move_cursor_to_cell(state, target_idx)
+    M.delete_cell(state, cell_idx)
 
     vim.notify('Cell cut', vim.log.levels.INFO)
   end
