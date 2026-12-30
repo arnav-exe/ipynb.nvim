@@ -861,10 +861,11 @@ function M.setup_edit_keymaps(state)
   end, vim.tbl_extend('force', opts, { desc = 'Global redo' }))
 
   -- Keys that run cells also work in Insert mode, except those that type text there: with
-  -- a <leader> key, every space would wait for the rest of the mapping
+  -- a <leader> key, every space would wait for the rest of the mapping. The same goes for
+  -- Select mode, where an unmapped key would replace the selected field of a snippet.
   local function execute_modes(key)
     key = key:lower()
-    return (key:match('^<%w%-') or key:match('^<f%d')) and { 'n', 'i' } or 'n'
+    return (key:match('^<%w%-') or key:match('^<f%d')) and { 'n', 'i', 's' } or 'n'
   end
 
   -- Execute cell and stay in edit mode
@@ -1098,8 +1099,6 @@ local function global_undo_redo(state, cmd)
   end
 
   -- Refresh the active edit buffer directly from facade
-  -- Set skip_sync and delay resetting it until after deferred autocmds run
-  state.skip_sync = true
   if state.edit_state and vim.api.nvim_buf_is_valid(state.edit_state.buf) then
     local target_cell_id = state.edit_state.cell_id
     for i, cell in ipairs(state.cells) do
@@ -1108,6 +1107,8 @@ local function global_undo_redo(state, cmd)
         if content_start and content_end then
           local lines = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
           vim.api.nvim_buf_set_lines(state.edit_state.buf, 0, -1, false, lines)
+          -- This is not an edit to write back, but one made right after it is
+          state.edit_state.last_changedtick = vim.api.nvim_buf_get_changedtick(state.edit_state.buf)
 
           cell.edit_buf = state.edit_state.buf
           state.edit_state.cell_idx = i
@@ -1120,10 +1121,6 @@ local function global_undo_redo(state, cmd)
       end
     end
   end
-  -- Delay resetting skip_sync until after any deferred TextChanged autocmds
-  vim.schedule(function()
-    state.skip_sync = false
-  end)
 
   -- Update shadow buffer
   local lsp_mod = require('ipynb.lsp')
