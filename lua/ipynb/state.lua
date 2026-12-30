@@ -62,6 +62,7 @@ local M = {}
 ---@field kernel table|nil Kernel connection
 ---@field metadata table Notebook-level metadata
 ---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
+---@field reload_failed boolean|nil The file could not be read again, so this is not what it holds
 ---@field images table|nil Image objects indexed by cell.id (string)
 ---@field output_draws table<string, "drawn"|"waiting">|nil Cells whose output was just drawn, by cell.id, and whether newer output waits
 ---@field skip_sync boolean|nil Temporarily skip sync while a formatted cell is written
@@ -206,7 +207,7 @@ function M.mark_if_unsaved(state)
   if M.notebooks[state.facade_buf] ~= state then
     return -- closed in the meantime
   end
-  local unsaved = state.metadata_unsaved
+  local unsaved = state.metadata_unsaved or state.reload_failed
   for _, cell in ipairs(state.cells) do
     unsaved = unsaved or cell.outputs_unsaved
   end
