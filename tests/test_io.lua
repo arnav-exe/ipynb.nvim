@@ -1187,6 +1187,55 @@ h.run_test('object_with_a_key_twice_can_be_saved', function()
   h.assert_true(save(path):find('"n": 2.0,\n    "m": {\n     "b": 2.0,\n     "a": 1\n    }\n', 1, true) ~= nil, save(path))
 end)
 
+h.run_test('code_cells_never_run_are_saved_with_a_null_execution_count', function()
+  local function assert_all_null(path, count)
+    local _, nulls = save(path):gsub('"execution_count": null', '')
+    h.assert_eq(nulls, count)
+  end
+
+  local path = open_cells({ CELLS[1], CELLS[2] })
+  vim.cmd('NotebookInsertCellBelow')
+  vim.cmd('stopinsert')
+  if h.is_in_edit_float() then
+    h.exit_cell()
+  end
+  assert_all_null(path, 1)
+  vim.cmd('NotebookClearAllOutputs')
+  assert_all_null(path, 2)
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd('NotebookMakeCode')
+  assert_all_null(path, 3)
+
+  local new = vim.fn.tempname() .. '.ipynb'
+  local state = h.open_notebook_path(new)
+  h.assert_eq(save(new), ([==[
+{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "%s",
+   "metadata": {},
+   "outputs": [],
+   "source": []
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+]==]):format(state.cells[1].id))
+end)
+
 --------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------

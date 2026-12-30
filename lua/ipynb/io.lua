@@ -368,7 +368,7 @@ function M.write_ipynb(path, cells, metadata)
 
     if cell.type == 'code' then
       nb_cell.outputs = cell.outputs or {}
-      nb_cell.execution_count = cell.execution_count
+      nb_cell.execution_count = cell.execution_count or vim.NIL -- required by nbformat, null if never run
     else
       -- nbformat does not allow attachments on code cells
       nb_cell.attachments = cell.attachments
