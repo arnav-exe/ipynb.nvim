@@ -1362,6 +1362,13 @@ function M.close(state)
   local facade_valid = state.facade_buf and vim.api.nvim_buf_is_valid(state.facade_buf)
   local return_to_parent = vim.api.nvim_get_current_win() == edit.win
 
+  -- The notebook ends Insert mode too (see facade.lua), but later. Neovim would add keys that arrive before that to the
+  -- line under the cursor, although the notebook is not modifiable.
+  if (return_to_parent or vim.api.nvim_get_current_buf() == state.facade_buf)
+      and vim.api.nvim_get_mode().mode:find('[iR]') then
+    vim.cmd.stopinsert()
+  end
+
   if facade_valid and vim.api.nvim_buf_is_valid(edit.buf) then
     sync_pending_edit(state, edit)
     vim.bo[edit.buf].modified = false
