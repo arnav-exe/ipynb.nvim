@@ -473,6 +473,59 @@ h.run_test('nul_in_printed_text_does_nothing', function()
   wait_until_drawn(state, 'beforeafter/next, B')
 end)
 
+h.run_test('output_goes_to_its_cell_when_cells_change_meanwhile', function()
+  local state = open_with_outputs({ 'A', 'B', 'C' })
+  local deliver = connect(state)
+  h.feedkeys(']]')
+  deliver('cell-2', stream('stdout', '1'))
+  h.feedkeys('<M-j>')
+  wait_until_drawn(state, 'A, C, B1', 'Moved before the output was added')
+
+  deliver('cell-2', stream('stdout', '2'))
+  vim.wait(0)
+  h.feedkeys('<M-k>')
+  wait_until_drawn(state, 'A, B12, C', 'Moved after the output was added')
+
+  deliver('cell-2', stream('stdout', '3'))
+  vim.wait(0)
+  h.feedkeys('\\kc')
+  vim.wait(150)
+  h.assert_eq(drawn(state), 'A, , C', 'Cleared output should not come back')
+  deliver('cell-2', stream('stdout', '4'))
+  wait_until_drawn(state, 'A, 4, C')
+
+  deliver('cell-2', stream('stdout', '5'))
+  vim.wait(0)
+  deliver('cell-2', stream('stdout', '6'))
+  h.feedkeys('dd')
+  vim.wait(150)
+  h.assert_eq(drawn(state), 'A, C')
+end)
+
+h.run_test('pieces_that_arrive_together_are_added_together', function()
+  local state = open_with_outputs({ 'A', 'B' })
+  local deliver = connect(state)
+  h.feedkeys('\\kC')
+
+  local append_output, added = output.append_output, 0
+  output.append_output = function(...)
+    added = added + 1
+    return append_output(...)
+  end
+  for _, piece in ipairs({
+    { 1, 'stdout', 'a' }, { 1, 'stdout', 'b' }, { 1, 'stderr', 'c' }, { 1, 'stdout', 'd' }, { 2, 'stdout', 'e' }, { 1, 'stdout', 'f\n' },
+  }) do
+    deliver('cell-' .. piece[1], stream(piece[2], piece[3]))
+  end
+  deliver('cell-1', { output_type = 'execute_result', data = { ['text/plain'] = '42' } })
+  deliver('cell-1', stream('stdout', 'g'))
+  vim.wait(200)
+  output.append_output = append_output
+
+  h.assert_eq(drawn(state), 'ab/c/df/Out: 42/g, e', 'Other output in between keeps pieces apart')
+  h.assert_eq(added, 7, 'Only "a" and "b" can be added together')
+end)
+
 h.run_test('slow_drawings_are_further_apart', function()
   local state = open_with_outputs({ 'A' })
   local deliver = connect(state)
