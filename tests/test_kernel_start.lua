@@ -162,6 +162,15 @@ h.run_test('a_start_does_not_change_the_metadata_of_the_file', function()
   end
 end)
 
+h.run_test('python_path_in_the_config_can_start_with_a_tilde', function()
+  local config = require('ipynb.config')
+  local before = config.config
+  config.setup({ kernel = { python_path = '~/venv/bin/python' } })
+  local python = require('ipynb.kernel').get_python_info('x.ipynb')
+  config.config = before
+  h.assert_eq(python, vim.env.HOME .. '/venv/bin/python')
+end)
+
 -- What the cell borders show, e.g. "╰──[▶ \\kx]──[▶↓ \\kX]──"
 local function borders(state)
   local ns = vim.api.nvim_get_namespaces().notebook_visuals
