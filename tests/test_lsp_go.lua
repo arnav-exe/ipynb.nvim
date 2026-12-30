@@ -47,7 +47,7 @@ end
 -- Helper: Check if LSP is available
 local function lsp_available()
   h.open_notebook('lsp_test_go.ipynb')
-  local has_lsp = wait_for_lsp(5000)
+  local has_lsp = wait_for_lsp(30000)
   h.close_all_notebooks()
   return has_lsp
 end
@@ -77,7 +77,8 @@ h.run_test('references_from_edit_use_the_notebook_with_gopls', function()
   local edit = state.edit_state
   vim.api.nvim_win_set_cursor(edit.win, { 8, 14 })
   vim.cmd.normal({ args = { 'gr' } })
-  h.assert_true(vim.wait(10000, function() return result ~= nil end), 'Should find references to add')
+  -- The first answer can take long: gopls first has to read Go's standard library.
+  h.assert_true(vim.wait(60000, function() return result ~= nil end), 'Should find references to add')
   h.assert_eq(result.context.bufnr, state.facade_buf)
   local rows = {}
   for _, item in ipairs(result.items) do

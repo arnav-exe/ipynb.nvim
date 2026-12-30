@@ -70,7 +70,7 @@ end
 -- Helper: Check if LSP is available
 local function lsp_available()
   h.open_notebook('lsp_test.ipynb')
-  local has_lsp = wait_for_lsp(5000)
+  local has_lsp = wait_for_lsp(30000)
   h.close_all_notebooks()
   return has_lsp
 end

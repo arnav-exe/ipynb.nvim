@@ -11,7 +11,9 @@ local check_script = table.concat({
   "  local ok_parser = pcall(vim.treesitter.language.inspect, 'ipynb')",
   "  return ok_parser",
   "end",
-  "local ok_parser = vim.wait(8000, parser_ready, 200)",
+  -- Usually well under a second, but the tree-sitter CLI flushes a file to disk, which can take long
+  -- when a lot has just been written, as on a new CI machine.
+  "local ok_parser = vim.wait(60000, parser_ready, 200)",
   "print('IPYNB_AUTOINSTALL_OK=' .. tostring(ok_parser))",
   "if not ok_parser then vim.cmd('cquit') end",
   "vim.cmd('qa!')",
