@@ -153,6 +153,29 @@ for thread in threads: thread.join()
     assert not broken, f"{len(broken)} of 4000 lines are broken, the first is {broken[0]!r}"
 
 
+def new_bridge():
+    sys.path.insert(0, os.path.dirname(BRIDGE_PATH))
+    try:
+        from kernel_bridge import KernelBridge
+    finally:
+        sys.path.pop(0)
+    return KernelBridge()
+
+
+def test_shutdown_while_the_same_thread_is_sending():
+    """SIGTERM can stop the main thread in the middle of send_message."""
+    bridge = new_bridge()
+
+    def stopped_while_sending():
+        with bridge.send_lock:
+            bridge.shutdown()
+
+    thread = threading.Thread(target=stopped_while_sending, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive(), "shutdown() waits for the lock its own thread holds"
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -552,6 +575,7 @@ def run_all_tests():
     tests = [
         test_fast_output_finds_requesting_cell,
         test_messages_from_two_threads_do_not_share_a_line,
+        test_shutdown_while_the_same_thread_is_sending,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

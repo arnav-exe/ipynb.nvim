@@ -42,7 +42,9 @@ class KernelBridge:
         self.execution_count: int = 0
         self.pending_executions: Dict[str, Dict[str, Any]] = {}
         self.executions_lock = threading.Lock()
-        self.send_lock = threading.Lock()
+        # Re-entrant: SIGTERM can stop the main thread while it holds the lock,
+        # and shutdown() then sends one more message.
+        self.send_lock = threading.RLock()
         self.pause_iopub = threading.Event()
         self.iopub_thread: Optional[threading.Thread] = None
         self.stdin_thread: Optional[threading.Thread] = None
