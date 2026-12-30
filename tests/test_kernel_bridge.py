@@ -33,8 +33,8 @@ class KernelBridgeTest:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            # Unbuffered: select() does not see a line that is already in Python's buffer.
+            bufsize=0,
             cwd=PLUGIN_DIR,
         )
 
@@ -50,7 +50,7 @@ class KernelBridgeTest:
 
     def send(self, cmd: dict):
         """Send a command to the bridge."""
-        self.proc.stdin.write(json.dumps(cmd) + "\n")
+        self.proc.stdin.write((json.dumps(cmd) + "\n").encode())
         self.proc.stdin.flush()
 
     def read_message(self, timeout: float = 5.0) -> dict | None:
