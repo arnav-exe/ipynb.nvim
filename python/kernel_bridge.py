@@ -8,8 +8,11 @@ Uses jupyter_client to manage kernel connections.
 
 from datetime import datetime
 import json
+import os
 import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import queue
 import uuid
@@ -46,11 +49,34 @@ class KernelBridge:
         self.running = True
         self.shutting_down = False
         self.owns_kernel = False
+        self.kernel_stderr = None
         self.output_queue = queue.Queue()
 
     def send_message(self, msg: Dict[str, Any]):
         """Send a JSON message to stdout."""
         print(json.dumps(msg), flush=True)
+
+    def _launch_kernel(self, launch):
+        """Call launch, keeping the new kernel's output away from our own.
+
+        The kernel must not inherit our stdout, which carries the messages for
+        Neovim, or our stderr, which Neovim shows as notifications. What cells
+        write there still arrives over IOPub. Stderr is kept in a file, to
+        explain a failed start. Not in a pipe: we would have to read it all the
+        time, and on a busy machine more output then came too late for its cell.
+        """
+        self.kernel_stderr = tempfile.TemporaryFile()
+        launch(stdout=subprocess.DEVNULL, stderr=self.kernel_stderr)
+
+    def _wait_for_launched_kernel(self):
+        """Wait until the kernel answers. If it does not, say what it wrote to stderr."""
+        try:
+            self.kernel_client.wait_for_ready(timeout=30)
+        except RuntimeError as e:
+            size = self.kernel_stderr.seek(0, os.SEEK_END)
+            self.kernel_stderr.seek(max(0, size - 4000))
+            lines = self.kernel_stderr.read().decode(errors="replace").strip().splitlines()
+            raise RuntimeError("\n".join([str(e), *lines[-10:]])) from e
 
     def start_kernel(self, kernel_name: str = "python3") -> bool:
         """Start a new Jupyter kernel."""
@@ -58,12 +84,12 @@ class KernelBridge:
             self.kernel_name = kernel_name
             self.kernel_manager = jupyter_client.KernelManager(kernel_name=kernel_name)
             self.owns_kernel = True
-            self.kernel_manager.start_kernel()
+            self._launch_kernel(self.kernel_manager.start_kernel)
             self.kernel_client = self.kernel_manager.client()
             self.kernel_client.start_channels()
 
             # Wait for kernel to be ready
-            self.kernel_client.wait_for_ready(timeout=30)
+            self._wait_for_launched_kernel()
 
             # Start iopub listener thread
             self._start_iopub_listener()
@@ -381,8 +407,8 @@ class KernelBridge:
                 if self.iopub_thread:
                     self.iopub_thread.join()
                 try:
-                    self.kernel_manager.restart_kernel()
-                    self.kernel_client.wait_for_ready(timeout=30)
+                    self._launch_kernel(self.kernel_manager.restart_kernel)
+                    self._wait_for_launched_kernel()
                 finally:
                     self.pause_iopub.clear()
                     self._start_iopub_listener()
