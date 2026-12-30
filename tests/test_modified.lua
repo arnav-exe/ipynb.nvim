@@ -11,7 +11,9 @@ local function open_test_input_prompt(state)
     prompt = 'Input: ',
     password = false,
   }, function() end, function() end)
-  vim.wait(20)
+  vim.wait(2000, function()
+    return state._input_state.win ~= nil
+  end)
   return state._input_state
 end
 

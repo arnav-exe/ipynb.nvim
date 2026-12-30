@@ -593,6 +593,9 @@ Kernel won't start ~
 
     The kernel is waiting for stdin input.
     Enter text in the floating prompt and press <CR>.
+    The prompt opens once you are in Normal mode and pause typing, so that it
+    does not take text meant for a cell. Until then, a line at the top right
+    says that a cell is waiting.
     Press <Esc> or <C-c> to cancel (interrupts the kernel).
 
 Images not showing ~
