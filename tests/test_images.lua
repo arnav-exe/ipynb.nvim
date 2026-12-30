@@ -9,12 +9,16 @@ print('=' .. string.rep('=', 59))
 -- Stand-in for the parts of snacks.nvim that talk to the terminal and load images.
 -- A cell on screen is 10x20 pixels.
 local requests, loads, sizes = {}, 0, {}
+local placed = {} -- the images in the terminal, by "image id/placement id"
 package.loaded.snacks = { image = {
   placement = {},
   terminal = {
     env = function() return { placeholders = true } end,
     size = function() return { cell_width = 10, cell_height = 20 } end,
-    request = function(request) table.insert(requests, request) end,
+    request = function(request)
+      table.insert(requests, request)
+      placed[request.i .. '/' .. request.p] = request.a == 'p' or nil
+    end,
   },
   image = { new = function(path)
     loads = loads + 1
@@ -138,6 +142,50 @@ h.run_test('an_output_window_never_shows_the_figure_of_another_cell', function()
   h.assert_true(id ~= shown, 'The figure of cell 2 would appear in the output window of cell 1')
 end)
 
+---The figures that the terminal shows, from top to bottom, by their full width
+local function shown(state)
+  local ns = vim.api.nvim_create_namespace('notebook_outputs')
+  local result = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(state.facade_buf, ns, 0, -1, { details = true })) do
+    local last
+    for _, row in ipairs(mark[4].virt_lines) do
+      local group = row[1][2]
+      if group:match('^IpynbImage') and group ~= last then
+        local hl = vim.api.nvim_get_hl(0, { name = group })
+        table.insert(result, placed[hl.fg .. '/' .. hl.sp] and (hl.fg - 1000) / 10 or 'blank')
+      end
+      last = group
+    end
+  end
+  return table.concat(result, ', ')
+end
+
+h.run_test('a_new_figure_is_only_shown_under_the_cell_that_drew_it', function()
+  local output = require('ipynb.output')
+  for name, prepare in pairs({
+    ['undoing a cut'] = function() h.feedkeys('ggddu') end,
+    ['giving two cells the same id'] = function(state)
+      state.cells[1].id = state.cells[2].id
+      output.render_all(state)
+    end,
+  }) do
+    local state = open_with_outputs({ { figure(20, 5) }, { figure(30, 6) }, { figure(40, 7) } })
+    h.assert_eq(shown(state), '20, 30, 40')
+    prepare(state)
+    h.feedkeys('gg]]')
+    local idx = require('ipynb.cells').get_cell_at_line(state, vim.fn.line('.') - 1)
+    h.assert_eq(idx, 2)
+    -- What running the cell does
+    output.clear_outputs(state, idx)
+    output.append_output(state.cells[idx], figure(50, 8))
+    output.render_outputs(state, idx)
+    local first, second = unpack(vim.split(shown(state), ', '))
+    h.assert_true(first == '20' or first == 'blank', ('Cell 1 shows figure %s after %s'):format(first, name))
+    h.assert_eq(second, '50', 'Cell 2 after ' .. name)
+    h.close_all_notebooks()
+  end
+end)
+
 h.run_test('max_width_limits_the_width_of_figures', function()
   local images = require('ipynb.config').get().images
   images.max_width = 25
@@ -177,6 +225,8 @@ h.run_test('figures_follow_the_size_of_the_windows', function()
     { ':split<CR>', 'A/46x9/B/10x5/C, 25x9', 'It should fit the lower window' },
     { '<C-w>c', 'A/76x15/B/10x5/C, 57x21', 'It should grow again' },
     { ':tab split<CR>', 'A/76x15/B/10x5/C, 55x20', 'The tab line takes one row' },
+    { ':vsplit<CR>', 'A/35x7/B/10x5/C, 35x13', 'It should fit the windows of the second tab page' },
+    { 'gt', 'A/76x15/B/10x5/C, 55x20', 'Windows in another tab page should not count' },
   }) do
     change_windows(case[1])
     h.assert_eq(drawn(state), case[2], case[3] .. ' after ' .. case[1])
@@ -226,6 +276,15 @@ h.run_test('figures_wait_until_the_output_window_is_closed', function()
   h.assert_eq(drawn(state), '35x7', 'The output window shows the figure at this size')
   change_windows('q')
   h.assert_eq(drawn(state), '76x15')
+end)
+
+h.run_test('a_cell_whose_output_mark_is_gone_is_left_alone', function()
+  local state = open_with_outputs({ { figure(100, 20) }, { figure(100, 20) } })
+  vim.api.nvim_buf_del_extmark(
+    state.facade_buf, vim.api.nvim_create_namespace('notebook_outputs'), state.cells[1].output_extmark)
+  vim.cmd('vsplit')
+  require('ipynb.output').refit_images(state)
+  h.assert_true(state.images['cell-2'][1].width < 40, 'The other figures should still be fitted')
 end)
 
 h.run_test('the_cell_editor_moves_with_the_figures_above_it', function()

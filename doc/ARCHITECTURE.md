@@ -1297,7 +1297,7 @@ Images are rendered inline within cell outputs using the Kitty Graphics Protocol
 
 6. **One size for all windows**: Virtual lines belong to the buffer, so every window shows an image at the same size: the one that fits the smallest window of the notebook in the current tab page (windows with almost no room are ignored). `output.refit_images()` runs 100 ms after the last change to the windows. It places the loaded images again under the same ids, which resizes them in the terminal, and replaces their rows in the extmark. It waits while an output window is open, because that shows the same placements.
 
-7. **Ids live in highlight groups**: `:colorscheme` clears them, so a `ColorScheme` autocommand sets them again. Neovim never frees a highlight group and has room for about 20,000, so the placement ids of cleared images are used again.
+7. **Ids live in highlight groups**: `:colorscheme` clears them, so a `ColorScheme` autocommand sets them again. Neovim never frees a highlight group and has room for about 20,000, so the placement ids of cleared images are used again, each for the same image only. Rows of a cleared image that are still on screen can then be blank, but never show another image.
 
 **How Kitty Graphics Protocol placeholders work:**
 

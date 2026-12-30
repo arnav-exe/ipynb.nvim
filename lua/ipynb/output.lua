@@ -462,9 +462,12 @@ function M.refit_images(state)
   if vim.fn.bufwinid(state.facade_buf) == -1 then return end -- not on screen
   for cell_idx, cell in ipairs(state.cells) do
     local resized = cell.output_extmark and require('ipynb.images').refit_images(state, cell.id) or {}
+    local row, col, details
     if next(resized) then
-      local row, col, details = unpack(vim.api.nvim_buf_get_extmark_by_id(
+      row, col, details = unpack(vim.api.nvim_buf_get_extmark_by_id(
         state.facade_buf, output_ns, cell.output_extmark, { details = true }))
+    end
+    if row then
       local virt_lines = {}
       for _, chunks in ipairs(details.virt_lines) do
         local group = chunks[1] and chunks[1][2]

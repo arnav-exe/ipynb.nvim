@@ -51,28 +51,19 @@ setmetatable(positions, {
 -- Counter for generating unique placement IDs
 local placement_id_counter = 100
 
--- IDs of cleared images. Each ID has its own highlight group, and Neovim has room for about
--- 20,000 groups and never frees one, so IDs are used again.
+-- IDs of cleared images, by image. Each ID has its own highlight group, and Neovim has room for
+-- about 20,000 groups and never frees one, so IDs are used again. Only for the same image: rows of
+-- a cleared image can still be on screen, and must not show another one.
+---@type table<number, number[]>
 local free_placement_ids = {}
 
----Check if an output window is open. It shows images by the same IDs as the notebook, at the
----size they had when it was opened.
----@return boolean
-local function output_window_open()
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "notebook_output" then
-			return true
-		end
-	end
-	return false
-end
-
 ---Generate a unique placement ID
+---@param img_id number The snacks Image ID
 ---@return number
-local function next_placement_id()
-	-- An output window may still show a cleared image, and must not show another one there
-	if #free_placement_ids > 0 and not output_window_open() then
-		return table.remove(free_placement_ids)
+local function next_placement_id(img_id)
+	local free = free_placement_ids[img_id] or {}
+	if #free > 0 then
+		return table.remove(free)
 	end
 	placement_id_counter = placement_id_counter + 1
 	return placement_id_counter
@@ -484,7 +475,7 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 	local img, path = load_image(Snacks, cache_dir .. "/" .. data_hash, ext, file_content)
 	if not img then return nil, 0 end
 
-	local entry = { img = img, placement_id = next_placement_id(), path = path }
+	local entry = { img = img, placement_id = next_placement_id(img.id), path = path }
 	local virt_line_entries = place_image(entry, fit_image(img, get_max_size(state)))
 
 	-- Track for cleanup
@@ -493,6 +484,18 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 	table.insert(state.images[cell_id], entry)
 
 	return virt_line_entries, entry.height
+end
+
+---Check if an output window is open. It shows images by the same IDs as the notebook, at the
+---size they had when it was opened.
+---@return boolean
+local function output_window_open()
+	for _, win in ipairs(vim.api.nvim_list_wins()) do
+		if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "notebook_output" then
+			return true
+		end
+	end
+	return false
 end
 
 ---Fit a cell's images to the windows again. They stay loaded and keep their ids.
@@ -538,7 +541,8 @@ function M.clear_images(state, cell_id)
 					i = entry.img.id,
 					p = entry.placement_id,
 				})
-				table.insert(free_placement_ids, entry.placement_id)
+				free_placement_ids[entry.img.id] = free_placement_ids[entry.img.id] or {}
+				table.insert(free_placement_ids[entry.img.id], entry.placement_id)
 			end
 		end
 	end
