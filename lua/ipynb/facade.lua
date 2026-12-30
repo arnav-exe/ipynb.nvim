@@ -119,6 +119,18 @@ function M.create(state, buf)
     end,
   })
 
+  -- g-, g+, :earlier and :later change the text although 'modifiable' is off
+  vim.api.nvim_create_autocmd('TextChanged', {
+    buffer = buf,
+    callback = function()
+      -- After :bdelete and reopening, this can be the autocmd of an older state
+      local current = require('ipynb.state').get(buf)
+      if current and require('ipynb.cells').is_undo_unsynced(current) then
+        require('ipynb.edit').refresh_after_undo(current)
+      end
+    end,
+  })
+
   -- Cleanup on deletion only: BufUnload also fires when :edit! reloads the
   -- notebook, and the state must survive that (see io.open_notebook). Exit is
   -- covered by the VimLeavePre handler in init.lua.

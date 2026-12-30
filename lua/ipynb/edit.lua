@@ -1069,7 +1069,12 @@ local function global_undo_redo(state, cmd)
   if seq_before == seq_after then
     return
   end
+  M.refresh_after_undo(state)
+end
 
+---Bring everything else in line with the text that undo or redo left in the facade buffer
+---@param state NotebookState
+function M.refresh_after_undo(state)
   -- Sync cells from updated facade and re-place markers
   local cells_mod = require('ipynb.cells')
   cells_mod.sync_cells_from_facade(state)

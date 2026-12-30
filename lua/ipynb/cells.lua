@@ -160,6 +160,7 @@ function M.record_cells(state)
   local seq = undotree(state).seq_cur
   local step = undo.steps[seq]
   local before = step and step.before or undo.cells
+  undo.seq = seq
   undo.cells = vim.list_slice(state.cells)
   undo.steps[seq] = { before = before, after = undo.cells }
   state.undo = undo
@@ -194,6 +195,7 @@ local function recorded_cells(state)
   walk(tree.entries)
   -- Forget the cells that undo can no longer bring back
   state.undo.steps = steps
+  state.undo.seq = tree.seq_cur
   return current or oldest or state.undo.cells
 end
 
@@ -257,6 +259,13 @@ function M.sync_cells_from_facade(state)
   else
     M.record_cells(state)
   end
+end
+
+---Check whether undo or redo changed the facade buffer without the plugin's doing
+---@param state NotebookState
+---@return boolean
+function M.is_undo_unsynced(state)
+  return undotree(state).seq_cur ~= state.undo.seq
 end
 
 ---Update cell boundaries after facade buffer changes

@@ -47,7 +47,7 @@ local M = {}
 ---@class NotebookState
 ---@field cells Cell[]
 ---@field cell_ids table<string, boolean> Set of cell IDs for collision avoidance
----@field undo { cells: Cell[], steps: table<number, { before: Cell[], after: Cell[] }> } Cells that go with the text undo restores, by undo sequence number (see cells.record_cells)
+---@field undo { seq: number, cells: Cell[], steps: table<number, { before: Cell[], after: Cell[] }> } Cells that go with the text undo restores, by undo sequence number (see cells.record_cells)
 ---@field facade_buf number
 ---@field facade_win number|nil
 ---@field facade_path string Current .ipynb file path (same as source_path)

@@ -624,6 +624,67 @@ h.run_test("undo_or_redo_that_removes_the_open_cell_closes_its_editor", function
 end)
 
 --------------------------------------------------------------------------------
+-- Test 4: g-, g+, :earlier and :later
+-- Neovim reports their changes only from its main loop, so this needs another
+-- Neovim that is sent the keys.
+--------------------------------------------------------------------------------
+h.run_test("undo_tree_commands_keep_cells_in_sync", function()
+	local job = vim.fn.jobstart({
+		vim.v.progpath, "--embed", "--headless", "-u", vim.fn.fnamemodify(h.fixture_path("../minimal_init.lua"), ":p"),
+	}, { rpc = true })
+	local function remote(lua, ...)
+		return vim.rpcrequest(job, "nvim_exec_lua", lua, { ... })
+	end
+	local function cells()
+		return remote([[
+			local state = require('ipynb.state').get()
+			local shown = require('ipynb.io').jupytext_to_cells(vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false))
+			local lines = {}
+			for i, cell in ipairs(state.cells) do
+				local first = require('ipynb.cells').get_cell_range(state, i)
+				local at_marker = vim.api.nvim_buf_get_lines(state.facade_buf, first, first + 1, false)[1]
+				assert(at_marker == '# <<ipynb_nvim:' .. cell.type .. '>>', 'cell ' .. i .. ' starts at: ' .. at_marker)
+				assert(shown[i].source == cell.source, 'text of cell ' .. i)
+				lines[i] = cell.id .. ' ' .. cell.source .. ' ' .. #(cell.outputs or {})
+			end
+			assert(#shown == #state.cells, 'number of cells')
+			return table.concat(lines, '\n')
+		]])
+	end
+	local function press(keys)
+		vim.rpcrequest(job, "nvim_input", keys)
+		vim.wait(100)
+	end
+	local ok, err = pcall(function()
+		local _, path = open_cells()
+		remote("vim.cmd.edit(...)", path)
+		local original = cells()
+		press("]]dd")
+		local cut = cells()
+		h.assert_true(cut ~= original, "dd should cut a cell")
+		for _, keys in ipairs({ { "g-", "g+" }, { ":earlier<CR>", ":later<CR>" }, { ":earlier 1h<CR>", ":later 1h<CR>" } }) do
+			press(keys[1])
+			h.assert_eq(cells(), original, "After " .. keys[1])
+			press(keys[2])
+			h.assert_eq(cells(), cut, "After " .. keys[2])
+		end
+
+		-- g- also reaches changes that u and <C-r> cannot, as another change was made after undoing them
+		press("u")
+		press("gg]]]]dd")
+		local other = cells()
+		press("g-")
+		h.assert_eq(cells(), cut, "After g- to the other branch")
+		press("g-")
+		h.assert_eq(cells(), original, "After g- to the start")
+		press("2g+")
+		h.assert_eq(cells(), other, "After 2g+")
+	end)
+	vim.fn.jobstop(job)
+	assert(ok, err)
+end)
+
+--------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------
 local success = h.summary()
