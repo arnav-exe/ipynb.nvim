@@ -19,10 +19,10 @@ local function validate_and_set_kernel(state, kernel_name)
       return
     end
 
-    local found = false
+    local found = nil
     for _, k in ipairs(kernels) do
       if k.name == kernel_name then
-        found = true
+        found = k
         break
       end
     end
@@ -42,7 +42,7 @@ local function validate_and_set_kernel(state, kernel_name)
       )
     end
 
-    kernel.set_kernel_name(state, kernel_name)
+    kernel.set_kernel_name(state, kernel_name, found)
   end)
 end
 
