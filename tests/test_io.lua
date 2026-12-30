@@ -1016,6 +1016,15 @@ local JUPYTER = ([==[
         Infinity,
         -Infinity
        ],
+       "a": [
+        1700000000123456789,
+        12345678901234567890,
+        1e+16,
+        1e-07,
+        0.30000000000000004,
+        -0.0,
+        1.0
+       ],
        "empty": [
         [],
         {}
@@ -1051,7 +1060,8 @@ local JUPYTER = ([==[
     "version": 3
    },
    "name": "python"
-  }
+  },
+  "version": 2.0
  },
  "nbformat": 4,
  "nbformat_minor": 5
@@ -1064,6 +1074,7 @@ local OTHER_TOOL = [==[
   "nbformat": 4,
   "nbformat_minor": 5,
   "metadata": {
+    "version": 2.0,
     "kernelspec": {
       "name": "python3",
       "language": "python",
@@ -1152,10 +1163,28 @@ h.run_test('notebook_with_nan_can_be_saved', function()
   h.assert_false(vim.bo.modified, 'saved')
 end)
 
+h.run_test('saving_keeps_numbers_as_they_are_written', function()
+  local numbers = {
+    '1700000000123456789', '1700000000123456790', '12345678901234567890', '9007199254740993', '-9223372036854775809',
+    '0.30000000000000004', '3.141592653589793', '1.0', '-0.0', '1e22', '1E-7', '5e-324', '1000000000000000.0', '0', '-12', '100000000000000',
+  }
+  local path = open_text(numbers_notebook(numbers))
+  h.assert_eq(table.concat(saved_numbers(path), ' '), table.concat(numbers, ' '))
+  h.assert_true(save(path):find('"n": 1700000000123456789\n', 1, true) ~= nil, 'cell metadata')
+
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  h.feedkeys('ddp')
+  h.assert_eq(table.concat(saved_numbers(path), ' '), table.concat(numbers, ' '), 'cut and paste')
+  h.assert_true(save(path):find('"n": 1700000000123456789\n', 1, true) ~= nil, 'cell metadata after cut and paste')
+
+  h.get_state().cells[2].metadata.n = 0.1 + 0.2
+  h.assert_true(save(path):find('"n": 0.30000000000000004\n', 1, true) ~= nil, 'changed since it was read')
+end)
+
 -- Not valid in a notebook, but it can be opened: the last value counts.
 h.run_test('object_with_a_key_twice_can_be_saved', function()
-  local path = open_text((numbers_notebook({ '1' }):gsub('"n": 1', '"n": {"b": 1, "a": 1}, "n": 2, "m": 3, "m": {"b": 2, "a": 1}')))
-  h.assert_true(save(path):find('"n": 2,\n    "m": {\n     "b": 2,\n     "a": 1\n    }\n', 1, true) ~= nil, save(path))
+  local path = open_text((numbers_notebook({ '1' }):gsub('"n": 1', '"n": {"b": 1.5, "a": 1}, "n": 2.0, "m": 3.0, "m": {"b": 2.0, "a": 1}')))
+  h.assert_true(save(path):find('"n": 2.0,\n    "m": {\n     "b": 2.0,\n     "a": 1\n    }\n', 1, true) ~= nil, save(path))
 end)
 
 --------------------------------------------------------------------------------

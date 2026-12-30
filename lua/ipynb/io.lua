@@ -19,6 +19,7 @@ end
 -- encode_json() uses it to leave alone what the user did not change.
 local weak_keys = { __mode = 'k' }
 local key_ranks = setmetatable({}, weak_keys) -- position of each key, if they are not sorted
+local number_texts = setmetatable({}, weak_keys) -- numbers as written, since Lua has only doubles
 local cell_ranks = setmetatable({}, weak_keys) -- by metadata of a cell: key_ranks of the cell itself
 local styles = setmetatable({}, weak_keys) -- by metadata of a notebook: JsonStyle
 
@@ -50,8 +51,18 @@ local function encode_number(num)
     return 'NaN'
   elseif math.abs(num) == math.huge then
     return num > 0 and 'Infinity' or '-Infinity'
+  elseif num % 1 == 0 and math.abs(num) < 1e16 then
+    return ('%.0f'):format(num)
   end
-  return vim.json.encode(num)
+  -- The shortest text that is read back as the same number
+  local text
+  for precision = 15, 17 do
+    text = ('%.' .. precision .. 'g'):format(num)
+    if tonumber(text) == num then
+      break
+    end
+  end
+  return text
 end
 
 ---Encode like nbformat.write (sorted keys, 1-space indent, compact empty
@@ -72,10 +83,19 @@ local function encode_json(value, nl, style)
   end
 
   local inner = nl .. style.indent
+  local texts = number_texts[value] or {}
+  local function encode_item(key)
+    -- The text is outdated if the number was changed since
+    if texts[key] and tonumber(texts[key]) == value[key] then
+      return texts[key]
+    end
+    return encode_json(value[key], inner, style)
+  end
+
   local items = {}
   if vim.islist(value) then
     for i = 1, #value do
-      items[i] = encode_json(value[i], inner, style)
+      items[i] = encode_item(i)
     end
     return '[' .. inner .. table.concat(items, ',' .. inner) .. nl .. ']'
   end
@@ -90,12 +110,12 @@ local function encode_json(value, nl, style)
     return rank_a < rank_b
   end)
   for i, key in ipairs(keys) do
-    items[i] = encode_json(key, inner, style) .. ': ' .. encode_json(value[key], inner, style)
+    items[i] = encode_json(key, inner, style) .. ': ' .. encode_item(key)
   end
   return '{' .. inner .. table.concat(items, ',' .. inner) .. nl .. '}'
 end
 
----Record how a notebook is written: fills key_ranks
+---Record how a notebook is written: fills key_ranks and number_texts
 ---@param json_str string Valid JSON
 ---@param notebook table The same, decoded
 ---@return JsonStyle
@@ -156,7 +176,14 @@ local function read_style(json_str, notebook)
       pos = pos + 1
       key_ranks[value] = not sorted and rank or nil
     else
-      pos = json_str:find('[%s,%]}]', pos) or #json_str + 1
+      local text = json_str:match('^[^%s,%]}]+', pos)
+      pos = pos + #text
+      -- encode_number() writes short integers the same way
+      if type(parent[key]) == 'number' and (#text > 15 or text:find('[^%d-]')) then
+        number_texts[parent] = number_texts[parent] or {}
+        number_texts[parent][key] = text
+        parent[key] = tonumber(text) -- vim.json.decode() stops at 2^63
+      end
     end
   end
 
@@ -171,7 +198,24 @@ end
 ---@param to table
 local function copy_layout(from, to)
   key_ranks[to] = key_ranks[from]
+  number_texts[to] = number_texts[from]
   cell_ranks[to] = cell_ranks[from]
+end
+
+---vim.deepcopy() for outputs, metadata and attachments, which also keeps their layout
+---@generic T
+---@param value T
+---@return T
+function M.deepcopy(value)
+  if type(value) ~= 'table' then
+    return value
+  end
+  local copy = setmetatable({}, getmetatable(value))
+  copy_layout(value, copy)
+  for k, v in pairs(value) do
+    copy[k] = M.deepcopy(v)
+  end
+  return copy
 end
 
 ---Create default metadata for a new notebook
