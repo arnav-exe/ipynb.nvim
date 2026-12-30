@@ -168,7 +168,19 @@ function M.setup(opts)
     pattern = '*.ipynb',
     group = vim.api.nvim_create_augroup('NotebookWrite', { clear = true }),
     callback = function(args)
+      -- :w other.ipynb in a cell: the edit buffer has its own handler (see edit.lua)
+      if require('ipynb.state').get_from_edit_buf(args.buf) then return end
       require('ipynb.io').save_notebook(args.buf, args.file)
+    end,
+  })
+
+  -- With a range or >> Neovim does not trigger BufWriteCmd and would write the raw buffer text
+  vim.api.nvim_create_autocmd({ 'FileWriteCmd', 'FileAppendCmd' }, {
+    pattern = '*.ipynb',
+    group = 'NotebookWrite',
+    callback = function()
+      -- Not error(), which adds a stack trace. This also makes :write fail in scripts.
+      vim.api.nvim_echo({ { 'Only the whole notebook can be written: use :w without a range or >>' } }, true, { err = true })
     end,
   })
 

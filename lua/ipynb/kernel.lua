@@ -757,6 +757,7 @@ function M.execute(state, cell_idx)
   }
 
   require("ipynb.visuals").render_all(state)
+  require("ipynb.input").expect_prompt(state)
 
   return send_command(state, {
     action = "execute",
@@ -800,7 +801,10 @@ end
 ---@param state NotebookState
 ---@param clear_outputs boolean|nil Clear all outputs on restart
 function M.restart(state, clear_outputs)
-  close_input_prompt(state)
+  -- A kernel that is shut down while it waits for input() prints a long traceback.
+  if state._input_state then
+    M.interrupt(state)
+  end
   if state.kernel and state.kernel.job_id then
     if clear_outputs then
       require("ipynb.output").clear_all_outputs(state)

@@ -85,6 +85,19 @@ function M.create(state, buf)
     end,
   })
 
+  -- :saveas and :file make another file the notebook. Every later save must go
+  -- there and leave the original alone.
+  vim.api.nvim_create_autocmd('BufFilePost', {
+    buffer = buf,
+    callback = function()
+      local old_path = state.source_path
+      state.source_path = vim.api.nvim_buf_get_name(buf)
+      state.facade_path = state.source_path
+      state.disk_hash = nil
+      require('ipynb.edit').rename_notebook(old_path, state.source_path)
+    end,
+  })
+
   -- Cleanup orphaned nb:// preview buffers when returning to facade
   -- (e.g., after picker closes without selection)
   -- Uses WinEnter because BufWinEnter only fires for new windows, not when
