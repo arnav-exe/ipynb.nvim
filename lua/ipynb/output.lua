@@ -31,7 +31,8 @@ local function process_stream_text(text, line_start, cursor, new_text)
   local parts = { text:sub(1, line_start) }
   local line = text:sub(line_start + 1)
 
-  for plain, control in new_text:gmatch('([^\b\n\r]*)([\b\n\r]?)') do
+  -- A NUL does nothing, as in a terminal
+  for plain, control in new_text:gmatch('([^%z\b\n\r]*)([%z\b\n\r]?)') do
     local rest = line:sub(cursor + 1)
     if rest ~= '' and plain ~= '' then
       local overwritten = vim.fn.byteidxcomp(rest, vim.fn.strchars(plain))

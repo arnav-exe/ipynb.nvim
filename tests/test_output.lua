@@ -305,7 +305,7 @@ end
 
 local figure = { output_type = 'display_data', data = { ['image/svg+xml'] = '<svg/>' } }
 
----Handle a kernel output message as kernel.lua does
+---Add an output to a cell and draw it at once
 local function receive(state, cell_idx, message)
   output.append_output(state.cells[cell_idx], message)
   output.render_outputs(state, cell_idx)
@@ -341,6 +341,29 @@ h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
     h.assert_eq(drawn(state), 'next run')
   end)
 end)
+
+---Start a stand-in for the kernel bridge
+---@return fun(cell_id: string, message: table) deliver Passes on an output message, which is handled when the event loop runs
+local function connect(state)
+  local jobstart, deliver = vim.fn.jobstart, nil
+  vim.fn.jobstart = function(_, opts)
+    local job = jobstart({ 'cat' }) -- ends when the notebook is closed
+    deliver = function(cell_id, message)
+      opts.on_stdout(job, { vim.json.encode({ type = 'output', cell_id = cell_id, output = message }), '' })
+    end
+    return job
+  end
+  local ok, started = pcall(require('ipynb.kernel').start_bridge, state, vim.v.progpath)
+  vim.fn.jobstart = jobstart
+  assert(ok and started, 'The bridge should start')
+  return deliver
+end
+
+---Wait for output to be drawn, without pressing a key
+local function wait_until_drawn(state, expected, message)
+  vim.wait(5000, function() return drawn(state) == expected end, 5)
+  h.assert_eq(drawn(state), expected, message)
+end
 
 h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
   for name, line in pairs({ ['many lines'] = ('x'):rep(35) .. '\n', ['one long line'] = ('x'):rep(36) }) do
@@ -378,7 +401,7 @@ h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
           table.remove(line, cursor)
           cursor = cursor - 1
         end
-      else
+      elseif char ~= '\0' then
         cursor = cursor + 1
         line[cursor] = char
       end
@@ -386,7 +409,7 @@ h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
     return table.concat(done) .. table.concat(line)
   end
 
-  local alphabet = { 'a', 'b', ' ', '\t', 'é', '█', '日', '👩', '\226\128\141', '\204\129', '\r', '\r', '\b', '\n' }
+  local alphabet = { 'a', 'b', ' ', '\t', 'é', '█', '日', '👩', '\226\128\141', '\204\129', '\r', '\r', '\b', '\n', '\0' }
   for seed = 1, 2000 do
     math.randomseed(seed)
     local cell, chars, piece = {}, {}, ''
@@ -410,6 +433,16 @@ h.run_test('pieces_continue_text_that_was_not_streamed', function()
   cell.outputs = { stream('stdout', 'x') } -- the cursor is not where it was in the text above
   output.append_output(cell, stream('stdout', '\by'))
   h.assert_eq(cell.outputs[1].text, 'y')
+end)
+
+h.run_test('nul_in_printed_text_does_nothing', function()
+  local state = open_with_outputs({ 'A', 'B' })
+  local deliver = connect(state)
+  h.feedkeys('\\kc')
+  deliver('cell-1', stream('stdout', 'before\0after\n'))
+  wait_until_drawn(state, 'beforeafter, B')
+  deliver('cell-1', stream('stdout', 'next\0\n'))
+  wait_until_drawn(state, 'beforeafter/next, B')
 end)
 
 ---Number of screen rows that show a row of the long output
