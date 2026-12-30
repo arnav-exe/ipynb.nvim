@@ -12,6 +12,8 @@ function M.apply(state, updates)
     assert(first and last, 'Notebook cell markers changed')
     ranges[i] = { first, last + 1 }
   end
+  local folding = require('ipynb.folding')
+  folding.remember(state)
   local modifiable = vim.bo[buf].modifiable
   vim.bo[buf].modifiable = true
   local ok, err = pcall(api.nvim_buf_call, buf, function()
@@ -31,6 +33,7 @@ function M.apply(state, updates)
   vim.bo[buf].modifiable = modifiable
   if not ok then error(err) end
   cells.place_markers(state)
+  folding.restore(state)
   require('ipynb.edit').refresh_after_cell_edits(state, updates)
   require('ipynb.lsp.shadow').refresh_shadow(state)
   require('ipynb.visuals').render_all(state)

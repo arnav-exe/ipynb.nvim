@@ -145,6 +145,17 @@ function M.create(state, buf)
     end,
   })
 
+  -- g-, :earlier and a reload change the text before the plugin knows, so note the folds whenever Neovim is idle
+  vim.api.nvim_create_autocmd('SafeState', {
+    buffer = buf,
+    callback = function()
+      local current = require('ipynb.state').get(buf)
+      if current then
+        require('ipynb.folding').remember(current)
+      end
+    end,
+  })
+
   -- Cleanup on deletion only: BufUnload also fires when :edit! reloads the
   -- notebook, and the state must survive that (see io.open_notebook). Exit is
   -- covered by the VimLeavePre handler in init.lua.
@@ -169,6 +180,8 @@ function M.refresh(state)
   local io_mod = require('ipynb.io')
   local lines = io_mod.cells_to_jupytext(state.cells)
 
+  local folding = require('ipynb.folding')
+  folding.remember(state)
   vim.bo[buf].modifiable = true
   set_facade_lines(buf, 0, -1, lines)
   -- Only lock facade if not in edit buffer
@@ -184,6 +197,7 @@ function M.refresh(state)
   local cells_mod = require('ipynb.cells')
   cells_mod.record_cells(state)
   cells_mod.place_markers(state)
+  folding.restore(state)
 
   local visuals = require('ipynb.visuals')
   visuals.render_all(state)

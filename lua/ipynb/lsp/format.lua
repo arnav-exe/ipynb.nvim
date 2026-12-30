@@ -238,6 +238,8 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
         if orig_handler then orig_handler(nil, {}) end
         return
       end
+      local folding = require('ipynb.folding')
+      folding.remember(state)
       vim.bo[state.facade_buf].modifiable = true
       pcall(vim.lsp.util.apply_text_edits, result, state.facade_buf, 'utf-16')
       vim.bo[state.facade_buf].modifiable = false
@@ -246,6 +248,7 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
       cells_mod.sync_cells_from_facade(state)
       require('ipynb.lsp.shadow').refresh_shadow(state)
       cells_mod.place_markers(state)
+      folding.restore(state)
       require('ipynb.visuals').render_all(state)
       require('ipynb.lsp.diagnostics').refresh_facade_diagnostics(state)
 
@@ -396,7 +399,10 @@ function M.format_cell(state, cell_idx, callback)
         -- Keep modifiable if edit session is active (edit.lua:281 keeps it modifiable during editing)
         local in_edit_session = state.edit_state ~= nil
         vim.bo[state.facade_buf].modifiable = true
+        local folding = require('ipynb.folding')
+        folding.remember(state)
         pcall(vim.api.nvim_buf_set_lines, state.facade_buf, current_start, current_end + 1, false, new_lines)
+        folding.restore(state)
         if not in_edit_session then
           vim.bo[state.facade_buf].modifiable = false
         end
