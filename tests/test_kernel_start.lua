@@ -29,17 +29,18 @@ end
 
 local STARTED = '{"type":"kernel_started","kernel_name":"python3","kernel_id":"x","language":"python"}'
 
--- A Python whose bridge answers each start with `reply`, after 0.2 s.
+-- A Python whose bridge answers each start with `reply`, after 0.2 s or when answer() is called.
 -- It writes the actions it receives to <path>.log.
-local function fake_python(reply)
+local function fake_python(reply, waits)
   local path = vim.fn.tempname()
   vim.fn.writefile({
     '#!/bin/sh',
     [[echo '{"type":"ready"}']],
     'while read -r line; do',
-    '  echo "$line" >> "$0.log"',
+    [[  printf '%s\n' "$line" >> "$0.log"]],
     '  case "$line" in',
-    [[    *'"start"'*|*'"connect"'*) sleep 0.2; echo ']] .. reply .. [[' ;;]],
+    [[    *'"start"'*|*'"connect"'*) ]] .. (waits and 'until [ -e "$0.go" ]; do sleep 0.02; done' or 'sleep 0.2')
+      .. [[; echo ']] .. reply .. [[' ;;]],
     '  esac',
     'done',
   }, path)
@@ -47,10 +48,24 @@ local function fake_python(reply)
   return path
 end
 
+local function answer(python)
+  vim.fn.writefile({}, python .. '.go')
+end
+
 local function starts(python)
   local log = python .. '.log'
   local lines = vim.fn.filereadable(log) == 1 and vim.fn.readfile(log) or {}
   return #vim.tbl_filter(function(line) return line:find('"start"', 1, true) end, lines)
+end
+
+---The code of the cells that were sent to the kernel
+local function executed(python)
+  local code = {}
+  for _, line in ipairs(vim.fn.readfile(python .. '.log')) do
+    local cmd = vim.json.decode(line)
+    code[#code + 1] = cmd.action == 'execute' and cmd.code or nil
+  end
+  return code
 end
 
 local function open()
@@ -128,6 +143,117 @@ h.run_test('a_python_path_that_cannot_run_gives_an_error_message', function()
     vim.cmd('NotebookKernelStart ' .. fake_python(STARTED))
     wait_connected(state)
   end
+end)
+
+---Give the first two cells an output, as if they had run before the notebook was saved
+local function add_outputs(state)
+  for i = 1, 2 do
+    state.cells[i].outputs = { { output_type = 'stream', name = 'stdout', text = 'old\n' } }
+  end
+end
+
+---Run the cell with the cursor, as the user does
+local function run(state, idx)
+  vim.api.nvim_win_set_cursor(0, { require('ipynb.cells').get_content_range(state, idx) + 1, 0 })
+  h.feedkeys('\\kx')
+  h.assert_eq(state.cells[idx].execution_state, 'queued', 'The cell should be marked')
+end
+
+h.run_test('cells_run_during_a_start_run_when_the_kernel_is_ready', function()
+  local python = fake_python(STARTED, true)
+  local state = open()
+  add_outputs(state)
+  local first, second = state.cells[1].source, state.cells[2].source
+  vim.cmd('NotebookKernelStart ' .. python)
+  run(state, 2)
+  run(state, 1)
+  h.feedkeys('A # typed later<Esc><Esc>')
+  h.assert_eq(#state.cells[1].outputs, 1, 'The start can fail, so the outputs should stay')
+  answer(python)
+  wait_connected(state)
+  vim.wait(200)
+  h.assert_eq(vim.inspect(executed(python)), vim.inspect({ second, first }), 'In order, with the text of that moment')
+  h.assert_eq(#state.cells[1].outputs, 0)
+  h.assert_eq(state.cells[1].execution_state, 'queued')
+end)
+
+h.run_test('a_failed_start_drops_the_cells_that_wait_for_it', function()
+  local state = open()
+  add_outputs(state)
+  local bad = fake_python('{"type":"error","error":"Failed to start kernel: no"}', true)
+  vim.cmd('NotebookKernelStart ' .. bad)
+  run(state, 1)
+  run(state, 2)
+  answer(bad)
+  local err = wait_error()
+  assert(err:find('^2 cells not run%. Kernel error: Failed to start kernel: no'), err)
+  for i = 1, 2 do
+    h.assert_eq(state.cells[i].execution_state, 'idle')
+    h.assert_eq(#state.cells[i].outputs, 1, 'A cell that did not run keeps its outputs')
+  end
+  h.assert_false(vim.bo.modified)
+  local python = fake_python(STARTED)
+  vim.cmd('NotebookKernelStart ' .. python)
+  wait_connected(state)
+  vim.wait(200)
+  h.assert_eq(#executed(python), 0, 'A later start should not run them')
+end)
+
+for name, cancel in pairs({
+  interrupt = function() h.feedkeys('<C-c>') end,
+  restart = function() vim.cmd('NotebookKernelRestart') end,
+  shutdown = function() vim.cmd('NotebookKernelShutdown') end,
+}) do
+  h.run_test('waiting_cells_do_not_run_after: ' .. name, function()
+    local python = fake_python(STARTED, true)
+    local state = open()
+    vim.cmd('NotebookKernelStart ' .. python)
+    run(state, 1)
+    cancel()
+    h.assert_eq(state.cells[1].execution_state, 'idle')
+    if name == 'shutdown' then
+      python = fake_python(STARTED)
+      vim.cmd('NotebookKernelStart ' .. python)
+    end
+    answer(python)
+    wait_connected(state)
+    vim.wait(200)
+    h.assert_eq(#executed(python), 0)
+  end)
+end
+
+h.run_test('a_waiting_cell_that_is_deleted_or_converted_does_not_run', function()
+  local python = fake_python(STARTED, true)
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. python)
+  run(state, 1)
+  h.feedkeys('\\km')
+  run(state, 2)
+  h.feedkeys('dd')
+  answer(python)
+  wait_connected(state)
+  vim.wait(200)
+  h.assert_eq(#executed(python), 0)
+  h.undo()
+  h.undo()
+  for i = 1, 2 do
+    h.assert_eq(state.cells[i].type, 'code')
+    assert(state.cells[i].execution_state ~= 'queued', 'Cell ' .. i .. ' should not stay marked')
+  end
+end)
+
+h.run_test('an_error_after_a_successful_start_does_not_stop_the_kernel', function()
+  local python = fake_python(STARTED)
+  local lines = vim.fn.readfile(python)
+  table.insert(lines, #lines - 1, [[    *'"execute"'*) echo '{"type":"error","error":"harmless"}' ;;]])
+  vim.fn.writefile(lines, python)
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. python)
+  wait_connected(state)
+  h.assert_false(state.kernel.starting, 'The start is over')
+  run(state, 1)
+  h.assert_eq(wait_error(), 'Kernel error: harmless')
+  h.assert_true(state.kernel.connected and state.kernel.job_id, 'The kernel should still be there')
 end)
 
 h.run_test('a_start_does_not_change_the_metadata_of_the_file', function()

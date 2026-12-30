@@ -7,6 +7,7 @@ local M = {}
 ---@field job_id number|nil Job handle for Python bridge
 ---@field connected boolean Whether kernel is connected
 ---@field starting boolean Whether a start was requested and has not succeeded or failed yet
+---@field waiting_cells {cell_id: string, source: string}[] Cells that were run during the start, as they were then
 ---@field python_path string|nil Python that runs the bridge
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
@@ -24,6 +25,7 @@ local function create_kernel_state()
     job_id = nil,
     connected = false,
     starting = false,
+    waiting_cells = {},
     python_path = nil,
     kernel_id = nil,
     kernel_name = "python3",
@@ -168,6 +170,7 @@ end
 local function reset_execution(state)
   state.kernel.execution_state = "idle"
   state.kernel.pending_cells = {}
+  state.kernel.waiting_cells = {}
   for _, cell in ipairs(state.cells or {}) do
     if cell.execution_state == "busy" or cell.execution_state == "queued" then
       cell.execution_state = "idle"
@@ -257,6 +260,67 @@ local function start_error(python, err)
   return ("Kernel error: %s (Python: %s)"):format(err, python)
 end
 
+---Say why a kernel did not start, and that the cells waiting for it will not run
+---@param state NotebookState
+---@param text string
+local function start_failed(state, text)
+  local waiting = #state.kernel.waiting_cells
+  if waiting > 0 then
+    text = (waiting == 1 and "Cell not run. " or waiting .. " cells not run. ") .. text
+  end
+  vim.schedule(function()
+    vim.notify(text, vim.log.levels.ERROR)
+  end)
+end
+
+---Send a code cell to the kernel
+---@param state NotebookState
+---@param cell_idx number
+---@param code string
+---@return boolean success
+local function send_cell(state, cell_idx, code)
+  local cell = state.cells[cell_idx]
+  require("ipynb.output").clear_outputs(state, cell_idx)
+
+  -- Even a run that prints nothing changes the execution count.
+  cell.outputs_unsaved = true
+  require("ipynb.state").mark_if_unsaved(state)
+
+  -- The kernel sends the new count when it starts the cell, and none if it skips it.
+  cell.execution_count = nil
+  cell.execution_duration_ms = nil
+  cell.execution_state = "queued"
+  state.kernel.pending_cells[cell.id] = {
+    cell_id = cell.id,
+  }
+
+  require("ipynb.visuals").render_all(state)
+
+  return send_command(state, {
+    action = "execute",
+    code = code,
+    cell_id = cell.id,
+  })
+end
+
+---Run the cells that were waiting for the kernel, except those deleted or converted meanwhile
+---@param state NotebookState
+local function send_waiting_cells(state)
+  local kernel = state.kernel
+  local waiting = kernel.waiting_cells
+  kernel.waiting_cells = {}
+  for _, run in ipairs(waiting) do
+    kernel.pending_cells[run.cell_id] = nil
+    local idx, cell = resolve_message_cell(state, run)
+    if cell then
+      cell.execution_state = "idle"
+      if cell.type == "code" then
+        send_cell(state, idx, run.source)
+      end
+    end
+  end
+end
+
 ---Add an output to its cell and draw it. Text that arrives faster than that can be done is
 ---collected first, because adding it takes longer the more text the cell already has.
 ---@param state NotebookState
@@ -341,6 +405,7 @@ local function handle_message(state, msg)
     vim.schedule(function()
       vim.notify(text, vim.log.levels.INFO)
     end)
+    send_waiting_cells(state)
 
   elseif msg_type == "kernel_connected" then
     kernel.connected = true
@@ -350,6 +415,7 @@ local function handle_message(state, msg)
     vim.schedule(function()
       vim.notify("Connected to kernel", vim.log.levels.INFO)
     end)
+    send_waiting_cells(state)
 
   elseif msg_type == "status" then
     kernel.execution_state = msg.state or "idle"
@@ -420,15 +486,16 @@ local function handle_message(state, msg)
     if msg.action == "restart" then -- and not an earlier command that failed before the restart began
       kernel.restarting = nil
     end
-    local text = "Kernel error: " .. (msg.error or "Unknown error")
+    local err = msg.error or "Unknown error"
     if kernel.starting then
-      text = start_error(kernel.python_path, msg.error or "Unknown error")
+      start_failed(state, start_error(kernel.python_path, err))
       -- Stop the bridge, and with it a kernel that was launched but never
       -- answered. The next start may be given another Python.
       M.shutdown(state)
+      return
     end
     vim.schedule(function()
-      vim.notify(text, vim.log.levels.ERROR)
+      vim.notify("Kernel error: " .. err, vim.log.levels.ERROR)
     end)
 
   elseif msg_type == "is_alive" then
@@ -538,18 +605,18 @@ function M.start_bridge(state, python_path)
 
   local bridge_path = get_bridge_path()
   if vim.fn.filereadable(bridge_path) ~= 1 then
-    vim.notify("Kernel bridge script not found: " .. bridge_path, vim.log.levels.ERROR)
+    start_failed(state, "Kernel bridge script not found: " .. bridge_path)
     return false
   end
 
   local python, source = discover_python(state.source_path, python_path)
   if not python then
-    vim.notify("Python not found. Install Python or set kernel.python_path in config.", vim.log.levels.ERROR)
+    start_failed(state, "Python not found. Install Python or set kernel.python_path in config.")
     return false
   end
 
   if vim.fn.executable(python) ~= 1 then
-    vim.notify("Python is not executable: " .. python .. " (" .. source .. "). Check the path.", vim.log.levels.ERROR)
+    start_failed(state, "Python is not executable: " .. python .. " (" .. source .. "). Check the path.")
     return false
   end
 
@@ -598,12 +665,13 @@ function M.start_bridge(state, python_path)
       state.kernel.job_id = nil
       state.kernel.connected = false
       state.kernel.starting = false
+      if starting then
+        start_failed(state, "Kernel not started: " .. python .. " exited with code " .. code)
+      end
       reset_execution(state)
       vim.schedule(function()
         close_input_prompt(state)
-        if starting then
-          vim.notify("Kernel not started: " .. python .. " exited with code " .. code, vim.log.levels.ERROR)
-        elseif code ~= 0 then
+        if not starting and code ~= 0 then
           vim.notify("Kernel bridge exited with code " .. code, vim.log.levels.WARN)
         end
       end)
@@ -613,7 +681,7 @@ function M.start_bridge(state, python_path)
   })
 
   if job_id <= 0 then
-    vim.notify("Failed to start kernel bridge", vim.log.levels.ERROR)
+    start_failed(state, "Failed to start kernel bridge")
     return false
   end
 
@@ -743,7 +811,7 @@ end
 ---@param cell_idx number
 ---@return boolean success
 function M.execute(state, cell_idx)
-  if not state.kernel or not state.kernel.connected then
+  if not state.kernel or not (state.kernel.connected or state.kernel.starting) then
     vim.notify("No kernel connected. Use :NotebookKernelStart", vim.log.levels.WARN)
     return false
   end
@@ -768,28 +836,17 @@ function M.execute(state, cell_idx)
     end
   end
 
-  require("ipynb.output").clear_outputs(state, cell_idx)
-
-  -- Even a run that prints nothing changes the execution count.
-  cell.outputs_unsaved = true
-  require("ipynb.state").mark_if_unsaved(state)
-
-  -- The kernel sends the new count when it starts the cell, and none if it skips it.
-  cell.execution_count = nil
-  cell.execution_duration_ms = nil
-  cell.execution_state = "queued"
-  state.kernel.pending_cells[cell.id] = {
-    cell_id = cell.id,
-  }
-
-  require("ipynb.visuals").render_all(state)
   require("ipynb.input").expect_prompt(state)
 
-  return send_command(state, {
-    action = "execute",
-    code = cell.source,
-    cell_id = cell.id,
-  })
+  if state.kernel.starting then
+    -- Its outputs stay until it really runs, because the start can fail.
+    table.insert(state.kernel.waiting_cells, { cell_id = cell.id, source = cell.source })
+    state.kernel.pending_cells[cell.id] = { cell_id = cell.id }
+    cell.execution_state = "queued"
+    require("ipynb.visuals").render_all(state)
+    return true
+  end
+  return send_cell(state, cell_idx, cell.source)
 end
 
 ---Execute all cells from current to end
@@ -818,7 +875,9 @@ end
 ---@param state NotebookState
 function M.interrupt(state)
   close_input_prompt(state)
-  if state.kernel and state.kernel.job_id then
+  if state.kernel and state.kernel.starting then
+    reset_execution(state) -- nothing runs yet, but cells may be waiting
+  elseif state.kernel and state.kernel.job_id then
     send_command(state, { action = "interrupt" })
   end
 end
@@ -828,7 +887,8 @@ end
 ---@param clear_outputs boolean|nil Clear all outputs on restart
 function M.restart(state, clear_outputs)
   -- A kernel that is shut down while it waits for input() prints a long traceback.
-  if state._input_state then
+  -- During a start, cells may be waiting. Like queued cells, they do not survive a restart.
+  if state._input_state or (state.kernel and state.kernel.starting) then
     M.interrupt(state)
   end
   if state.kernel and state.kernel.job_id then
