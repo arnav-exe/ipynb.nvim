@@ -82,26 +82,69 @@ function M.request_from_cell(client, request, state, method, params, handler)
   end, state.shadow_buf)
 end
 
----Make an LSP request to the shadow buffer and return results
----Positions are 1:1 so no translation needed
----@param state NotebookState
----@param method string LSP method name
----@param params table LSP request params
----@param callback function Callback for results
-function M.request(state, method, params, callback)
-  if not state.shadow_buf or not vim.api.nvim_buf_is_valid(state.shadow_buf) then
-    callback('Shadow buffer not available', nil)
+---Bytes of the line that a completion item replaces, and the text it puts there
+---@param item table LSP completion item
+---@param defaults table Item defaults of the completion list
+---@param line string
+---@param col number Cursor column (0-indexed byte)
+---@param encoding string Position encoding of the client
+---@return number from, number to, string text
+local function replacement(item, defaults, line, col, encoding)
+  local edit = item.textEdit or defaults.editRange
+  if not edit then
+    -- Without a range the item replaces the word before the cursor
+    return vim.fn.match(line:sub(1, col), [[\k*$]]), col, item.insertText or item.label
+  end
+  local range = edit.range or edit.insert or edit
+  return vim.str_byteindex(line, encoding, range.start.character, false),
+    vim.str_byteindex(line, encoding, range['end'].character, false),
+    edit.newText or item.textEditText or item.insertText or item.label
+end
+
+---Open the completion menu with the replies of all clients
+---@param results table<number, {result: any}> Replies by client id
+---@param line string Line that was completed
+---@param row number Cursor line (1-indexed)
+---@param col number Cursor column (0-indexed byte)
+local function show_completions(results, line, row, col)
+  local found, other_case = {}, {}
+  local first = col
+  for client_id, reply in pairs(results) do
+    local result = reply.result or {}
+    local encoding = vim.lsp.get_client_by_id(client_id).offset_encoding
+    for _, item in ipairs(result.items or result) do
+      local from, to, text = replacement(item, result.itemDefaults or {}, line, col, encoding)
+      -- Servers may leave it to the client to drop what does not match the typed text
+      local typed, filter = line:sub(from + 1, col), item.filterText or item.label
+      if vim.startswith(filter:lower(), typed:lower()) then
+        first = math.min(first, from)
+        local list = vim.startswith(filter, typed) and found or other_case
+        table.insert(list, { item = item, from = from, to = to, text = text })
+      end
+    end
+  end
+  vim.list_extend(found, other_case)
+  if #found == 0 then return end
+
+  -- Neovim shows no menu for a single match, so put it in at once
+  if #found == 1 and not vim.o.completeopt:find('menuone') then
+    local from, lines = found[1].from, vim.split(found[1].text, '\n', { plain = true })
+    vim.api.nvim_buf_set_text(0, row - 1, from, row - 1, found[1].to, lines)
+    vim.api.nvim_win_set_cursor(0, { row + #lines - 1, (#lines == 1 and from or 0) + #lines[#lines] })
     return
   end
 
-  -- Update textDocument URI to point to shadow file
-  if params.textDocument then
-    params.textDocument.uri = vim.uri_from_fname(state.shadow_path)
-  end
-
-  vim.lsp.buf_request(state.shadow_buf, method, params, function(err, result, ctx, config)
-    callback(err, result, ctx, config)
-  end)
+  -- All items of the menu start at the same column
+  local completions = vim.tbl_map(function(match)
+    return {
+      word = line:sub(first + 1, match.from) .. match.text,
+      abbr = match.item.label,
+      kind = vim.lsp.protocol.CompletionItemKind[match.item.kind] or '',
+      menu = match.item.detail or '',
+      user_data = { ipynb_replaced = line:sub(col + 1, match.to) },
+    }
+  end, found)
+  vim.fn.complete(first + 1, completions)
 end
 
 ---Setup completion for edit float (proxy to shadow buffer)
@@ -122,38 +165,33 @@ function M.setup_completion(state)
   -- Manual completion trigger
   vim.keymap.set('i', '<C-Space>', function()
     local cursor = vim.api.nvim_win_get_cursor(0)
-    local edit_line, edit_col = cursor[1] - 1, cursor[2]
+    local line = vim.api.nvim_get_current_line()
 
-    -- Translate to facade/shadow coordinates (1:1)
-    local shadow_line = edit.start_line + edit_line
-
-    local params = {
-      textDocument = { uri = vim.uri_from_fname(state.shadow_path) },
-      position = { line = shadow_line, character = edit_col },
-    }
-
-    M.request(state, 'textDocument/completion', params, function(err, result)
-      if err or not result then
-        return
-      end
-
-      -- Convert completion items
-      local items = result.items or result
-      local completions = {}
-      for _, item in ipairs(items) do
-        table.insert(completions, {
-          word = item.insertText or item.label,
-          abbr = item.label,
-          kind = vim.lsp.protocol.CompletionItemKind[item.kind] or '',
-          menu = item.detail or '',
-        })
-      end
-
-      if #completions > 0 then
-        vim.fn.complete(edit_col + 1, completions)
+    vim.lsp.buf_request_all(edit.buf, 'textDocument/completion', function(client)
+      return vim.lsp.util.make_position_params(0, client.offset_encoding)
+    end, function(results)
+      -- The ranges in the reply only fit the text they were made for
+      if vim.api.nvim_get_current_buf() == edit.buf
+        and vim.fn.mode():match('^[iR]')
+        and vim.deep_equal(vim.api.nvim_win_get_cursor(0), cursor)
+        and vim.api.nvim_get_current_line() == line then
+        show_completions(results, line, unpack(cursor))
       end
     end)
   end, { buffer = edit.buf, desc = 'Trigger completion (via shadow)' })
+
+  -- The menu only replaces text before the cursor. Remove what the item replaces after it.
+  vim.api.nvim_create_autocmd('CompleteDone', {
+    group = vim.api.nvim_create_augroup('NotebookCompletion_' .. edit.buf, { clear = true }),
+    buffer = edit.buf,
+    callback = function()
+      local replaced = vim.tbl_get(vim.v.completed_item, 'user_data', 'ipynb_replaced') or ''
+      local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+      if replaced ~= '' and vim.startswith(vim.api.nvim_get_current_line():sub(col + 1), replaced) then
+        vim.api.nvim_buf_set_text(edit.buf, row - 1, col, row - 1, col + #replaced, {})
+      end
+    end,
+  })
 end
 
 ---Setup diagnostics for edit float (filter to current cell)
