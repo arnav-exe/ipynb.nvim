@@ -312,47 +312,24 @@ function M.append_line_to_edit(line)
 	vim.wait(50)
 end
 
----Perform undo (works in both facade and edit float)
-function M.undo()
+---Press a key in the notebook or in the cell editor, whichever has the cursor
+---@param key string
+local function press(key)
 	local state = M.get_state()
-	if state and state.edit_state then
-		-- In edit float, use global undo
-		require("ipynb.edit").global_undo(state)
-	else
-		-- In facade, use regular undo
-		vim.bo[state.facade_buf].modifiable = true
-		vim.api.nvim_buf_call(state.facade_buf, function()
-			vim.cmd("silent! undo")
-		end)
-		vim.bo[state.facade_buf].modifiable = false
-
-		-- Sync state after undo
-		local cells_mod = require("ipynb.cells")
-		cells_mod.sync_cells_from_facade(state)
-		cells_mod.place_markers(state)
-		require("ipynb.lsp").refresh_shadow(state)
-	end
+	local buf = vim.api.nvim_get_current_buf()
+	assert(state and (buf == state.facade_buf or buf == M.get_edit_buf()), "The cursor should be in the notebook")
+	M.feedkeys(key)
 	vim.wait(50)
 end
 
----Perform redo (works in both facade and edit float)
-function M.redo()
-	local state = M.get_state()
-	if state and state.edit_state then
-		require("ipynb.edit").global_redo(state)
-	else
-		vim.bo[state.facade_buf].modifiable = true
-		vim.api.nvim_buf_call(state.facade_buf, function()
-			vim.cmd("silent! redo")
-		end)
-		vim.bo[state.facade_buf].modifiable = false
+---Undo with the plugin's own key (works in both facade and edit float)
+function M.undo()
+	press("u")
+end
 
-		local cells_mod = require("ipynb.cells")
-		cells_mod.sync_cells_from_facade(state)
-		cells_mod.place_markers(state)
-		require("ipynb.lsp").refresh_shadow(state)
-	end
-	vim.wait(50)
+---Redo with the plugin's own key (works in both facade and edit float)
+function M.redo()
+	press("<C-r>")
 end
 
 ---Get facade buffer
