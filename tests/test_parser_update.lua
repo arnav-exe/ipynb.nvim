@@ -1,4 +1,5 @@
--- Tests for recompiling the treesitter parser when an update of the plugin has changed its sources
+-- Tests for compiling the treesitter parser: on a new installation, and again when an update of the
+-- plugin has changed its sources
 
 local h = require('tests.helpers')
 
@@ -12,6 +13,7 @@ local plugin = dir .. '/plugin'
 local appname = vim.env.NVIM_APPNAME or 'nvim'
 local parser_dir = dir .. '/data/' .. appname .. '/site/parser'
 local installed = parser_dir .. '/ipynb.so'
+local in_plugin = plugin .. '/parser/ipynb.so'
 -- nvim-treesitter leaves its build here, and tree-sitter does not always compile it again
 local leftover = plugin .. '/tree-sitter-ipynb/parser.so'
 
@@ -40,9 +42,9 @@ local wrong_cc = make_path('wrong_cc', { '#!/bin/sh', 'for last; do :; done', 'e
 vim.fn.writefile({ "print('parser=' .. tostring((pcall(vim.treesitter.language.inspect, 'ipynb'))))" }, dir .. '/check.lua')
 
 ---Start another Neovim with the copy of the plugin
-local function start(path)
+local function start(path, script, ...)
   local init = plugin .. '/tests/minimal_init.lua'
-  return vim.system({ vim.v.progpath, '--headless', '-u', init, '-l', dir .. '/check.lua' }, {
+  return vim.system({ vim.v.progpath, '--headless', '-u', init, '-l', script or (dir .. '/check.lua'), ... }, {
     env = {
       PATH = path or vim.env.PATH,
       IPYNB_TEST_SKIP_PARSER_SO = '1',
@@ -116,6 +118,92 @@ h.run_test('instances_starting_together_recompile_safely', function()
     end
     assert_installed(path ~= failing_cc)
   end
+end)
+
+local simple = h.fixture_path('simple.ipynb')
+local notebooks = 0
+
+---Open a new notebook in another Neovim
+---@return vim.SystemObj process
+---@return string notebook
+local function open(path, path_with_cc)
+  notebooks = notebooks + 1
+  local notebook = ('%s/%d.ipynb'):format(dir, notebooks)
+  assert(vim.uv.fs_copyfile(simple, notebook))
+  return start(path, h.fixture_path('missing_parser_child.lua'), notebook, path_with_cc), notebook
+end
+
+---@param message string|nil Start of the only message, if there should be one
+local function assert_opened(process, highlighted, message)
+  local result = process:wait(60000)
+  local output = result.stdout .. result.stderr
+  local json = output:match('result=(%b{})')
+  h.assert_true(json, 'The notebook should open: ' .. output)
+  local opened = vim.json.decode(json)
+  h.assert_eq(opened.cells, 2, 'Cells')
+  h.assert_eq(opened.highlighted, highlighted, 'Highlighting: ' .. output)
+  h.assert_eq(#opened.messages, message and 1 or 0, 'Messages: ' .. output)
+  h.assert_true(not message or vim.startswith(opened.messages[1], message), 'Message: ' .. output)
+  return opened
+end
+
+local function remove_parsers()
+  vim.fn.delete(vim.fs.dirname(parser_dir), 'rf') -- the whole `site` folder, as on a new installation
+  vim.fn.delete(vim.fs.dirname(in_plugin), 'rf')
+  vim.fn.delete(leftover)
+end
+
+h.run_test('missing_parser_is_compiled_when_a_notebook_opens', function()
+  remove_parsers()
+  assert_opened(open(), true)
+  h.assert_eq(vim.fn.glob(plugin .. '/**/*.so'), in_plugin, 'Compiled files')
+  -- Nothing to compile any more, so no message either
+  assert_opened(open(no_cc), true)
+end)
+
+for name, case in pairs({
+  no_compiler = { no_cc, '[ipynb.nvim] Install a C compiler (cc), then :e' },
+  failing_compiler = { failing_cc, '[ipynb.nvim] No parser, see :help ipynb-no-parser' },
+  wrong_compiler = { wrong_cc, '[ipynb.nvim] No parser, see :help ipynb-no-parser' },
+}) do
+  h.run_test('notebook_works_without_parser_with_' .. name, function()
+    remove_parsers()
+    local process, notebook = open(case[1])
+    assert_opened(process, false, case[2])
+    h.assert_eq(vim.fn.readblob(notebook), vim.fn.readblob(simple), 'The notebook file')
+    h.assert_eq(vim.fn.glob(dir .. '/**/*.so'), '', 'Compiled files')
+
+    process, notebook = open(case[1], vim.env.PATH)
+    local opened = assert_opened(process, false, case[2])
+    h.assert_eq(require('ipynb.io').read_ipynb(notebook)[1].source, 'w = 0\nx = 1\ny = 2', 'Saved edit')
+    h.assert_true(opened.highlighted_after_reload, 'Highlighting after :edit with a compiler')
+  end)
+end
+
+h.run_test('missing_parser_in_a_read_only_plugin_folder', function()
+  remove_parsers()
+  vim.uv.fs_chmod(plugin, 365) -- 555
+  local ok, err = pcall(function()
+    -- The first Neovim creates the `site` folder, the second one finds the parser in it
+    assert_opened(open(), true)
+    assert_installed(true)
+    assert_opened(open(no_cc), true)
+  end)
+  vim.uv.fs_chmod(plugin, 493) -- 755
+  assert(ok, err)
+end)
+
+h.run_test('instances_starting_together_compile_a_missing_parser', function()
+  remove_parsers()
+  local processes = {}
+  for i = 1, 4 do
+    processes[i] = open()
+  end
+  for _, process in ipairs(processes) do
+    assert_opened(process, true)
+  end
+  h.assert_eq(vim.fn.join(vim.fn.readdir(vim.fs.dirname(in_plugin))), 'ipynb.so', 'Files next to the parser')
+  h.assert_eq(vim.fn.glob(plugin .. '/*.so'), '', 'Files that the compilation left')
 end)
 
 vim.fn.delete(dir, 'rf')

@@ -581,7 +581,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
 
   -- :edit! unloads the buffer first, which detaches its highlighter.
   if not vim.treesitter.highlighter.active[state.facade_buf] then
-    vim.treesitter.start(state.facade_buf, 'ipynb')
+    pcall(vim.treesitter.start, state.facade_buf, 'ipynb')
   end
   -- Like opening, reloading starts a fresh undo history: undo only restores
   -- text, so undoing past a reload would bring back the old cells without
@@ -597,6 +597,8 @@ end
 ---@param buf number Buffer to populate
 ---@param path string Path to .ipynb file
 function M.open_notebook(buf, path)
+  require('ipynb').ensure_parser()
+
   local cells, metadata, cell_ids, generated_ids
   local disk_hash
 

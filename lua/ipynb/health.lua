@@ -49,8 +49,8 @@ local function check_treesitter()
 
     if grammar_exists then
       health.warn('ipynb tree-sitter parser not compiled', {
-        'Parser should auto-compile on first load',
-        'Try restarting Neovim or run :TSInstall! ipynb manually',
+        'It is compiled with `cc` when you open the first notebook',
+        'If that fails, see :help ipynb-no-parser',
       })
     else
       health.error('ipynb tree-sitter parser source not found', {

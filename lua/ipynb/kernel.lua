@@ -213,7 +213,7 @@ local function set_language(state, lang)
   if buf and vim.api.nvim_buf_is_valid(buf) then
     vim.b[buf].ipynb_language = lang
     vim.treesitter.stop(buf)
-    vim.treesitter.start(buf, 'ipynb')
+    pcall(vim.treesitter.start, buf, 'ipynb')
   end
 
   -- Update shadow buffer filetype if language changed (triggers LSP reattach)
