@@ -8,7 +8,9 @@ Uses jupyter_client to manage kernel connections.
 
 from datetime import datetime
 import json
+import os
 import signal
+import subprocess
 import sys
 import threading
 import queue
@@ -39,6 +41,9 @@ class KernelBridge:
         self.execution_count: int = 0
         self.pending_executions: Dict[str, Dict[str, Any]] = {}
         self.executions_lock = threading.Lock()
+        # Re-entrant: SIGTERM can stop the main thread while it holds the lock,
+        # and shutdown() then sends one more message.
+        self.send_lock = threading.RLock()
         self.pause_iopub = threading.Event()
         self.iopub_thread: Optional[threading.Thread] = None
         self.stdin_thread: Optional[threading.Thread] = None
@@ -46,11 +51,50 @@ class KernelBridge:
         self.running = True
         self.shutting_down = False
         self.owns_kernel = False
+        self.kernel_stderr = bytearray()
+        self.stderr_thread: Optional[threading.Thread] = None
         self.output_queue = queue.Queue()
 
     def send_message(self, msg: Dict[str, Any]):
         """Send a JSON message to stdout."""
-        print(json.dumps(msg), flush=True)
+        # Unbuffered (PYTHONUNBUFFERED), print writes the text and the newline
+        # separately, and another thread's message could get in between.
+        with self.send_lock:
+            print(json.dumps(msg), flush=True)
+
+    def _launch_kernel(self, launch):
+        """Call launch, keeping the new kernel's output away from our own.
+
+        The kernel must not inherit our stdout, which carries the messages for
+        Neovim, or our stderr, which Neovim shows as notifications. What cells
+        write there still arrives over IOPub. Only the end of stderr is kept, to
+        explain a failed start.
+        """
+        read_fd, write_fd = os.pipe()
+        tail = self.kernel_stderr = bytearray()
+
+        # Reads until the kernel is gone: a full pipe would block it.
+        def reader():
+            with open(read_fd, "rb", buffering=0) as pipe:
+                for chunk in iter(lambda: pipe.read(65536), b""):
+                    tail.extend(chunk)
+                    del tail[:-4000]
+
+        self.stderr_thread = threading.Thread(target=reader, daemon=True)
+        self.stderr_thread.start()
+        try:
+            launch(stdout=subprocess.DEVNULL, stderr=write_fd)
+        finally:
+            os.close(write_fd)
+
+    def _wait_for_launched_kernel(self):
+        """Wait until the kernel answers. If it does not, say what it wrote to stderr."""
+        try:
+            self.kernel_client.wait_for_ready(timeout=30)
+        except RuntimeError as e:
+            self.stderr_thread.join(timeout=1)  # ends when the kernel is dead
+            lines = self.kernel_stderr.decode(errors="replace").strip().splitlines()
+            raise RuntimeError("\n".join([str(e), *lines[-10:]])) from e
 
     def start_kernel(self, kernel_name: str = "python3") -> bool:
         """Start a new Jupyter kernel."""
@@ -58,12 +102,12 @@ class KernelBridge:
             self.kernel_name = kernel_name
             self.kernel_manager = jupyter_client.KernelManager(kernel_name=kernel_name)
             self.owns_kernel = True
-            self.kernel_manager.start_kernel()
+            self._launch_kernel(self.kernel_manager.start_kernel)
             self.kernel_client = self.kernel_manager.client()
             self.kernel_client.start_channels()
 
             # Wait for kernel to be ready
-            self.kernel_client.wait_for_ready(timeout=30)
+            self._wait_for_launched_kernel()
 
             # Start iopub listener thread
             self._start_iopub_listener()
@@ -381,8 +425,8 @@ class KernelBridge:
                 if self.iopub_thread:
                     self.iopub_thread.join()
                 try:
-                    self.kernel_manager.restart_kernel()
-                    self.kernel_client.wait_for_ready(timeout=30)
+                    self._launch_kernel(self.kernel_manager.restart_kernel)
+                    self._wait_for_launched_kernel()
                 finally:
                     self.pause_iopub.clear()
                     self._start_iopub_listener()
