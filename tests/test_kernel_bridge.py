@@ -194,6 +194,22 @@ def test_large_stderr_is_read_and_only_its_end_kept():
     assert not any(reader.is_alive() for reader in readers), "A reader should end with its kernel"
 
 
+def test_failed_restart_says_which_command_failed():
+    """The plugin hides the old kernel's output until it knows how the restart ended."""
+    manager, client = Mock(), Mock()
+    for failing in (manager.restart_kernel, client.wait_for_ready):
+        failing.side_effect = RuntimeError("no kernel")
+        bridge = new_bridge()
+        messages = []
+        bridge.send_message = messages.append
+        bridge.kernel_manager, bridge.kernel_client, bridge.stderr_thread = manager, client, Mock()
+        bridge._launch_kernel = lambda launch: launch()
+        bridge._start_iopub_listener = Mock()
+        bridge.restart()
+        failing.side_effect = None
+        assert [msg.get("action") for msg in messages] == ["restart"], messages
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -621,6 +637,7 @@ def run_all_tests():
         test_messages_from_two_threads_do_not_share_a_line,
         test_shutdown_while_the_same_thread_is_sending,
         test_large_stderr_is_read_and_only_its_end_kept,
+        test_failed_restart_says_which_command_failed,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

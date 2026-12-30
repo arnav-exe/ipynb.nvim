@@ -236,6 +236,35 @@ test('notice_shows_while_keys_keep_coming_in_notebook_mode', function()
 end)
 
 --------------------------------------------------------------------------------
+-- Test: Several pasted lines become the one line that the prompt shows and sends
+--------------------------------------------------------------------------------
+for name, case in pairs({
+  lines = { '', 'one\ntwo\n\nthree', 'one two  three', 'one two  threeX' },
+  line_with_its_line_break = { '', 'one\n', 'one', 'oneX' },
+  lines_between_typed_text = { 'abcd<Left><Left>', '1\n2', 'ab1 2cd', 'ab1 2Xcd' },
+}) do
+  test('pasted_' .. name .. '_are_shown_and_sent_as_one_line', function()
+    local before, paste, shown, answer = unpack(case)
+    ask()
+    wait_for('the prompt', 'prompt_is_open()')
+    keys(before)
+    vim.rpcrequest(child, 'nvim_paste', paste, true, -1)
+    vim.wait(30)
+    h.assert_eq(lua('return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "|")'), shown)
+    keys('X<CR>')
+    h.assert_eq(lua('return table.concat(sent, ", ")'), 'input_reply ' .. answer)
+  end)
+end
+
+test('pasted_lines_are_all_sent_when_enter_follows_at_once', function()
+  ask()
+  wait_for('the prompt', 'prompt_is_open()')
+  lua('vim.fn.setreg("a", "one\\ntwo\\nthree\\n")')
+  keys('<C-r>a<CR>') -- no TextChangedI while the next key is waiting
+  h.assert_eq(lua('return table.concat(sent, ", ")'), 'input_reply one two three')
+end)
+
+--------------------------------------------------------------------------------
 -- Test: Cancelling interrupts the kernel, also for a password
 --------------------------------------------------------------------------------
 for _, password in ipairs({ false, true }) do
@@ -286,6 +315,88 @@ for action, commands in pairs({ interrupt = 'interrupt', restart = 'interrupt, r
     h.assert_eq(lua('return state.cells[2].source'), 'one two')
     h.assert_true(lua('return not prompt_is_open()'), 'No prompt should open for a cell that has stopped')
     h.assert_eq(lua('return table.concat(sent, ", ")'), commands)
+  end)
+end
+
+---What a cell shows that a restart has to clear
+local function leftovers()
+  return lua([[
+    local cell = state.cells[1]
+    return vim.inspect({ #(cell.outputs or {}), cell.execution_count, cell.execution_duration_ms })
+  ]])
+end
+
+for name, finish in pairs({
+  restart = 'receive({ type = "restarted" })',
+  failed_restart = 'receive({ type = "error", error = "Failed to restart", action = "restart" })',
+  new_bridge = [[
+    require("ipynb.kernel").shutdown(state)
+    require("ipynb.kernel").start_bridge(state, vim.v.progpath)
+    receive({ type = "kernel_started", kernel_name = "python3" })
+  ]],
+  new_kernel_was_restarted_too_early = [[
+    require("ipynb.kernel").shutdown(state)
+    require("ipynb.kernel").start_bridge(state, vim.v.progpath)
+    require("ipynb.kernel").restart(state, true) -- the bridge has no kernel yet and does not answer
+    receive({ type = "kernel_started", kernel_name = "python3" })
+  ]],
+}) do
+  test('cleared_cell_stays_empty_until_' .. name .. '_and_then_shows_output', function()
+    lua('asks = ...', { { false, 5 } })
+    keys('<C-CR>')
+    wait_for('the prompt', 'prompt_is_open()')
+    lua([[
+      _G.output = { type = 'output', cell_id = state.cells[1].id }
+      output.output = { output_type = 'error', ename = 'KeyboardInterrupt', evalue = '', traceback = {} }
+      require('ipynb.kernel').restart(state, true)
+      receive({ type = 'error', error = 'Inspection failed' }) -- asked before the restart
+      receive({ type = 'interrupted' })
+      receive({ type = 'execute_input', cell_id = output.cell_id, execution_count = 7 })
+      receive(output)
+      receive({ type = 'status', state = 'idle', cell_id = output.cell_id, duration_ms = 9 })
+    ]])
+    vim.wait(50)
+    h.assert_eq(leftovers(), '{ 0 }')
+
+    lua(finish .. [[
+      receive({ type = 'execute_input', cell_id = output.cell_id, execution_count = 1 })
+      receive(output)
+      receive({ type = 'status', state = 'idle', cell_id = output.cell_id, duration_ms = 9 })
+    ]])
+    vim.wait(50)
+    h.assert_eq(leftovers(), '{ 1, 1, 9 }')
+  end)
+end
+
+-- Output is added to its cell a moment after it has arrived, and a key can be handled in between.
+for key, expected in pairs({
+  ['\\k0'] = 'new, ',
+  ['\\kC'] = 'new, ',
+  ['\\kc'] = 'new, old old ',
+  ['<C-CR>'] = 'new, old old ',
+}) do
+  test('output_that_arrived_before_' .. key .. '_does_not_come_back', function()
+    keys('gg')
+    lua([[
+      local function output(text)
+        for _, i in ipairs({ 2, 1 }) do
+          receive({ type = 'output', cell_id = state.cells[i].id,
+            output = { output_type = 'stream', name = 'stdout', text = text } })
+        end
+      end
+      output('old ')
+      output('old ')
+      vim.api.nvim_feedkeys(vim.keycode(...), 'mx', false)
+      receive({ type = 'restarted' })
+      receive({ type = 'output', cell_id = state.cells[1].id,
+        output = { output_type = 'stream', name = 'stdout', text = 'new' } })
+    ]], key)
+    vim.wait(50)
+    h.assert_eq(lua([[
+      return table.concat(vim.tbl_map(function(cell)
+        return table.concat(vim.tbl_map(function(o) return o.text end, cell.outputs or {}), '|')
+      end, vim.list_slice(state.cells, 1, 2)), ', ')
+    ]]), expected)
   end)
 end
 

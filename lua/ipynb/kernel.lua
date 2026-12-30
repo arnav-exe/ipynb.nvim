@@ -14,7 +14,8 @@ local M = {}
 ---@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
----@field waiting_stream table|nil Last message with stream text, until it is added to its cell
+---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
+---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
 
 ---Create a new kernel state for a notebook
 ---@return KernelState
@@ -255,20 +256,21 @@ end
 ---@param msg table Parsed JSON message
 local function receive_output(state, msg)
   local kernel, output = state.kernel, msg.output
-  local is_stream = output.output_type == "stream"
-  if is_stream then
-    local waiting = kernel.waiting_stream
-    if waiting and waiting.cell_id == msg.cell_id and waiting.output.name == output.name then
-      table.insert(waiting.output.text, output.text)
+  kernel.waiting_outputs = kernel.waiting_outputs or {}
+  if output.output_type == "stream" then
+    local last = kernel.waiting_outputs[#kernel.waiting_outputs]
+    if last and not last.cleared and last.cell_id == msg.cell_id and last.output.name == output.name then
+      table.insert(last.output.text, output.text)
       return
     end
     output.text = { output.text }
   end
-  kernel.waiting_stream = is_stream and msg or nil
+  table.insert(kernel.waiting_outputs, msg)
 
   vim.schedule(function()
-    if kernel.waiting_stream == msg then
-      kernel.waiting_stream = nil
+    table.remove(kernel.waiting_outputs, 1)
+    if msg.cleared then
+      return
     end
     -- Not sooner, because the cell may have been moved since the message arrived
     local _, cell = resolve_message_cell(state, msg)
@@ -289,6 +291,15 @@ local function handle_message(state, msg)
   local kernel = state.kernel
   if not kernel then
     return
+  end
+
+  -- The bridge restarts the kernel before it runs another cell, so until then this is about a run
+  -- from before the restart, and would come back in a cleared cell.
+  if kernel.restarting then
+    if msg_type == "output" or msg_type == "execute_input" then
+      return
+    end
+    msg.duration_ms = nil
   end
 
   if msg_type == "ready" then
@@ -385,6 +396,7 @@ local function handle_message(state, msg)
     end)
 
   elseif msg_type == "restarted" then
+    kernel.restarting = nil
     reset_execution(state)
     close_input_prompt(state)
     vim.schedule(function()
@@ -397,6 +409,9 @@ local function handle_message(state, msg)
     close_input_prompt(state)
 
   elseif msg_type == "error" then
+    if msg.action == "restart" then -- and not an earlier command that failed before the restart began
+      kernel.restarting = nil
+    end
     local text = "Kernel error: " .. (msg.error or "Unknown error")
     if kernel.starting then
       text = start_error(kernel.python_path, msg.error or "Unknown error")
@@ -596,6 +611,7 @@ function M.start_bridge(state, python_path)
 
   state.kernel.job_id = job_id
   state.kernel.python_path = python
+  state.kernel.restarting = nil
   return true
 end
 
@@ -809,6 +825,7 @@ function M.restart(state, clear_outputs)
   end
   if state.kernel and state.kernel.job_id then
     if clear_outputs then
+      state.kernel.restarting = state.kernel.connected
       require("ipynb.output").clear_all_outputs(state)
       for _, cell in ipairs(state.cells) do
         if type(cell.execution_count) == "number" then
