@@ -158,6 +158,10 @@ local snacks_available = nil
 ---@param width_px number|nil Width in pixels
 ---@param height_px number|nil Height in pixels
 ---@return number|nil width Width in terminal cells
+-- Drawings to do when the terminal has said what it supports (nil = no call is waiting for that)
+---@type function[]|nil
+local postponed = nil
+
 ---@return number|nil height Height in terminal cells
 local function pixels_to_cells(width_px, height_px)
 	if not width_px and not height_px then
@@ -288,8 +292,27 @@ function M.is_available()
 		return false
 	end
 
-	if Snacks.image.supports_terminal and not Snacks.image.supports_terminal() then
-		return false
+	if Snacks.image.supports_terminal then
+		-- Asking the terminal runs the event loop. Until it has answered, snacks says that nothing is supported.
+		if postponed then
+			return false
+		end
+		postponed = {}
+		-- Snacks may have asked already, for something else. This waits for that answer as well.
+		if Snacks.image.terminal.detect then
+			Snacks.image.terminal.detect()
+		end
+		local supported = Snacks.image.supports_terminal()
+		local draws = postponed
+		postponed = nil
+		vim.schedule(function()
+			for _, draw in ipairs(draws) do
+				draw()
+			end
+		end)
+		if not supported then
+			return false
+		end
 	end
 
 	snacks_available = true
@@ -300,6 +323,18 @@ end
 ---@return boolean
 function M.supports_placeholders()
 	if not M.is_available() then
+---Put off drawing a cell if it has images and another call is waiting for the terminal's answer
+---@param cell Cell
+---@param draw function Called when the terminal has answered
+---@return boolean postponed
+function M.postpone(cell, draw)
+	if not postponed or not vim.iter(cell.outputs or {}):any(M.get_image_data) then
+		return false
+	end
+	table.insert(postponed, draw)
+	return true
+end
+
 		return false
 	end
 	local Snacks = require("snacks")

@@ -272,12 +272,18 @@ end)
 local function with_slow_images(callback)
   local images, snacks = package.loaded['ipynb.images'], package.loaded.snacks
   local terminal, placed = nil, {}
-  local function env()
+  local function ask()
     if not terminal then
       terminal = {}
       vim.defer_fn(function() terminal.placeholders = true end, 30)
-      vim.wait(1000, function() return terminal.placeholders end, 5)
     end
+  end
+  local function detect()
+    ask()
+    vim.wait(1000, function() return terminal.placeholders end, 5)
+  end
+  local function env()
+    if not terminal then detect() end
     return terminal
   end
   package.loaded['ipynb.images'] = nil
@@ -286,6 +292,7 @@ local function with_slow_images(callback)
     supports_terminal = function() return env().placeholders end,
     terminal = {
       env = env,
+      detect = detect,
       size = function() end,
       request = function(request) placed[request.p] = request.a == 'p' or nil end,
     },
@@ -298,7 +305,7 @@ local function with_slow_images(callback)
       }
     end },
   } }
-  local ok, err = xpcall(callback, debug.traceback, placed)
+  local ok, err = xpcall(callback, debug.traceback, placed, ask)
   package.loaded['ipynb.images'], package.loaded.snacks = images, snacks
   assert(ok, err)
 end
@@ -327,6 +334,35 @@ h.run_test('output_that_arrives_while_a_figure_loads_is_drawn_once', function()
     h.feedkeys('\\kc')
     h.assert_eq(drawn(state), 'A, , C2', 'Clearing the cell should leave nothing')
     h.assert_eq(next(placed), nil, 'The terminal should have been told to drop the figure')
+  end)
+end)
+
+h.run_test('figures_of_other_cells_wait_for_the_answer_of_the_terminal', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A', 'B', 'C', 'D' })
+    local before_the_answer
+    vim.defer_fn(function()
+      receive(state, 2, figure)
+      receive(state, 3, figure)
+      receive(state, 3, stream('stdout', 'after the figure'))
+      receive(state, 4, stream('stdout', '2'))
+      before_the_answer = drawn(state)
+    end, 10)
+    receive(state, 1, figure)
+    h.assert_eq(before_the_answer, ', B, C, D2', 'Only text can be drawn before the answer')
+    vim.wait(1000, function() return drawn(state):match('after') ~= nil end, 5)
+    vim.wait(200)
+    h.assert_eq(drawn(state), 'A/FIGURE, B/FIGURE, C/FIGURE/after the figure, D2')
+  end)
+end)
+
+h.run_test('figures_wait_for_the_answer_to_a_question_that_snacks_asked', function()
+  with_slow_images(function(_, ask)
+    local state = open_with_outputs({ 'A', 'B' })
+    ask()
+    receive(state, 1, figure)
+    receive(state, 2, figure)
+    h.assert_eq(drawn(state), 'A/FIGURE, B/FIGURE')
   end)
 end)
 

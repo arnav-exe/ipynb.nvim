@@ -483,6 +483,8 @@ function M.render_outputs(state, cell_idx, skip_image_render)
   -- Detecting the terminal and loading an image run the event loop, where more output of
   -- this cell can arrive. The call that is waiting there goes on to draw that as well.
   if cell._rendering then return end
+  -- A call that waits for the terminal's answer also draws the figures of the other cells afterwards
+  if require('ipynb.images').postpone(cell, function() M.render_new_output(state, cell.id) end) then return end
   cell._rendering = true
   local ok, err = pcall(draw_outputs, state, cell_idx)
   cell._rendering = nil
