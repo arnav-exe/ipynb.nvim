@@ -42,6 +42,7 @@ function M.create(state, buf)
   set_facade_lines(buf, 0, -1, lines)
   vim.bo[buf].undolevels = old_undolevels
   vim.bo[buf].modified = false
+  require('ipynb.cells').record_cells(state)
 
   -- Configure buffer options
   -- NOTE: filetype is NOT python - we don't want LSP to attach to facade
@@ -155,6 +156,7 @@ function M.refresh(state)
 
   -- Refresh markers and visuals
   local cells_mod = require('ipynb.cells')
+  cells_mod.record_cells(state)
   cells_mod.place_markers(state)
 
   local visuals = require('ipynb.visuals')

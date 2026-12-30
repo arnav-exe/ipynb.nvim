@@ -559,6 +559,7 @@ local function show_notebook(state)
   -- their outputs and metadata.
   local undolevels = vim.bo[state.facade_buf].undolevels
   vim.bo[state.facade_buf].undolevels = -1
+  state.undo = nil
   require('ipynb.facade').refresh(state)
   vim.bo[state.facade_buf].undolevels = undolevels
   state_mod.mark_if_unsaved(state)
