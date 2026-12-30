@@ -357,7 +357,9 @@ local function get_max_size(state)
 		if vim.api.nvim_win_get_buf(win) == state.facade_buf then
 			local wininfo = vim.fn.getwininfo(win)[1]
 			local win_columns = vim.api.nvim_win_get_width(win) - (wininfo and wininfo.textoff or 0) - WIDTH_PADDING
-			local win_rows = vim.api.nvim_win_get_height(win) - vim.wo[win].scrolloff - HEIGHT_PADDING
+			local height = vim.api.nvim_win_get_height(win)
+			-- Half a window is the most that 'scrolloff' can keep below the cursor, which is then in the middle
+			local win_rows = height - math.min(vim.wo[win].scrolloff, math.floor(height / 2)) - HEIGHT_PADDING
 			local win_usable = win_columns >= MIN_COLUMNS and win_rows >= MIN_ROWS
 			if usable and win_usable then
 				columns, rows = math.min(columns, win_columns), math.min(rows, win_rows)

@@ -302,7 +302,7 @@ require("ipynb").setup({
     enabled = true,
     cache_dir = vim.fn.stdpath("cache") .. "/ipynb.nvim",
     max_width = nil,   -- nil = window width minus sign/number columns
-    max_height = nil,  -- nil = window height minus scrolloff minus 1
+    max_height = nil,  -- nil = window height minus scrolloff (at most half the window) minus 1
   },
   inspector = {
     -- Keymaps while in cell variable inspector float window

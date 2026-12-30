@@ -235,6 +235,21 @@ h.run_test('figures_follow_the_size_of_the_windows', function()
   h.assert_eq(loads, 0, 'The images should not be loaded again')
 end)
 
+h.run_test('scrolloff_takes_at_most_half_the_window_from_figures', function()
+  h.assert_eq(vim.api.nvim_win_get_height(0), 22)
+  local ok, err = pcall(function()
+    for scrolloff, expected in pairs({ [0] = '30x8, 21x21', [8] = '30x8, 13x13', [10] = '30x8, 11x11',
+      [11] = '30x8, 10x10', [22] = '30x8, 10x10', [999] = '30x8, 10x10' }) do
+      vim.o.scrolloff = scrolloff
+      local state = open_with_outputs({ { figure(30, 8) }, { figure(50, 50) } })
+      h.assert_eq(drawn(state), expected, 'scrolloff=' .. scrolloff)
+      h.close_all_notebooks()
+    end
+  end)
+  vim.cmd('set scrolloff&')
+  assert(ok, err)
+end)
+
 h.run_test('figures_are_fitted_once_after_a_window_edge_was_dragged', function()
   local state = open_with_outputs({ { figure(100, 20) }, { figure(10, 5) } })
   change_windows(':vsplit | enew<CR><C-w>p')
