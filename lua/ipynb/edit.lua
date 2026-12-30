@@ -369,6 +369,21 @@ local function get_or_create_edit_buf(cell, lines)
     end,
   })
 
+  -- There is no file to read, so `:e` and `:e!` would leave the cell empty.
+  vim.api.nvim_create_autocmd('BufReadCmd', {
+    buffer = buf,
+    callback = function(args)
+      local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
+      if current_state then
+        local edit = current_state.edit_state
+        replace_buf_lines(args.buf,
+          vim.api.nvim_buf_get_lines(current_state.facade_buf, edit.start_line, edit.end_line + 1, false))
+      end
+      -- Unloading the buffer, also with `:q!`, stopped its highlighting.
+      pcall(vim.treesitter.start, args.buf)
+    end,
+  })
+
   -- Enable undo in edit buffers for natural undo behavior while typing
   -- Facade undo syncs at natural break points (InsertLeave, etc.)
   replace_buf_lines(buf, lines)
@@ -546,6 +561,8 @@ end
 -- TextChanged events can still be pending when focus moves or the float
 -- closes. Share the write path so the final change reaches all three copies.
 local function sync_pending_edit(state, edit)
+  -- `:q!` unloads the buffer, which then reads as empty. That is not an edit.
+  if not vim.api.nvim_buf_is_loaded(edit.buf) then return false end
   local tick = vim.api.nvim_buf_get_changedtick(edit.buf)
   if tick == edit.last_changedtick then return false end
 
@@ -601,7 +618,7 @@ end
 ---Setup real-time sync from edit buffer to facade and shadow.
 function M.setup_sync(state, buf)
   local group = vim.api.nvim_create_augroup('NotebookSync_' .. buf, { clear = true })
-  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'InsertLeave' }, {
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'InsertLeave', 'QuitPre' }, {
     group = group,
     buffer = buf,
     callback = function(ev)
