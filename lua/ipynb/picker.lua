@@ -42,7 +42,7 @@ function M.jump_to_cell()
         prefix = '[*]'
       elseif cell.execution_state == 'queued' then
         prefix = '[.]'
-      elseif cell.execution_count then
+      elseif cell.execution_count and cell.execution_count ~= vim.NIL then
         prefix = string.format('[%d]', cell.execution_count)
       else
         prefix = '[ ]'
