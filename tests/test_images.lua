@@ -245,6 +245,11 @@ h.run_test('scrolloff_takes_at_most_half_the_window_from_figures', function()
       h.assert_eq(drawn(state), expected, 'scrolloff=' .. scrolloff)
       h.close_all_notebooks()
     end
+    vim.o.scrolloff = 999
+    local state = open_with_outputs({ { figure(50, 50) } })
+    change_windows(':split | enew<CR><C-w>p:resize 11<CR>')
+    h.assert_eq(vim.api.nvim_win_get_height(0), 11)
+    h.assert_eq(drawn(state), '5x5', 'A window with an odd number of lines')
   end)
   vim.cmd('set scrolloff&')
   assert(ok, err)

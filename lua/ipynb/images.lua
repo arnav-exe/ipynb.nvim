@@ -162,6 +162,9 @@ local snacks_available = nil
 ---@type function[]|nil
 local postponed = nil
 
+-- Whether snacks was told to ask the terminal what it supports
+local asked = false
+
 ---Convert pixel dimensions to terminal cells
 ---@param width_px number|nil Width in pixels
 ---@param height_px number|nil Height in pixels
@@ -275,6 +278,22 @@ end
 -- Public API
 --------------------------------------------------------------------------------
 
+---Wait until the terminal has said what it supports, also if snacks asked it before for something else
+local function wait_for_terminal(Snacks)
+	if asked or not Snacks.image.terminal.detect then
+		return
+	end
+	asked = true
+	local answered = false
+	-- With a callback, because snacks v2.24 to v2.29 can't wait without one
+	Snacks.image.terminal.detect(function()
+		answered = true
+	end)
+	vim.wait(1500, function()
+		return answered
+	end, 10)
+end
+
 ---Check if snacks.nvim image module is available
 ---@return boolean
 function M.is_available()
@@ -302,19 +321,25 @@ function M.is_available()
 			return false
 		end
 		postponed = {}
-		-- Snacks may have asked already, for something else. This waits for that answer as well.
-		if Snacks.image.terminal.detect then
-			Snacks.image.terminal.detect()
-		end
-		local supported = Snacks.image.supports_terminal()
+		-- An error must not leave `postponed` set, because then no figure would be drawn any more
+		local waited, err = pcall(wait_for_terminal, Snacks)
+		local known, supported = pcall(Snacks.image.supports_terminal)
 		local draws = postponed
 		postponed = nil
 		vim.schedule(function()
+			-- One after another, because loading an image runs the event loop
 			for _, draw in ipairs(draws) do
-				draw()
+				local drawn, draw_err = pcall(draw)
+				if not drawn then
+					vim.notify(tostring(draw_err), vim.log.levels.ERROR)
+				end
 			end
 		end)
-		if not supported then
+		if not waited or not known then
+			vim.notify_once("snacks.nvim could not ask the terminal about images: "
+				.. tostring(known and err or supported), vim.log.levels.WARN)
+		end
+		if not known or not supported then
 			return false
 		end
 	end
