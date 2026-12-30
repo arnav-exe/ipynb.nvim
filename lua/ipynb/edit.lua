@@ -985,6 +985,7 @@ local function global_undo_redo(state, cmd)
   local cells_mod = require('ipynb.cells')
   cells_mod.sync_cells_from_facade(state)
   cells_mod.place_markers(state)
+  require('ipynb.state').mark_if_unsaved(state)
 
   -- Correct cursor position if it landed on a cell border after undo/redo
   -- Find the facade window and ensure cursor is inside cell content, not on marker

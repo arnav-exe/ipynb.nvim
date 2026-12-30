@@ -554,9 +554,13 @@ function M.clear_all_outputs(state)
 
   -- Clear execution counts
   for _, cell in ipairs(state.cells) do
+    if type(cell.execution_count) == 'number' then
+      cell.outputs_unsaved = true
+    end
     cell.execution_count = nil
     cell.execution_duration_ms = nil
   end
+  require('ipynb.state').mark_if_unsaved(state)
 
   -- Re-render visuals
   local visuals = require('ipynb.visuals')

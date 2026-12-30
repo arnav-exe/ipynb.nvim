@@ -178,6 +178,8 @@ local function update_execution(state, msg)
     cell.execution_duration_ms = msg.duration_ms
   else
     cell.execution_count = msg.execution_count
+    cell.outputs_unsaved = true
+    require("ipynb.state").mark_if_unsaved(state)
   end
   redraw_execution(state)
 end
@@ -322,6 +324,7 @@ local function handle_message(state, msg)
         if current_cell and target_cell.id == current_cell.id then
           local output_mod = require("ipynb.output")
           output_mod.append_output(current_cell, msg.output)
+          require("ipynb.state").mark_if_unsaved(state)
           output_mod.render_outputs(state, target_idx)
         end
       end)
@@ -580,6 +583,9 @@ function M.set_kernel_name(state, kernel_name)
     end
   end
 
+  state.metadata_unsaved = true
+  require("ipynb.state").mark_if_unsaved(state)
+
   -- Update language (metadata, treesitter, LSP)
   set_language(state, lang)
 
@@ -660,6 +666,10 @@ function M.execute(state, cell_idx)
 
   require("ipynb.output").clear_outputs(state, cell_idx)
 
+  -- Even a run that prints nothing changes the execution count.
+  cell.outputs_unsaved = true
+  require("ipynb.state").mark_if_unsaved(state)
+
   cell.execution_duration_ms = nil
   cell.execution_state = "queued"
   state.kernel.pending_cells[cell.id] = {
@@ -716,9 +726,13 @@ function M.restart(state, clear_outputs)
     if clear_outputs then
       require("ipynb.output").clear_all_outputs(state)
       for _, cell in ipairs(state.cells) do
+        if type(cell.execution_count) == "number" then
+          cell.outputs_unsaved = true
+        end
         cell.execution_count = nil
         cell.execution_duration_ms = nil
       end
+      require("ipynb.state").mark_if_unsaved(state)
       require("ipynb.visuals").render_all(state)
     end
     send_command(state, { action = "restart" })
