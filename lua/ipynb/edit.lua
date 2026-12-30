@@ -320,6 +320,11 @@ local function get_or_create_edit_buf(cell, lines)
       replace_buf_lines(existing, lines)
     end
     set_edit_buffer_identity(existing, state and state.source_path, cell.id)
+    -- The sync, keys and LSP keys (see M.open) act on the notebook state they were set up for. After
+    -- :bdelete and reopening that is another one, although the notebook's buffer number is the same.
+    vim.b[existing].notebook_sync_attached = nil
+    vim.b[existing].notebook_keymaps_set = nil
+    vim.b[existing].notebook_lsp_attach_fired = nil
     cell.edit_buf = existing
     return existing
   end
