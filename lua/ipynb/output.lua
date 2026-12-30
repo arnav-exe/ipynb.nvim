@@ -456,6 +456,40 @@ function M.render_all(state)
   end
 end
 
+---Fit the figures to the notebook's windows, after those have changed
+---@param state NotebookState
+function M.refit_images(state)
+  if vim.fn.bufwinid(state.facade_buf) == -1 then return end -- not on screen
+  for cell_idx, cell in ipairs(state.cells) do
+    local resized = cell.output_extmark and require('ipynb.images').refit_images(state, cell.id) or {}
+    local row, col, details
+    if next(resized) then
+      row, col, details = unpack(vim.api.nvim_buf_get_extmark_by_id(
+        state.facade_buf, output_ns, cell.output_extmark, { details = true }))
+    end
+    if row then
+      local virt_lines = {}
+      for _, chunks in ipairs(details.virt_lines) do
+        local group = chunks[1] and chunks[1][2]
+        if resized[group] then
+          -- The new rows go where the first old one was
+          vim.list_extend(virt_lines, resized[group])
+          resized[group] = {}
+        else
+          table.insert(virt_lines, chunks)
+        end
+      end
+      vim.api.nvim_buf_set_extmark(state.facade_buf, output_ns, row, col, {
+        id = cell.output_extmark,
+        virt_lines = virt_lines,
+        undo_restore = false,
+        strict = false,
+      })
+      require('ipynb.edit').refresh_after_output(state, cell_idx)
+    end
+  end
+end
+
 ---Get the rows a cell's outputs render as in the notebook, without the
 ---separator above them. Image rows hold placeholders for placements that
 ---already exist, so they show the same images wherever they are drawn.
