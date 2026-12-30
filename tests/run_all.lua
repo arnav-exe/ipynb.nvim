@@ -183,6 +183,31 @@ local function judge(job)
   return problems, passed, notes
 end
 
+-- A kernel's ports are picked first and opened about half a second later, so kernels that start at
+-- the same time can get the same port, and one of them dies. The test_kernel_* files therefore run
+-- one at a time, on the whole machine: other worktrees use the same lock.
+local ffi = require('ffi')
+ffi.cdef('int flock(int fd, int operation);')
+local LOCK_EX_NB, LOCK_UN = 6, 8
+local kernel_lock = assert(uv.fs_open('/tmp/ipynb.nvim-kernel-tests-' .. uv.getuid() .. '.lock', 'w', 384))
+local kernel_file_running = false
+
+local function uses_kernel(file)
+  return vim.startswith(file, 'test_kernel_')
+end
+
+---Take the first file that may start now.
+local function next_file(files)
+  for i, file in ipairs(files) do
+    if not uses_kernel(file) then
+      return table.remove(files, i)
+    elseif not kernel_file_running and ffi.C.flock(kernel_lock, LOCK_EX_NB) == 0 then
+      kernel_file_running = true
+      return table.remove(files, i)
+    end
+  end
+end
+
 local files = {}
 for _, path in ipairs(arg) do
   local file = vim.fs.basename(path)
@@ -206,14 +231,22 @@ io.write(('Neovim %s, %d test files\n'):format(tostring(vim.version()), #files))
 local started, running, total = uv.now(), {}, 0
 local all_problems, all_notes = {}, {}
 while #files > 0 or #running > 0 do
-  while #files > 0 and #running < JOBS do
-    running[#running + 1] = start(table.remove(files, 1))
+  while #running < JOBS do
+    local file = next_file(files)
+    if not file then
+      break
+    end
+    running[#running + 1] = start(file)
   end
   vim.wait(50)
   for i = #running, 1, -1 do
     local job = running[i]
     if job.code then
       table.remove(running, i)
+      if uses_kernel(job.file) then
+        kernel_file_running = false
+        ffi.C.flock(kernel_lock, LOCK_UN)
+      end
       local problems, passed, notes = judge(job)
       total = total + passed
       vim.list_extend(all_problems, problems)

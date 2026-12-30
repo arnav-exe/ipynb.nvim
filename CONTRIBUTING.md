@@ -40,7 +40,7 @@ This is also the check that every pull request has to pass (on Neovim 0.11.6). N
 - You need `nvim`, a C compiler (`cc`), `curl`, `tar`, `pgrep`, `go`, [`uv`](https://docs.astral.sh/uv/) and the [`tree-sitter` CLI](https://github.com/tree-sitter/tree-sitter/releases) 0.26.1 or later.
 - The runner builds the parser and installs everything else in fixed versions into `tests/.nvim-test`. Your own Neovim setup is not used or changed. Full logs are in `tests/.nvim-test/logs`.
 - Any failed or skipped test fails the run, except those listed in `tests/known_failures.lua`. If your change makes a listed test pass, delete its entry.
-- New `tests/test_*.lua` and `tests/test_*.py` files are picked up automatically. Use `run_test` and `summary` from `tests/helpers.lua`.
+- New `tests/test_*.lua` and `tests/test_*.py` files are picked up automatically. Use `run_test` and `summary` from `tests/helpers.lua`, and call a file that starts real kernels `test_kernel_*`: those run one at a time.
 
 ## Change Guidelines
 
