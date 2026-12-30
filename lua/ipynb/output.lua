@@ -375,6 +375,9 @@ function M.clear_outputs(state, cell_idx)
   if cell.output_extmark then
     pcall(vim.api.nvim_buf_del_extmark, state.facade_buf, output_ns, cell.output_extmark)
     cell.output_extmark = nil
+    -- Neovim leaves the old rows on screen if they ran past the window's last line.
+    -- Redrawing the cell's borders repaints them.
+    require('ipynb.visuals').render_all(state, { cell_idx })
     require('ipynb.edit').refresh_after_output(state, cell_idx)
   end
 

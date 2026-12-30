@@ -342,6 +342,36 @@ h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
   end)
 end)
 
+---Number of screen rows that show a row of the long output
+local function visible_rows()
+  vim.cmd('redraw')
+  local count = 0
+  for row = 1, vim.o.lines do
+    local text = ''
+    for col = 1, 20 do
+      text = text .. vim.fn.screenstring(row, col)
+    end
+    if text:find('row %d') then count = count + 1 end
+  end
+  return count
+end
+
+h.run_test('cleared_output_leaves_the_screen_when_it_ran_past_the_window', function()
+  local rows = {}
+  for i = 1, vim.o.lines * 2 do
+    rows[i] = 'row ' .. i
+  end
+  for _, clear in ipairs({ '\\kc', '\\kC', '<CR>\\kc' }) do
+    local state = open_with_outputs({ 'A', table.concat(rows, '\n'), 'C' })
+    h.feedkeys(']]')
+    h.assert_true(visible_rows() > 0, 'The output should be on screen')
+    h.feedkeys(clear)
+    h.assert_eq(visible_rows(), 0, 'Rows left on screen after ' .. clear)
+    h.assert_eq(#state.cells[2].outputs, 0)
+    h.close_all_notebooks()
+  end
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')
