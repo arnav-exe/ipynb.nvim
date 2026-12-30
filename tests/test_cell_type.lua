@@ -189,4 +189,25 @@ h.run_test('diagnostics_follow_the_type', function()
   h.assert_eq(shown(), 1, 'converted to code')
 end)
 
+for _, mode in ipairs({ 'cell', 'notebook' }) do
+  h.run_test('converting_to_the_same_type_does_nothing, in ' .. mode, function()
+    local state = open()
+    for idx, key in pairs({ [CODE] = TO_CODE, [MARKDOWN] = TO_MARKDOWN }) do
+      local source = state.cells[idx].source
+      h.enter_cell(idx)
+      if mode == 'notebook' then h.exit_cell() end
+      h.feedkeys(key)
+      h.assert_false(vim.bo[state.facade_buf].modified, 'the notebook has not changed')
+      if mode == 'notebook' then h.enter_cell(idx) end
+      h.feedkeys('Atyped<Esc>')
+      if mode == 'notebook' then h.exit_cell() end
+      h.assert_eq(state.cells[idx].source, source .. 'typed')
+      h.feedkeys(key)
+      h.undo()
+      h.assert_eq(state.cells[idx].source, source, 'one undo should take back the text')
+      h.exit_cell()
+    end
+  end)
+end
+
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end

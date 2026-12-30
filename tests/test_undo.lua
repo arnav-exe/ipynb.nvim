@@ -386,7 +386,11 @@ for _, name in ipairs(names) do
 			goto_cell(idx)
 			for _, key in ipairs(operations[name]) do
 				h.feedkeys(key)
-				states[#states + 1] = snapshot()
+				local state = snapshot()
+				-- Converting the Markdown cell to Markdown is not a change
+				if state ~= states[#states] then
+					states[#states + 1] = state
+				end
 			end
 			local function step(key, position)
 				h.feedkeys(key)
@@ -401,8 +405,10 @@ for _, name in ipairs(names) do
 			end
 			h.assert_eq(saved(path), states[#states], "Saved after redo")
 			-- Back to the start for the next cell, with the last step redone on the way: dd p u <C-r>
-			step("u", #states - 1)
-			step("<C-r>", #states)
+			if #states > 1 then
+				step("u", #states - 1)
+				step("<C-r>", #states)
+			end
 			for position = #states - 1, 1, -1 do
 				step("u", position)
 			end
