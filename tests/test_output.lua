@@ -267,6 +267,81 @@ h.run_test('clearing_a_converted_cell_keeps_the_other_outputs', function()
   h.assert_eq(drawn(state), 'A, , C')
 end)
 
+---Run the real image code with a stand-in for snacks.nvim that needs time to ask the terminal
+---what it supports, and to load an image. Until the terminal answers, nothing is supported.
+local function with_slow_images(callback)
+  local images, snacks = package.loaded['ipynb.images'], package.loaded.snacks
+  local terminal, placed = nil, {}
+  local function env()
+    if not terminal then
+      terminal = {}
+      vim.defer_fn(function() terminal.placeholders = true end, 30)
+      vim.wait(1000, function() return terminal.placeholders end, 5)
+    end
+    return terminal
+  end
+  package.loaded['ipynb.images'] = nil
+  package.loaded.snacks = { image = {
+    placement = {},
+    supports_terminal = function() return env().placeholders end,
+    terminal = {
+      env = env,
+      size = function() end,
+      request = function(request) placed[request.p] = request.a == 'p' or nil end,
+    },
+    image = { new = function()
+      local loaded = false
+      vim.defer_fn(function() loaded = true end, 30)
+      return {
+        id = 1, info = { size = { width = 8, height = 16 } },
+        failed = function() return false end, ready = function() return loaded end,
+      }
+    end },
+  } }
+  local ok, err = xpcall(callback, debug.traceback, placed)
+  package.loaded['ipynb.images'], package.loaded.snacks = images, snacks
+  assert(ok, err)
+end
+
+local figure = { output_type = 'display_data', data = { ['image/svg+xml'] = '<svg/>' } }
+
+---Handle a kernel output message as kernel.lua does
+local function receive(state, cell_idx, message)
+  output.append_output(state.cells[cell_idx], message)
+  output.render_outputs(state, cell_idx)
+end
+
+h.run_test('output_that_arrives_while_a_figure_loads_is_drawn_once', function()
+  with_slow_images(function(placed)
+    local state = open_with_outputs({ 'A', 'B', 'C' })
+    h.feedkeys(']]\\kc')
+    vim.defer_fn(function() receive(state, 2, stream('stdout', 'while asking the terminal')) end, 10)
+    receive(state, 2, figure)
+    h.assert_eq(drawn(state), 'A, FIGURE/while asking the terminal, C')
+
+    vim.defer_fn(function() receive(state, 2, stream('stdout', 'while loading')) end, 10)
+    vim.defer_fn(function() receive(state, 3, stream('stdout', '2')) end, 10)
+    receive(state, 2, figure)
+    h.assert_eq(drawn(state), 'A, FIGURE/while asking the terminal/FIGURE/while loading, C2')
+
+    h.feedkeys('\\kc')
+    h.assert_eq(drawn(state), 'A, , C2', 'Clearing the cell should leave nothing')
+    h.assert_eq(next(placed), nil, 'The terminal should have been told to drop the figure')
+  end)
+end)
+
+h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A' })
+    package.loaded.snacks.image.image.new = function() error('no space left on device') end
+    h.assert_false(pcall(receive, state, 1, figure), 'The error should be reported')
+
+    h.feedkeys('\\kc')
+    receive(state, 1, stream('stdout', 'next run'))
+    h.assert_eq(drawn(state), 'next run')
+  end)
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')

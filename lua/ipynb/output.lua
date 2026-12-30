@@ -267,13 +267,10 @@ function M.build_output_text(cell)
   return lines
 end
 
----Render outputs for a cell as virtual lines with true text/image interleaving
----All outputs (text and images) are combined into a single extmark's virt_lines
----This guarantees correct ordering: text1 → img1 → text2 → img2 → etc.
+---Draw a cell's outputs, replacing what was drawn before (see M.render_outputs)
 ---@param state NotebookState
 ---@param cell_idx number
----@param skip_image_render boolean|nil Unused, kept for API compatibility
-function M.render_outputs(state, cell_idx, skip_image_render)
+local function draw_outputs(state, cell_idx)
   if not vim.api.nvim_buf_is_loaded(state.facade_buf) then return end
   local cell = state.cells[cell_idx]
   if not cell.outputs or #cell.outputs == 0 then
@@ -339,6 +336,23 @@ function M.render_outputs(state, cell_idx, skip_image_render)
     })
     require('ipynb.edit').refresh_after_output(state, cell_idx)
   end
+end
+
+---Render outputs for a cell as virtual lines with true text/image interleaving
+---All outputs (text and images) are combined into a single extmark's virt_lines
+---This guarantees correct ordering: text1 → img1 → text2 → img2 → etc.
+---@param state NotebookState
+---@param cell_idx number
+---@param skip_image_render boolean|nil Unused, kept for API compatibility
+function M.render_outputs(state, cell_idx, skip_image_render)
+  local cell = state.cells[cell_idx]
+  -- Detecting the terminal and loading an image run the event loop, where more output of
+  -- this cell can arrive. The call that is waiting there goes on to draw that as well.
+  if cell._rendering then return end
+  cell._rendering = true
+  local ok, err = pcall(draw_outputs, state, cell_idx)
+  cell._rendering = nil
+  if not ok then error(err, 0) end
 end
 
 ---Clear outputs for a cell
