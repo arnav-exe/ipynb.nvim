@@ -596,6 +596,9 @@ Kernel won't start ~
     If you are typing something else when the cell asks, the prompt waits
     until you pause in Normal mode, and a line at the top right says that a
     cell is waiting.
+    Wait for the prompt before you type a password. Keys pressed before it
+    opens go to the notebook, so the password can end up in a cell and in the
+    saved file.
     Press <Esc> or <C-c> to cancel (interrupts the kernel).
 
 Images not showing ~
