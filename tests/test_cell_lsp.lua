@@ -444,7 +444,7 @@ local function open_with_formatter(sources)
       local source = table.concat(lines, '\n')
       if source:find('error') then return nil, { code = -32603, message = 'cannot format' } end
       if source:find('unknown') then return nil end
-      return { { range = params.range, newText = source:gsub('(%w)=(%w)', '%1 = %2') .. '\n\n' } }
+      return { { range = params.range, newText = source:gsub('(%w)=(%w)', '%1 = %2'):gsub('; ', '\n') .. '\n\n' } }
     end },
   })
   return state
@@ -474,6 +474,43 @@ h.run_test('format_all_cells_in_notebook_mode', function()
   h.assert_eq(run('NotebookFormatAll'), 'Formatted 2 cell(s)', 'Only cells that changed should be counted')
   for i, source in ipairs({ 'a = 1', 'b = 2', 'c = 3', 'unknown=4' }) do assert_cell(state, i, source) end
   h.assert_eq(run('lua vim.lsp.buf.format()'), 'Formatted 0 cell(s)')
+end)
+
+h.run_test('format_keeps_folded_cells_folded', function()
+  local state = open_with_formatter({ 'a=1\nb=2', 'c=3; d=4', 'e=5; f=6' })
+  local function first_line(i) return require('ipynb.cells').get_content_range(state, i) + 1 end
+  local function assert_folded(msg, folded)
+    for i = 1, 3 do h.assert_eq(vim.fn.foldclosed(first_line(i)) ~= -1, i == folded, msg .. ', cell ' .. i) end
+  end
+  vim.api.nvim_win_set_cursor(0, { first_line(1), 0 })
+  h.feedkeys('zc')
+  vim.api.nvim_win_set_cursor(0, { first_line(2), 0 })
+  h.assert_eq(run('NotebookFormatCell'), 'Cell formatted')
+  assert_folded('After formatting one cell', 1)
+  h.assert_eq(run('NotebookFormatAll'), 'Formatted 2 cell(s)')
+  assert_folded('After formatting all cells', 1)
+  h.undo()
+  assert_folded('After undo', 1)
+  while state.cells[2].source ~= 'c=3; d=4' or state.cells[3].source ~= 'e=5; f=6' do h.undo() end
+  assert_folded('After more undo', 1)
+
+  -- As from formatexpr(): vim.lsp.buf.format() formats every cell
+  local function format_range(i)
+    local line = first_line(i) - 1
+    vim.lsp.get_clients({ bufnr = state.shadow_buf })[1]:request('textDocument/rangeFormatting', {
+      textDocument = vim.lsp.util.make_text_document_params(),
+      range = { start = { line = line, character = 0 }, ['end'] = { line = line + 1, character = 0 } },
+    }, function() end, state.facade_buf)
+    h.assert_true(vim.wait(2000, function() return state.cells[i].source:find('\n') ~= nil end), 'The range should be formatted')
+  end
+  vim.api.nvim_win_set_cursor(0, { first_line(1), 0 })
+  h.feedkeys('zo')
+  format_range(2)
+  assert_folded('After formatting a range below an open cell')
+  vim.api.nvim_win_set_cursor(0, { first_line(2), 0 })
+  h.feedkeys('zc')
+  format_range(3)
+  assert_folded('After formatting a range below a folded cell', 2)
 end)
 
 h.run_test('format_cell_says_what_it_did', function()
