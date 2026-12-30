@@ -26,7 +26,7 @@ local function handle_rename(ctx, method, params, handler, client, req_bufnr)
   params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
 
   -- Wrap handler to apply edits ourselves
-  local orig_handler = handler
+  local orig_handler = handler or vim.lsp.handlers[method]
   handler = function(err, result, ctx_arg, config)
     if err then
       if orig_handler then

@@ -64,9 +64,15 @@ local function is_cell_completion(ctx, method)
   return ctx.is_edit_buf and (method == 'textDocument/completion' or method == 'completionItem/resolve')
 end
 
+local client_context_methods = {
+  ['textDocument/references'] = true,
+  ['textDocument/prepareRename'] = true,
+  ['textDocument/rename'] = true,
+}
+
 local function needs_client_context(ctx, method)
   return is_cell_completion(ctx, method)
-    or (method == 'textDocument/references' and ctx.state and not ctx.is_shadow_buf)
+    or (client_context_methods[method] and ctx.state and not ctx.is_shadow_buf)
 end
 
 -- The shadow buffer can be hidden for its entire lifetime, so Neovim may

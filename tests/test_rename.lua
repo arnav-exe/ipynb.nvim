@@ -433,5 +433,45 @@ h.run_test('rename_from_the_cell_editor', function()
   h.assert_true(vim.deep_equal(saved_sources(state), expected), 'Saved cells')
 end)
 
+--------------------------------------------------------------------------------
+-- Rename sent with vim.lsp.buf_request, as NvChad's popup does
+--------------------------------------------------------------------------------
+local function request_rename(new_name)
+  messages = {}
+  local params = vim.lsp.util.make_position_params(0, 'utf-16')
+  params.newName = new_name ---@diagnostic disable-line: inject-field
+  vim.lsp.buf_request(0, 'textDocument/rename', params)
+  wait_for_message()
+end
+
+h.run_test('rename_sent_with_buf_request', function()
+  new_server()
+  local state = open(BASIC)
+  cursor_on(state, 2, 'value')
+  request_rename('amount')
+  h.assert_eq(messages[1].text, 'Renamed 4 occurrences')
+  assert_notebook(state, RENAMED)
+
+  h.enter_cell(4)
+  h.feedkeys('j0f,w')
+  local range
+  vim.lsp.buf_request(0, 'textDocument/prepareRename', vim.lsp.util.make_position_params(0, 'utf-16'),
+    function(_, result) range = result end)
+  h.assert_true(vim.wait(2000, function() return range ~= nil end))
+  h.assert_eq(range.start.line, 1, 'The row should be the one in the cell')
+  request_rename('value')
+  assert_notebook(state, BASIC)
+  h.assert_eq(h.get_edit_buffer_content(), BASIC[4])
+end)
+
+h.run_test('rename_sent_with_buf_request_reports_errors', function()
+  new_server()
+  local state = open(BASIC)
+  cursor_on(state, 2, 'value')
+  request_rename('refused')
+  h.assert_true(messages[1].text:find('not a valid name', 1, true), 'The error of the server should be shown')
+  assert_notebook(state, BASIC)
+end)
+
 local success = h.summary()
 vim.cmd(success and 'qa!' or 'cq!')
