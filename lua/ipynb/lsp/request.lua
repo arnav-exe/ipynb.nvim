@@ -169,6 +169,12 @@ local function wrap_client(client, shadow_buf)
     local ctx = util.get_buffer_context(bufnr, state_mod)
     local state = ctx.state
 
+    -- A closed cell still counts as attached, because plugins set their LSP keys a moment after it was
+    -- opened, but the server does not know its buffer.
+    if not state and require('ipynb.edit')._edit_buffers[bufnr] then
+      return false
+    end
+
     if state and state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
       -- Check for registered interceptors
       local handlers = interceptors[method]
