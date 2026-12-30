@@ -572,6 +572,9 @@ function M.open(state, mode)
     return
   end
 
+  -- The editor covers the rows that the cell has on screen, and a folded cell has only one
+  require('ipynb.folding').set_folded(state, cell, false)
+
   -- Get lines from facade buffer (content only, no markers)
   local lines = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
 
