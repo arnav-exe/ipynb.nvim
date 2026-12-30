@@ -190,25 +190,10 @@ local function update_execution(state, msg)
   redraw_execution(state)
 end
 
----Set the notebook language (updates metadata, treesitter, and LSP)
+---Highlight the notebook as this language, and choose the LSP servers for it
 ---@param state NotebookState
----@param lang string Language name (e.g., "python", "julia", "r")
-local function set_language(state, lang)
-  -- Update language_info metadata
-  if not state.metadata then
-    state.metadata = {}
-  end
-  if not state.metadata.language_info then
-    state.metadata.language_info = { name = lang }
-  else
-    state.metadata.language_info.name = lang
-  end
-
-  -- Also update kernelspec.language if present
-  if state.metadata.kernelspec then
-    state.metadata.kernelspec.language = lang
-  end
-
+---@param lang string Language name in lowercase
+local function show_language(state, lang)
   -- Update treesitter injection
   local buf = state.facade_buf
   if buf and vim.api.nvim_buf_is_valid(buf) then
@@ -234,6 +219,28 @@ local function set_language(state, lang)
       end)
     end
   end
+end
+
+---Set the notebook language (updates metadata, treesitter, and LSP)
+---@param state NotebookState
+---@param lang string Language name (e.g., "python", "julia", "r")
+local function set_language(state, lang)
+  -- Update language_info metadata
+  if not state.metadata then
+    state.metadata = {}
+  end
+  if not state.metadata.language_info then
+    state.metadata.language_info = { name = lang }
+  else
+    state.metadata.language_info.name = lang
+  end
+
+  -- Also update kernelspec.language if present
+  if state.metadata.kernelspec then
+    state.metadata.kernelspec.language = lang
+  end
+
+  show_language(state, lang:lower())
 end
 
 ---Describe a failed start: which Python was tried, and what to install if that is the problem
@@ -315,23 +322,24 @@ local function handle_message(state, msg)
     kernel.execution_state = "idle"
     redraw_execution(state)
 
+    local text = "Kernel started: " .. msg.kernel_name
+
     -- Update language from kernelspec if provided and different.
     -- Not if another kernel was chosen while this one started.
-    if msg.language and msg.kernel_name == M.get_kernel_name(state) then
+    if type(msg.language) == "string" and msg.language ~= "" and msg.kernel_name == M.get_kernel_name(state) then
       local lang = msg.language:lower()  -- treesitter needs lowercase
-      local current_lang = state.metadata
-        and state.metadata.language_info
-        and state.metadata.language_info.name
-      if current_lang ~= lang then
+      if vim.b[state.facade_buf].ipynb_language ~= lang then
+        text = text .. " (language: " .. lang .. ")"
         vim.schedule(function()
-          set_language(state, lang)
-          vim.notify('Language updated from kernel: ' .. lang, vim.log.levels.INFO)
+          -- The metadata of a file stays as it is. A new notebook has only the default language.
+          local update = state.disk_hash and show_language or set_language
+          update(state, lang)
         end)
       end
     end
 
     vim.schedule(function()
-      vim.notify("Kernel started: " .. msg.kernel_name, vim.log.levels.INFO)
+      vim.notify(text, vim.log.levels.INFO)
     end)
 
   elseif msg_type == "kernel_connected" then

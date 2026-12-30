@@ -350,6 +350,10 @@ function M.read_ipynb(path, json_str)
   if type(language) ~= 'table' or type(language.name or '') ~= 'string' then
     error('its metadata is damaged', 0)
   end
+  local kernelspec = nb_meta.kernelspec
+  if type(kernelspec) == 'table' and type(kernelspec.language) == 'string' and kernelspec.language ~= '' then
+    default.language_info.name = kernelspec.language
+  end
 
   -- Start with all original metadata, then ensure required fields have defaults
   local metadata = vim.tbl_deep_extend('keep', nb_meta, {
@@ -637,7 +641,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
   state.metadata_unsaved = nil
   state.cell_ids = cell_ids
 
-  local language = metadata.language_info and metadata.language_info.name or 'python'
+  local language = (metadata.language_info and metadata.language_info.name or 'python'):lower()
   vim.b[state.facade_buf].ipynb_language = language
   if language ~= state.shadow_lang then
     local shadow = require('ipynb.lsp.shadow')

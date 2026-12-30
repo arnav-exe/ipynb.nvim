@@ -66,7 +66,7 @@ end
 local function get_language_info(state)
   local lang = 'python' -- default
   if state.metadata and state.metadata.language_info and state.metadata.language_info.name then
-    lang = state.metadata.language_info.name
+    lang = state.metadata.language_info.name:lower() -- filetypes are lowercase
   end
 
   -- Map language to file extension

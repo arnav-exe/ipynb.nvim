@@ -61,7 +61,7 @@ function M.create(state, buf)
   -- The custom directive #inject-notebook-language! reads this to determine code cell language
   local lang = 'python' -- default
   if state.metadata and state.metadata.language_info and state.metadata.language_info.name then
-    lang = state.metadata.language_info.name
+    lang = state.metadata.language_info.name:lower() -- treesitter needs lowercase
   end
   vim.b[buf].ipynb_language = lang
 

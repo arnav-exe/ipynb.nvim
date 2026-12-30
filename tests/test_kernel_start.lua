@@ -130,6 +130,38 @@ h.run_test('a_python_path_that_cannot_run_gives_an_error_message', function()
   end
 end)
 
+h.run_test('a_start_does_not_change_the_metadata_of_the_file', function()
+  local r = { kernelspec = { name = 'python3', display_name = 'R', language = 'R' }, language_info = { name = 'R', file_extension = '.r' } }
+  for _, case in ipairs({
+    { metadata = r, language = 'R', shown = 'r' },
+    { metadata = r, language = '', shown = 'r' },
+    { metadata = r, language = 'julia', shown = 'julia' },
+    -- Without language_info, a saved notebook gets the language of its kernelspec
+    { metadata = { kernelspec = r.kernelspec }, language = 'R', shown = 'r', saved = 'R' },
+  }) do
+    local path = vim.fn.tempname() .. '.ipynb'
+    local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('simple.ipynb')), '\n'))
+    notebook.metadata = case.metadata
+    vim.fn.writefile({ vim.json.encode(notebook) }, path)
+    h.close_all_notebooks()
+    local state = h.open_notebook_path(path)
+    h.assert_eq(vim.b.ipynb_language, 'r', 'Highlighting before the start')
+    h.assert_eq(vim.bo[state.shadow_buf].filetype, 'r', 'Language server before the start')
+
+    vim.cmd('NotebookKernelStart ' .. fake_python((STARTED:gsub('"python"', '"' .. case.language .. '"'))))
+    wait_connected(state)
+    vim.wait(100)
+    h.assert_false(vim.bo.modified)
+    h.assert_eq(vim.b.ipynb_language, case.shown, 'Highlighting')
+    h.assert_eq(vim.bo[state.shadow_buf].filetype, case.shown, 'Language server')
+
+    vim.cmd('write')
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(path), '\n')).metadata
+    local expected = vim.tbl_extend('keep', case.metadata, { language_info = { name = case.saved } })
+    h.assert_true(vim.deep_equal(saved, expected), case.language .. ': ' .. vim.inspect(saved))
+  end
+end)
+
 -- What the cell borders show, e.g. "╰──[▶ \\kx]──[▶↓ \\kX]──"
 local function borders(state)
   local ns = vim.api.nvim_get_namespaces().notebook_visuals
