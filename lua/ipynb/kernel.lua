@@ -248,6 +248,7 @@ local function handle_message(state, msg)
     kernel.kernel_id = msg.kernel_id
     kernel.kernel_name = msg.kernel_name
     kernel.execution_state = "idle"
+    redraw_execution(state)
 
     -- Update language from kernelspec if provided and different
     if msg.language then
@@ -270,6 +271,7 @@ local function handle_message(state, msg)
   elseif msg_type == "kernel_connected" then
     kernel.connected = true
     kernel.execution_state = "idle"
+    redraw_execution(state)
     vim.schedule(function()
       vim.notify("Connected to kernel", vim.log.levels.INFO)
     end)
