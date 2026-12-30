@@ -298,6 +298,9 @@ while #files > 0 or #running > 0 do
       io.write(('%-4s  %-32s %3d passed  %5.1fs\n'):format(#problems > 0 and 'FAIL' or 'ok', job.file, passed, job.seconds))
     elseif not job.timed_out and uv.now() - job.started > job.timeout then
       job.timed_out = true
+      -- A signal that lets it stop the processes that it has started.
+      job.handle:kill(vim.endswith(job.file, '.py') and 'sigint' or 'sigterm')
+    elseif job.timed_out and uv.now() - job.started > job.timeout + 10000 then
       job.handle:kill('sigkill')
     end
   end
