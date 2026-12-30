@@ -700,6 +700,12 @@ function M.show_hover_silent(state)
 			end
 
 			local sections = reply.sections or {}
+			-- Normalize vim.NIL (from JSON null) to nil to avoid userdata issues
+			for key, value in pairs(sections) do
+				if value == vim.NIL then
+					sections[key] = nil
+				end
+			end
 			-- For auto-hover, just show the string_form (value)
 			local text = sections.string_form or sections.docstring or ""
 			if text == "" then
