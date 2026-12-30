@@ -1,0 +1,183 @@
+-- Starting a kernel takes seconds, and people press the key again, shut down,
+-- or close the notebook meanwhile. However a start goes, a notebook must end
+-- up with one kernel or none, and a failed start must not spoil the next one.
+-- Most tests use shell scripts in place of Python that answer like the bridge;
+-- the last one uses a real kernel (set IPYNB_TEST_PYTHON to choose its Python).
+-- Run: nvim --headless -u tests/minimal_init.lua -l tests/test_kernel_start.lua
+
+local h = require('tests.helpers')
+local procs = require('tests.kernel_procs')
+
+print(string.rep('=', 60))
+print('Running kernel start tests')
+print(string.rep('=', 60))
+
+local messages = {}
+vim.notify = function(text, level)
+  messages[#messages + 1] = { text = text, level = level }
+end
+
+local function errors()
+  local texts = {}
+  for _, m in ipairs(messages) do
+    if m.level == vim.log.levels.ERROR then
+      texts[#texts + 1] = m.text
+    end
+  end
+  return texts
+end
+
+local STARTED = '{"type":"kernel_started","kernel_name":"python3","kernel_id":"x","language":"python"}'
+
+-- A Python whose bridge answers each start with `reply`, after 0.2 s.
+-- It writes the actions it receives to <path>.log.
+local function fake_python(reply)
+  local path = vim.fn.tempname()
+  vim.fn.writefile({
+    '#!/bin/sh',
+    [[echo '{"type":"ready"}']],
+    'while read -r line; do',
+    '  echo "$line" >> "$0.log"',
+    '  case "$line" in',
+    [[    *'"start"'*|*'"connect"'*) sleep 0.2; echo ']] .. reply .. [[' ;;]],
+    '  esac',
+    'done',
+  }, path)
+  vim.fn.setfperm(path, 'rwx------')
+  return path
+end
+
+local function starts(python)
+  local log = python .. '.log'
+  local lines = vim.fn.filereadable(log) == 1 and vim.fn.readfile(log) or {}
+  return #vim.tbl_filter(function(line) return line:find('"start"', 1, true) end, lines)
+end
+
+local function open()
+  h.close_all_notebooks()
+  messages = {}
+  return h.open_notebook('simple.ipynb')
+end
+
+local function wait_connected(state)
+  assert(vim.wait(30000, function()
+    return state.kernel and state.kernel.connected
+  end, 20), 'The kernel should start')
+end
+
+local function wait_error()
+  assert(vim.wait(5000, function() return #errors() > 0 end, 20), 'An error should be shown')
+  vim.wait(300) -- let any further messages arrive
+  h.assert_eq(#errors(), 1, 'One error should be shown: ' .. vim.inspect(errors()))
+  return errors()[1]
+end
+
+h.run_test('a_second_start_is_refused_until_the_first_is_done', function()
+  local python = fake_python(STARTED)
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. python)
+  vim.cmd('NotebookKernelStart ' .. python)
+  vim.wait(150) -- after the first start was sent, before its answer
+  vim.cmd('NotebookKernelStart ' .. python)
+  wait_connected(state)
+  vim.wait(500)
+  h.assert_eq(starts(python), 1, 'The bridge should be asked for one kernel')
+end)
+
+h.run_test('start_shutdown_start_gives_one_kernel', function()
+  local first, second = fake_python(STARTED), fake_python(STARTED)
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. first)
+  vim.cmd('NotebookKernelShutdown')
+  vim.cmd('NotebookKernelStart ' .. second)
+  wait_connected(state)
+  vim.wait(500)
+  h.assert_eq(starts(first), 0, 'The first start was cancelled')
+  h.assert_eq(starts(second), 1, 'The second bridge should be asked for one kernel')
+end)
+
+h.run_test('a_failed_start_stops_its_bridge_and_the_next_one_uses_the_given_python', function()
+  local bad = fake_python('{"type":"error","error":"Failed to start kernel: No such kernel named python3"}')
+  local good = fake_python(STARTED)
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. bad)
+  local bridge = vim.fn.jobpid(state.kernel.job_id)
+  local err = wait_error()
+  assert(err:find('ipykernel is not installed. Run: ' .. bad .. ' -m pip install', 1, true), err)
+  h.assert_true(procs.wait_exit(bridge, 2000), 'The failed bridge should exit')
+
+  vim.cmd('NotebookKernelStart ' .. good)
+  wait_connected(state)
+  h.assert_eq(starts(bad), 1)
+  h.assert_eq(starts(good), 1)
+end)
+
+h.run_test('a_python_that_exits_gives_one_error_and_can_be_retried', function()
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. vim.fn.exepath('true'))
+  h.assert_eq(wait_error(), 'Kernel not started: ' .. vim.fn.exepath('true') .. ' exited with code 0')
+  vim.cmd('NotebookKernelStart ' .. fake_python(STARTED))
+  wait_connected(state)
+end)
+
+h.run_test('a_python_path_that_cannot_run_gives_an_error_message', function()
+  for _, path in ipairs({ '/nope/python', vim.fn.fnamemodify(vim.fn.tempname(), ':h') }) do
+    local state = open()
+    vim.cmd('NotebookKernelStart ' .. path)
+    h.assert_eq(wait_error(), 'Python is not executable: ' .. path .. ' (explicit). Check the path.')
+    vim.cmd('NotebookKernelStart ' .. fake_python(STARTED))
+    wait_connected(state)
+  end
+end)
+
+-- What the cell borders show, e.g. "╰──[▶ \\kx]──[▶↓ \\kX]──"
+local function borders(state)
+  local ns = vim.api.nvim_get_namespaces().notebook_visuals
+  return vim.inspect(vim.api.nvim_buf_get_extmarks(state.facade_buf, ns, 0, -1, { details = true }))
+end
+
+for command, reply in pairs({
+  NotebookKernelStart = STARTED,
+  ['NotebookKernelConnect x.json'] = '{"type":"kernel_connected"}',
+}) do
+  h.run_test('the_border_hint_changes_when_the_kernel_is_ready: ' .. command, function()
+    local config = require('ipynb.config').get()
+    config.kernel.python_path = fake_python(reply)
+    local state = open()
+    vim.cmd(command)
+    config.kernel.python_path = nil
+    vim.wait(100)
+    assert(borders(state):find('\\ks]', 1, true), 'Before: the border should offer to start the kernel')
+    wait_connected(state)
+    vim.wait(100)
+    assert(not borders(state):find('\\ks]', 1, true), 'After: the border should not offer to start the kernel')
+    assert(borders(state):find('\\kx]', 1, true), 'After: the border should offer to run the cell')
+  end)
+end
+
+local available, reason = procs.available()
+if not available then
+  print('SKIP: ' .. reason)
+else
+  h.run_test('closing_the_notebook_during_a_start_leaves_no_process', function()
+    local state = open()
+    vim.cmd('NotebookKernelStart ' .. procs.python)
+    local bridge, kernel = vim.fn.jobpid(state.kernel.job_id), nil
+    assert(vim.wait(30000, function()
+      kernel = procs.children(bridge)[1]
+      return kernel ~= nil
+    end, 5), 'The bridge should launch a kernel')
+    vim.cmd('bwipeout! ' .. state.facade_buf)
+    local stopped = procs.wait_exit(bridge, 10000) and procs.wait_exit(kernel, 10000)
+    for _, pid in ipairs({ bridge, kernel }) do
+      if procs.alive(pid) then vim.uv.kill(pid, 'sigkill') end
+    end
+    h.assert_true(stopped, 'The bridge and its kernel should be gone')
+  end)
+end
+
+if h.summary() then
+  vim.cmd('qa!')
+else
+  vim.cmd('cquit 1')
+end
