@@ -293,5 +293,112 @@ h.run_test('rename_counts_columns_in_the_encoding_of_the_server', function()
   end
 end)
 
+--------------------------------------------------------------------------------
+-- Symbols that are also used elsewhere
+--------------------------------------------------------------------------------
+local IMPORT = { "local greet = require('helper')", '# prose', "msg = greet('x')" }
+local IMPORT_RENAMED = { "local welcome = require('helper')", '# prose', "msg = welcome('x')" }
+
+---The edit that a server sends for one line of a document.
+local function document_change(uri, row, first, last, text)
+  return { textDocument = { uri = uri }, edits = { {
+    range = { start = { line = row, character = first }, ['end'] = { line = row, character = last } }, newText = text,
+  } } }
+end
+
+local function buffer_text(path)
+  return table.concat(vim.api.nvim_buf_get_lines(vim.fn.bufnr(path), 0, -1, false), '\n')
+end
+
+h.run_test('rename_edits_other_files_in_those_files', function()
+  for _, use_changes in ipairs({ false, true }) do
+    new_server({ use_changes = use_changes })
+    -- In the notebook, these rows are the marker lines of cells.
+    local helper = new_dir() .. '/helper.lua'
+    server.files[helper] = 'local function greet() end\n\n\n\nreturn greet'
+    vim.fn.writefile(vim.split(server.files[helper], '\n'), helper)
+    local state = open(IMPORT)
+    cursor_on(state, 1, 'greet')
+    rename('welcome')
+    h.assert_eq(messages[1].text, 'Renamed 4 occurrences')
+    assert_notebook(state, IMPORT_RENAMED)
+    h.assert_eq(buffer_text(helper), 'local function welcome() end\n\n\n\nreturn welcome')
+    h.assert_true(vim.deep_equal(saved_sources(state), IMPORT_RENAMED), 'Every cell should be saved')
+    h.undo()
+    assert_notebook(state, IMPORT)
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('rename_reaches_every_open_notebook', function()
+  new_server()
+  local other_sources = { '-- first', "msg = greet('é', greet)", "local greet = require('helper')" }
+  -- The same file name in another folder.
+  local other = open(other_sources, new_dir() .. '/notebook.ipynb')
+  local state = open(IMPORT)
+  cursor_on(state, 3, 'greet')
+  rename('welcome')
+  h.assert_eq(messages[1].text, 'Renamed 5 occurrences')
+  assert_notebook(state, IMPORT_RENAMED)
+  assert_notebook(other, { '-- first', "msg = welcome('é', welcome)", "local welcome = require('helper')" })
+  h.assert_true(vim.bo[other.facade_buf].modified, 'The other notebook has unsaved changes')
+
+  h.undo()
+  assert_notebook(state, IMPORT)
+  vim.cmd.buffer(other.facade_buf)
+  h.undo()
+  assert_notebook(other, other_sources)
+end)
+
+h.run_test('rename_skips_rows_of_saved_notebooks', function()
+  new_server()
+  local state = open(IMPORT)
+  -- basedpyright sends these for the cells of a saved notebook, with rows inside the cell.
+  local closed = vim.fs.dirname(state.source_path) .. '/closed.ipynb'
+  write_notebook(closed, IMPORT)
+  local before = vim.fn.readfile(closed)
+  server.extra = {
+    document_change(vim.uri_from_fname(state.source_path) .. '#0', 0, 6, 11, 'welcome'),
+    document_change(vim.uri_from_fname(closed) .. '#1', 0, 6, 11, 'welcome'),
+  }
+  cursor_on(state, 1, 'greet')
+  rename('welcome')
+  assert_notebook(state, IMPORT_RENAMED)
+  h.assert_eq(messages[1].text, 'Renamed 2 occurrences, but not in closed notebooks: closed.ipynb')
+  h.assert_eq(vim.fn.bufnr(closed), -1, 'The closed notebook should not be opened')
+  h.assert_true(vim.deep_equal(vim.fn.readfile(closed), before), 'The closed notebook should not change')
+end)
+
+h.run_test('rename_of_a_module_renames_its_file', function()
+  new_server()
+  local dir = new_dir()
+  vim.fn.writefile({ 'return 1' }, dir .. '/helper.lua')
+  server.extra = {
+    { kind = 'rename', oldUri = vim.uri_from_fname(dir .. '/helper.lua'), newUri = vim.uri_from_fname(dir .. '/friend.lua') },
+  }
+  local state = open({ 'helper = 1' })
+  cursor_on(state, 1, 'helper')
+  rename('friend')
+  assert_notebook(state, { 'friend = 1' })
+  h.assert_eq(vim.fn.filereadable(dir .. '/helper.lua'), 0)
+  h.assert_eq(vim.fn.filereadable(dir .. '/friend.lua'), 1)
+end)
+
+h.run_test('rename_changes_nothing_if_an_edit_is_outside_the_code', function()
+  new_server()
+  local helper = new_dir() .. '/helper.lua'
+  server.files[helper] = 'return greet'
+  vim.fn.writefile({ server.files[helper] }, helper)
+  local state = open(IMPORT)
+  -- Row 0 is the start marker of the first cell.
+  server.extra = { document_change(vim.uri_from_fname(state.shadow_path), 0, 0, 5, 'welcome') }
+  cursor_on(state, 1, 'greet')
+  rename('welcome')
+  h.assert_eq(#messages, 1, 'One message, and no error')
+  h.assert_eq(messages[1].text, 'Rename failed: Edit crosses a cell boundary')
+  assert_notebook(state, IMPORT)
+  h.assert_eq(vim.fn.bufnr(helper), -1, 'The other file should not change either')
+end)
+
 local success = h.summary()
 vim.cmd(success and 'qa!' or 'cq!')
