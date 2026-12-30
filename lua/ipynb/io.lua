@@ -178,11 +178,13 @@ local function read_style(json_str, notebook)
     else
       local text = json_str:match('^[^%s,%]}]+', pos)
       pos = pos + #text
-      -- encode_number() writes short integers the same way
-      if type(parent[key]) == 'number' and (#text > 15 or text:find('[^%d-]')) then
+      local num = type(parent[key]) == 'number' and tonumber(text)
+      -- encode_number() writes short integers the same way. They are recorded
+      -- too if there is a record, which may be of an earlier value of this key.
+      if num and (number_texts[parent] or #text > 15 or text:find('[^%d-]')) then
         number_texts[parent] = number_texts[parent] or {}
         number_texts[parent][key] = text
-        parent[key] = tonumber(text) -- vim.json.decode() stops at 2^63
+        parent[key] = num -- vim.json.decode() stops at 2^63
       end
     end
   end

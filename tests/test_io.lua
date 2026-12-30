@@ -1182,9 +1182,25 @@ h.run_test('saving_keeps_numbers_as_they_are_written', function()
 end)
 
 -- Not valid in a notebook, but it can be opened: the last value counts.
-h.run_test('object_with_a_key_twice_can_be_saved', function()
+h.run_test('object_with_the_same_key_again_keeps_the_last_value', function()
   local path = open_text((numbers_notebook({ '1' }):gsub('"n": 1', '"n": {"b": 1.5, "a": 1}, "n": 2.0, "m": 3.0, "m": {"b": 2.0, "a": 1}')))
   h.assert_true(save(path):find('"n": 2.0,\n    "m": {\n     "b": 2.0,\n     "a": 1\n    }\n', 1, true) ~= nil, save(path))
+
+  local values = { '1', '1.5', '12345678901234567890', 'NaN', 'null', 'true', '"s"', '{"b": 1.5, "a": 1}', '{"a": 2}', '[1.5, 2]', '[1]' }
+  local objects = {}
+  for _, a in ipairs(values) do
+    for _, b in ipairs(values) do
+      table.insert(objects, ('{"n": %s, "n": %s}'):format(a, b))
+      for _, c in ipairs(values) do
+        table.insert(objects, ('{"n": %s, "n": %s, "n": %s}'):format(a, b, c))
+      end
+    end
+  end
+  path = open_text((numbers_notebook({ '1' }):gsub('"n": 1', '"n": [' .. table.concat(objects, ', ') .. ']')))
+  local saved = vim.json.decode(save(path)).cells[1].metadata.n
+  for i, object in ipairs(objects) do
+    h.assert_eq(vim.inspect(saved[i]), vim.inspect(vim.json.decode(object)), object)
+  end
 end)
 
 h.run_test('code_cells_never_run_are_saved_with_a_null_execution_count', function()
