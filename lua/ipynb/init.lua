@@ -11,6 +11,42 @@ local function parser_available()
   return ok
 end
 
+---Check if a compiled parser is older than its sources, as after an update of the plugin
+---@param path string|nil
+---@param parser_dir string
+---@return boolean
+local function is_outdated(path, parser_dir)
+  local compiled = path and vim.uv.fs_stat(path)
+  for _, name in ipairs({ 'parser.c', 'scanner.c' }) do
+    local source = vim.uv.fs_stat(parser_dir .. '/src/' .. name)
+    if compiled and source and source.mtime.sec > compiled.mtime.sec then
+      return true
+    end
+  end
+  return false
+end
+
+---Compile the parser again. The old file is replaced in one step, and only by one that loads:
+---other Neovim instances may be loading or recompiling it at the same time.
+---@param path string
+---@param parser_dir string
+---@return boolean success
+local function recompile_parser(path, parser_dir)
+  local src = parser_dir .. '/src'
+  -- Not in the parser folder, where nvim-treesitter takes every file for a parser
+  local new = ('%s/ipynb-%d.so'):format(vim.fn.fnamemodify(path, ':h:h'), vim.uv.hrtime())
+  local cmd = { 'cc', '-O2', '-shared', '-fPIC', '-I', src, src .. '/parser.c', src .. '/scanner.c', '-o', new }
+  local ok, result = pcall(function()
+    return vim.system(cmd):wait(60000)
+  end)
+  -- loadlib() does not register the parser with Neovim
+  if ok and result.code == 0 and package.loadlib(new, 'tree_sitter_ipynb') and vim.uv.fs_rename(new, path) then
+    return true
+  end
+  vim.uv.fs_unlink(new)
+  return false
+end
+
 ---Register custom directive for dynamic language injection
 ---This allows the injection query to read the language from a buffer variable
 local function setup_injection_directive()
@@ -47,6 +83,19 @@ local function setup_treesitter()
       }
     end,
   })
+
+  -- Before the parser is loaded, because Neovim cannot replace a loaded one
+  local parser = vim.api.nvim_get_runtime_file('parser/ipynb.*', false)[1]
+  if is_outdated(parser, parser_dir) and not recompile_parser(parser, parser_dir) then
+    vim.notify('[ipynb.nvim] Outdated parser, see :help ipynb-outdated-parser', vim.log.levels.WARN)
+  end
+
+  -- nvim-treesitter can install its previous build again without compiling. The parser in use may
+  -- be a link to it.
+  local build = parser_dir .. '/parser.so'
+  if parser and vim.uv.fs_realpath(parser) ~= vim.uv.fs_realpath(build) and is_outdated(build, parser_dir) then
+    vim.uv.fs_unlink(build)
+  end
 
   -- Check if parser is already compiled and available
   if parser_available() then
