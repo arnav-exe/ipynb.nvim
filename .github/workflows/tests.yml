@@ -38,5 +38,11 @@ jobs:
           echo "$PWD/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
           echo "$PWD/bin" >> "$GITHUB_PATH"
 
+      # Compiling gopls takes longer than all other preparation together.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/.nvim-test/gopls-*
+          key: gopls-${{ runner.os }}-${{ hashFiles('tests/run_all.lua') }}
+
       - name: Run the tests
         run: ./tests/run_all.sh
