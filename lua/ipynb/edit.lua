@@ -767,11 +767,11 @@ function M.setup_edit_keymaps(state)
 
   -- Navigate to adjacent cells
   vim.keymap.set('n', '<C-j>', function()
-    M.edit_next_cell(state)
+    M.edit_next_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Edit next cell' }))
 
   vim.keymap.set('n', '<C-k>', function()
-    M.edit_prev_cell(state)
+    M.edit_prev_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Edit previous cell' }))
 
   -- Global undo/redo (operates on facade buffer)
@@ -1109,22 +1109,21 @@ function M.close(state)
   end
 end
 
----Edit adjacent cell (next or previous)
+---Edit another cell by direction, stopping at the first or last cell
 ---@param state NotebookState
 ---@param direction number 1 for next, -1 for previous
-local function edit_adjacent_cell(state, direction)
+---@param count number|nil Number of cells to move (default: 1)
+local function edit_adjacent_cell(state, direction, count)
   if not state.edit_state then
     return
   end
 
-  local target_idx = state.edit_state.cell_idx + direction
-  local valid = (direction > 0 and target_idx <= #state.cells) or (direction < 0 and target_idx >= 1)
+  local cell_idx = state.edit_state.cell_idx
+  local target_idx = math.max(1, math.min(cell_idx + direction * (count or 1), #state.cells))
 
-  if valid then
+  if target_idx ~= cell_idx then
     M.close(state)
-    local cells_mod = require('ipynb.cells')
-    local start_line = cells_mod.get_cell_range(state, target_idx)
-    vim.api.nvim_win_set_cursor(0, { start_line + 2, 0 })
+    require('ipynb.cells').jump_to(state, target_idx)
     vim.schedule(function()
       M.open(state)
     end)
@@ -1133,14 +1132,16 @@ end
 
 ---Edit next cell
 ---@param state NotebookState
-function M.edit_next_cell(state)
-  edit_adjacent_cell(state, 1)
+---@param count number|nil Number of cells to move (default: 1)
+function M.edit_next_cell(state, count)
+  edit_adjacent_cell(state, 1, count)
 end
 
 ---Edit previous cell
 ---@param state NotebookState
-function M.edit_prev_cell(state)
-  edit_adjacent_cell(state, -1)
+---@param count number|nil Number of cells to move (default: 1)
+function M.edit_prev_cell(state, count)
+  edit_adjacent_cell(state, -1, count)
 end
 
 return M

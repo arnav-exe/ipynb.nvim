@@ -380,8 +380,8 @@ Notebook mode only (entering Cell mode, cell operations): ~
     `dd`         [N]   Cut cell
     `p`          [N]   Paste cell below
     `P`          [N]   Paste cell above
-    `]]`         [N]   Jump to next cell
-    `[[`         [N]   Jump to previous cell
+    `]]`         [N]   Jump to next cell (takes a count)
+    `[[`         [N]   Jump to previous cell (takes a count)
     `<M-j>`      [N]   Move cell down
     `<M-k>`      [N]   Move cell up
     `<M-CR>`     [N]   Execute cell, insert below
@@ -390,8 +390,8 @@ Notebook mode only (entering Cell mode, cell operations): ~
 Cell mode only: ~
 
     `<Esc>`      [C]   Exit cell, return to Notebook mode
-    `<C-j>`      [C]   Enter next cell
-    `<C-k>`      [C]   Enter previous cell
+    `<C-j>`      [C]   Enter next cell (takes a count)
+    `<C-k>`      [C]   Enter previous cell (takes a count)
 
 Both Notebook mode and Cell mode: ~
 
