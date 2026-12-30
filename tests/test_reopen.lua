@@ -64,6 +64,39 @@ for _, close in ipairs({ 'bdelete', 'bdelete!', 'bwipeout' }) do
   end
 end
 
+-- `:bdelete` keeps the buffer of the cell, but without its options, variables and keys
+for _, close in ipairs({ 'bdelete', 'bdelete!', 'bwipeout!' }) do
+  h.run_test(('cell_works_as_before_after_closing_it_with :%s'):format(close), function()
+    local path, state = open_copy()
+    local text = state.cells[CELL].source
+    local function describe()
+      local buf = vim.api.nvim_get_current_buf()
+      local keys = vim.tbl_map(function(map) return map.lhs end, vim.api.nvim_buf_get_keymap(buf, 'n'))
+      table.sort(keys)
+      return vim.inspect({
+        vim.fn.bufname(), vim.bo.filetype, vim.bo.buftype, vim.bo.bufhidden, vim.bo.indentexpr, vim.bo.buflisted,
+        vim.treesitter.highlighter.active[buf] ~= nil, keys,
+      })
+    end
+    h.enter_cell(CELL)
+    local before = describe()
+    for _ = 1, 2 do
+      press('A # typed<Esc>')
+      text = text:gsub('^[^\n]*', '%0 # typed')
+      if close == 'bdelete' then vim.cmd('silent write') end -- or it refuses to
+      vim.cmd('silent ' .. close)
+      h.assert_eq(vim.api.nvim_get_current_buf(), state.facade_buf)
+      h.enter_cell(CELL)
+      h.assert_eq(describe(), before)
+      assert_saved(state, path, text)
+      h.enter_cell(CELL)
+    end
+    press('A # typed<Esc>')
+    h.undo()
+    assert_saved(state, path, text)
+  end)
+end
+
 h.run_test('edits_are_saved_after_closing_the_notebook_from_inside_the_cell', function()
   local path, state = open_copy()
   local original = state.cells[CELL].source

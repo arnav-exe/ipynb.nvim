@@ -367,6 +367,12 @@ local function replace_with_notebook(win, buf)
 end
 
 local function get_or_create_edit_buf(cell, lines)
+  -- `:bdelete` in a cell leaves its buffer without options, variables and keys. Remove the rest of it, so that
+  -- the cell gets a new buffer with the same name.
+  if cell.edit_buf and vim.api.nvim_buf_is_valid(cell.edit_buf) and not vim.b[cell.edit_buf].ipynb_is_edit_buffer then
+    vim.api.nvim_buf_delete(cell.edit_buf, { force = true })
+  end
+
   -- Reuse existing buffer if valid (preserves undo history)
   if cell.edit_buf and vim.api.nvim_buf_is_valid(cell.edit_buf) then
     -- Refresh content from facade (may have changed via undo/redo)
