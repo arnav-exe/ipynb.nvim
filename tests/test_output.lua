@@ -394,7 +394,12 @@ h.run_test('output_in_many_pieces_is_drawn_a_few_times', function()
 end)
 
 h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
-  for name, line in pairs({ ['many lines'] = ('x'):rep(35) .. '\n', ['one long line'] = ('x'):rep(36) }) do
+  for name, line in pairs({
+    ['many lines'] = ('x'):rep(35) .. '\n',
+    ['one long line'] = ('x'):rep(36),
+    ['many colored lines'] = ('\27[32mx\27[0m'):rep(4) .. '\n',
+    ['one long colored line'] = ('\27[32mx\27[0m'):rep(4),
+  }) do
     local cell, printed = {}, line:rep(3000)
     output.append_output(cell, stream('stdout', printed))
 
@@ -415,21 +420,39 @@ h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
 end)
 
 h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
-  ---The same rules, applied to one character at a time
-  local function expected_text(chars)
+  local function is_escape(item) return item ~= nil and #item > 1 and item:sub(1, 1) == '\27' end
+
+  ---The same rules, applied to one character or escape sequence at a time
+  local function expected_text(items)
     local done, line, cursor = {}, {}, 0
-    for _, char in ipairs(chars) do
+    for _, char in ipairs(items) do
       if char == '\n' then
         table.insert(done, table.concat(line) .. char)
         line, cursor = {}, 0
       elseif char == '\r' then
         cursor = 0
       elseif char == '\b' then
-        if cursor > 0 then
-          table.remove(line, cursor)
-          cursor = cursor - 1
+        local last, reset = cursor, false
+        while is_escape(line[last]) do
+          reset = reset or line[last] == '\27[0m'
+          last = last - 1
         end
+        if last > 0 then
+          table.remove(line, last)
+          cursor = cursor - 1
+          while reset and is_escape(line[last - 1]) do
+            last = last - 1
+            table.remove(line, last)
+            cursor = cursor - 1
+          end
+        end
+      elseif is_escape(char) then
+        cursor = cursor + 1
+        table.insert(line, cursor, char)
       elseif char ~= '\0' then
+        for i = #line, cursor + 1, -1 do
+          if is_escape(line[i]) then table.remove(line, i) end
+        end
         cursor = cursor + 1
         line[cursor] = char
       end
@@ -438,18 +461,31 @@ h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
   end
 
   local alphabet = { 'a', 'b', ' ', '\t', 'é', '█', '日', '👩', '\226\128\141', '\204\129', '\r', '\r', '\b', '\n', '\0' }
-  for seed = 1, 2000 do
+  local escapes = { '\27[31m', '\27[0m', '\27[38;5;214m', '\27[2K', '\27[A', '\27(B', '\27]8;;http://é.org\a', '\27]8;;\27\\', '\27=' }
+  for seed = 1, 4000 do
     math.randomseed(seed)
-    local cell, chars, piece = {}, {}, ''
+    local items, chars = {}, {}
     for i = 1, 40 do
-      chars[i] = alphabet[math.random(#alphabet)]
-      piece = piece .. chars[i]
-      if i == 40 or math.random(4) == 1 then
+      -- Half of the streams have escape sequences, which can be split at any place
+      local from = seed % 2 == 0 and math.random(4) == 1 and escapes or alphabet
+      items[i] = from[math.random(#from)]
+      vim.list_extend(chars, items[i] == '\0' and { '\0' } or vim.fn.split(items[i], '\\zs'))
+    end
+    local cell, piece = {}, ''
+    for i, char in ipairs(chars) do
+      piece = piece .. char
+      if i == #chars or math.random(4) == 1 then
         output.append_output(cell, stream('stdout', piece))
         piece = ''
       end
     end
-    h.assert_eq(cell.outputs[1].text, expected_text(chars), vim.inspect(chars))
+    h.assert_eq(cell.outputs[1].text, expected_text(items), vim.inspect(items))
+    local rows = {}
+    for i, row in ipairs(output.render_output(cell.outputs[1])) do
+      rows[i] = row[1][1]
+    end
+    local expected_rows = vim.iter(items):filter(function(item) return not is_escape(item) end):totable()
+    h.assert_eq(table.concat(rows, '\n'), (expected_text(expected_rows):gsub('\n$', '')), vim.inspect(items))
   end
 end)
 
@@ -607,6 +643,63 @@ h.run_test('every_line_of_an_error_or_result_has_its_own_row', function()
   local shown, copied = output_window()
   h.assert_eq(shown, rows[1], 'The output window should show the same rows')
   h.assert_eq(copied, (rows[1]:gsub('/', '\n')))
+end)
+
+h.run_test('escape_sequences_are_hidden_but_saved', function()
+  local printed = '\27[31mRED\27[0m plain \27[1;38;5;2mGREEN\27[m\n'
+    .. '\27[?25l\27[2K\27[1Gline\27[A \27]8;;http://a.b\alink\27]8;;\a \27]8;;http://a.b\27\\two\27]8;;\27\\ \27(Bend\27[?25h\n'
+    .. 'a\27[31\nb\27[\nc\27\n\27é' -- not complete
+  local shown = 'RED plain GREEN/line link two end/a/b/c/é'
+  for _, message in ipairs({
+    stream('stdout', printed),
+    { output_type = 'display_data', data = { ['text/plain'] = printed } },
+    { output_type = 'execute_result', data = { ['text/plain'] = printed } },
+    { output_type = 'error', ename = 'E', evalue = '\27[1mbold\27[0m', traceback = { printed } },
+  }) do
+    message.metadata = message.output_type ~= 'error' and message.output_type ~= 'stream' and vim.empty_dict() or nil
+    local state = open_with_outputs({ 'A' })
+    local deliver = connect(state)
+    h.feedkeys('\\kc')
+    deliver('cell-1', vim.deepcopy(message))
+    local rows = shown
+    if message.output_type == 'execute_result' then rows = 'Out: ' .. shown:gsub('/', '/     ') end
+    if message.output_type == 'error' then rows = 'E: bold/' .. shown end
+    wait_until_drawn(state, rows)
+
+    local window, copied = output_window()
+    h.assert_eq(window, rows, 'The output window should show the same rows')
+    h.assert_eq(copied, ((message.output_type == 'error' and rows or shown):gsub('/', '\n')))
+
+    vim.cmd('silent write')
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).cells[1].outputs[1]
+    local text = saved.text or saved.traceback or saved.data['text/plain']
+    h.assert_eq(type(text) == 'table' and table.concat(text) or text, printed, 'The file should keep the escape sequences')
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('colored_progress_bars_stay_on_one_clean_row', function()
+  local function bar(step)
+    return ('\27[1m%d/9\27[0m \27[32m%s\27[0m\27[37m%s\27[0m'):format(step, ('━'):rep(step), ('━'):rep(9 - step))
+  end
+  for name, back in pairs({ tqdm = '\r', keras = ('\b'):rep(13) .. '\r', spinner = ('\b'):rep(13) }) do
+    local cell = {}
+    for step = 1, 9 do
+      for piece in (back .. bar(step)):gmatch('..?.?') do -- cuts through sequences, and through characters
+        output.append_output(cell, stream('stderr', piece))
+      end
+    end
+    output.append_output(cell, stream('stderr', '\n'))
+    local text = cell.outputs[1].text:gsub('^\27%[0m', '') -- the end of the color of what was removed
+    h.assert_eq(text, bar(9) .. '\n', name .. ': only the last state should be kept')
+    h.assert_eq(output.build_output_text(cell)[1], '9/9 ━━━━━━━━━')
+  end
+
+  local cell = {}
+  for _, piece in ipairs({ '\27[31m0123456789\27[0m\r', '\27[3', '1mAB\27[0m' }) do
+    output.append_output(cell, stream('stdout', piece))
+  end
+  h.assert_eq(output.build_output_text(cell)[1], 'AB23456789', 'Only two characters should be overwritten')
 end)
 
 h.run_test('rows_of_a_result_line_up', function()

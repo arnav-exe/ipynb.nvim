@@ -15,11 +15,44 @@ local function to_string(text)
   return text or ''
 end
 
+---Drop the escape sequence at the start of a text, such as a color, a cursor movement or a link.
+---It can be incomplete, because the rest of it is still to come.
+---@param text string What follows an escape character, up to the next one
+---@return string
+local function after_escape(text)
+  return text:match('^%[[0-?]*[ -/]*[@-~]?(.*)')
+    or text:match('^[%]PX^_][^%c]*\a?(.*)') -- ends with a BEL, or with an escape sequence of its own
+    or text:match('^[ -/]*[0-~]?(.*)')
+end
+
+---Remove colors and other escape sequences, which only a terminal understands
+---@param text string
+---@return string
+local function remove_escapes(text)
+  if not text:find('\27', 1, true) then return text end
+  return (text:gsub('\27([^\27]*)', after_escape))
+end
+
+---Find the last character that does not belong to an escape sequence
+---@param text string
+---@return number offset Offset of the end of that character, in bytes, or 0
+local function last_character(text)
+  local escape = text:find('\27', 1, true)
+  if not escape then return #text end
+  local offset = escape - 1
+  for sequence, next_escape in text:gmatch('\27([^\27]*)()') do
+    if after_escape(sequence) ~= '' then offset = next_escape - 1 end
+  end
+  return offset
+end
+
 ---Apply terminal-style stream controls to text.
 ---They only affect the last line, so the rest of the text is not looked at: a cell
 ---can print thousands of times, and each time must not cost more than the one before.
 ---Text is overwritten one Unicode codepoint at a time, so progress bars using block
----characters do not leave parts of a character behind.
+---characters do not leave parts of a character behind. Escape sequences have no width.
+---They are dropped along with the text they were for, or a colored progress bar would
+---collect those of all its earlier states.
 ---@param text string Existing normalized text
 ---@param line_start number Offset of the last line in text, in bytes
 ---@param cursor number Current cursor offset in the last line, in bytes
@@ -35,16 +68,28 @@ local function process_stream_text(text, line_start, cursor, new_text)
   for plain, control in new_text:gmatch('([^%z\b\n\r]*)([%z\b\n\r]?)') do
     local rest = line:sub(cursor + 1)
     if rest ~= '' and plain ~= '' then
-      local overwritten = vim.fn.byteidxcomp(rest, vim.fn.strchars(plain))
-      rest = overwritten < 0 and '' or rest:sub(overwritten + 1)
+      -- An escape sequence may have started in an earlier message
+      local started = line:sub(1, cursor):match('\27[^\27]*$') or ''
+      local width = vim.fn.strchars(remove_escapes(started .. plain)) - vim.fn.strchars(remove_escapes(started))
+      if width > 0 then
+        rest = remove_escapes(rest)
+        local overwritten = vim.fn.byteidxcomp(rest, width)
+        rest = overwritten < 0 and '' or rest:sub(overwritten + 1)
+      end
     end
     line = line:sub(1, cursor) .. plain .. rest
     cursor = cursor + #plain
 
-    if control == '\b' and cursor > 0 then -- remove the character before the cursor
-      local start = cursor + vim.str_utf_start(line, cursor)
-      line = line:sub(1, start - 1) .. line:sub(cursor + 1)
-      cursor = start - 1
+    if control == '\b' then -- remove the character before the cursor
+      local stop = last_character(line:sub(1, cursor))
+      if stop > 0 then
+        local before = line:sub(1, stop + vim.str_utf_start(line, stop) - 1)
+        local after = line:sub(stop + 1, cursor)
+        -- If its color was reset after it, the color goes too
+        if after:find('\27%[0?m') then before = before:sub(1, last_character(before)) end
+        line = before .. after .. line:sub(cursor + 1)
+        cursor = #before + #after
+      end
     elseif control == '\r' then -- return to the beginning of the current line
       cursor = 0
     elseif control == '\n' then -- finish the current logical line
@@ -98,11 +143,11 @@ function M.append_output(cell, output)
   cell._stream_state = { text = text, line_start = line_start, cursor = cursor }
 end
 
----Split output text into rows (handles string or table)
+---Split output text into rows, without escape sequences (handles string or table)
 ---@param text string|table
 ---@return string[]
 local function to_rows(text)
-  text = to_string(text)
+  text = remove_escapes(to_string(text))
 
   -- Remove single trailing newline (output formatting), but preserve intentional blank lines
   if text:sub(-1) == '\n' then
@@ -155,9 +200,7 @@ function M.render_output(output)
     add_text_plain_lines(lines, msg, nil, 'IpynbOutputError')
     -- Include traceback if available
     if output.traceback and #output.traceback > 0 then
-      -- Strip ANSI codes from traceback
-      local clean = table.concat(output.traceback, '\n'):gsub('\027%[[%d;]*m', '')
-      add_text_plain_lines(lines, clean, nil, 'IpynbOutputError')
+      add_text_plain_lines(lines, table.concat(output.traceback, '\n'), nil, 'IpynbOutputError')
     end
   elseif output.output_type == 'display_data' then
     -- Check if this has image data
@@ -212,8 +255,7 @@ function M.build_output_text(cell)
       local evalue = output.evalue or 'Unknown error'
       vim.list_extend(lines, to_rows(ename .. ': ' .. evalue))
       if output.traceback and #output.traceback > 0 then
-        local clean = table.concat(output.traceback, '\n'):gsub('\027%[[%d;]*m', '')
-        vim.list_extend(lines, to_rows(clean))
+        vim.list_extend(lines, to_rows(table.concat(output.traceback, '\n')))
       end
     elseif output.output_type == 'display_data' then
       local has_image = images_mod.get_image_data(output)
