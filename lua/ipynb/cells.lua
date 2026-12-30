@@ -174,6 +174,7 @@ function M.sync_cells_from_facade(state)
       local old_cell = table.remove(matches, 1)
       new_cell.id = old_cell.id  -- Preserve unique ID
       new_cell.metadata = old_cell.metadata
+      new_cell.attachments = old_cell.attachments
       new_cell.edit_buf = old_cell.edit_buf
       if new_cell.type == 'code' and old_cell.type == 'code' then
         new_cell.outputs = old_cell.outputs
@@ -194,6 +195,7 @@ function M.sync_cells_from_facade(state)
         new_cell.id = old_cell.id
         new_cell.edit_buf = old_cell.edit_buf
         new_cell.metadata = old_cell.metadata
+        new_cell.attachments = old_cell.attachments
         -- Preserve execution data if this is a code cell
         if new_cell.type == 'code' then
           local data = cell_data_by_id[old_cell.id]

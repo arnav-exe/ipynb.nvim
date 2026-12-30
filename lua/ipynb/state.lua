@@ -17,6 +17,7 @@ local M = {}
 ---@field source string Cell content
 ---@field outputs Output[]|nil
 ---@field metadata table
+---@field attachments table|nil Images pasted into a Markdown or raw cell, by file name
 ---@field execution_duration_ms number|nil Duration of the last completed run in this session
 ---@field execution_count number|nil
 ---@field execution_state string|nil Current execution state: "idle", "busy", "queued"

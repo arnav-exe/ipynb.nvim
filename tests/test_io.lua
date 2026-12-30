@@ -884,6 +884,95 @@ h.run_test('empty_metadata_serializes_as_object_not_array', function()
 end)
 
 --------------------------------------------------------------------------------
+-- What is saved of a cell besides its text, after ordinary use of the plugin
+--------------------------------------------------------------------------------
+local IMAGE = { ['image.png'] = { ['image/png'] = 'aVZCT1J3MA==' } }
+local CELLS = {
+  { id = 'note', cell_type = 'markdown', metadata = { tags = { 'intro' } }, attachments = IMAGE,
+    source = { '![image.png](attachment:image.png)' } },
+  { id = 'params', cell_type = 'code', metadata = { tags = { 'parameters' } }, execution_count = 2, outputs = {},
+    source = { 'alpha = 0.1' } },
+  { id = 'raw', cell_type = 'raw', metadata = { format = 'text/html' }, attachments = IMAGE, source = { 'raw text' } },
+  { id = 'new', cell_type = 'code', metadata = {}, execution_count = vim.NIL, outputs = {}, source = { 'x = 1' } },
+}
+
+local function open_cells(cells)
+  local path = vim.fn.tempname() .. '.ipynb'
+  local notebook = { nbformat = 4, nbformat_minor = 5, metadata = vim.empty_dict(), cells = cells }
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  h.open_notebook_path(path)
+  return path
+end
+
+---Save, and compare the cells in the file with CELLS in the given order
+local function assert_saved(path, order, what)
+  vim.cmd('write')
+  local written = read_json(path).cells
+  h.assert_eq(#written, #order, what .. ': number of cells')
+  for i, idx in ipairs(order) do
+    -- Pasting gives a cell a new ID.
+    local ok, err = deep_equal(vim.tbl_extend('force', CELLS[idx], { id = written[i].id }), written[i])
+    h.assert_true(ok, ('%s: cell %d: %s'):format(what, i, tostring(err)))
+  end
+end
+
+h.run_test('saving_keeps_attachments', function()
+  local path = open_cells(CELLS)
+  assert_saved(path, { 1, 2, 3, 4 }, 'open and save')
+
+  for _, idx in ipairs({ 1, 2, 3 }) do
+    h.enter_cell(idx)
+    h.append_line_to_edit('more')
+    h.exit_cell()
+    vim.cmd('write')
+    local written = read_json(path).cells
+    h.assert_eq(written[idx].source[2], 'more')
+    h.assert_true(vim.deep_equal(written[1].attachments, IMAGE), 'Markdown attachments after editing cell ' .. idx)
+    h.assert_true(vim.deep_equal(written[3].attachments, IMAGE), 'raw attachments after editing cell ' .. idx)
+    h.undo()
+    assert_saved(path, { 1, 2, 3, 4 }, 'undo of the edit in cell ' .. idx)
+  end
+
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  h.feedkeys('<M-j>')
+  assert_saved(path, { 2, 1, 3, 4 }, 'move')
+  h.undo()
+  assert_saved(path, { 1, 2, 3, 4 }, 'undo of the move')
+  h.redo()
+  assert_saved(path, { 2, 1, 3, 4 }, 'redo of the move')
+end)
+
+-- nbformat allows attachments on Markdown and raw cells only.
+h.run_test('code_cells_are_saved_without_attachments', function()
+  local path = open_cells(CELLS)
+  vim.cmd('NotebookMakeCode')
+  vim.cmd('write')
+  local cell = read_json(path).cells[1]
+  h.assert_eq(cell.cell_type, 'code')
+  h.assert_eq(cell.attachments, nil)
+
+  vim.cmd('NotebookMakeMarkdown')
+  assert_saved(path, { 1, 2, 3, 4 }, 'converted back')
+end)
+
+h.run_test('cut_and_paste_keeps_everything_but_the_id', function()
+  local path = open_cells(CELLS)
+  for idx, cell in ipairs(CELLS) do
+    vim.api.nvim_win_set_cursor(0, { h.get_all_cell_ranges()[idx].content_start + 1, 0 })
+    h.feedkeys(idx < #CELLS and 'ddP' or 'ddp')
+    assert_saved(path, { 1, 2, 3, 4 }, 'cut and paste of ' .. cell.id)
+  end
+
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  h.feedkeys('ddpp')
+  assert_saved(path, { 2, 1, 1, 3, 4 }, 'pasted twice')
+
+  local other = open_cells({ CELLS[4] })
+  h.feedkeys('p')
+  assert_saved(other, { 4, 1 }, 'pasted into another notebook')
+end)
+
+--------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------
 local success = h.summary()
