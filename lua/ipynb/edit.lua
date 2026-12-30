@@ -381,17 +381,40 @@ local function get_or_create_edit_buf(cell, lines)
   vim.b[buf].ipynb_edit_lang = lang
   set_edit_buffer_identity(buf, state and state.source_path, cell.id)
 
-  -- Setup BufWriteCmd to save the notebook when :w is used in edit buffer
+  -- Repeat a write command given in the edit buffer in the notebook buffer. Neovim then handles file
+  -- names as in notebook mode, and knows that the notebook was written and not changed by others.
   vim.api.nvim_create_autocmd('BufWriteCmd', {
     buffer = buf,
+    -- Without nested, the write below would skip the notebook's own BufWriteCmd and put the raw text
+    -- of the notebook buffer into the .ipynb file.
+    nested = true,
     callback = function(args)
       -- Use get_from_edit_buf since we're in the edit buffer, not facade
       local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
-      if current_state then
-        require('ipynb.io').save_notebook(current_state.facade_buf)
-        -- Clear modified flag on the edit buffer too
-        vim.bo[args.buf].modified = false
+      if not current_state then return end
+
+      -- Compare with bufname(), not the full path: :cd does not update the short name of this buffer.
+      local to_other_file = args.file ~= vim.fn.bufname(args.buf)
+      local name = vim.api.nvim_buf_get_name(args.buf)
+      local cmd = { cmd = 'write', bang = vim.v.cmdbang == 1 }
+      if to_other_file then
+        cmd.args = { vim.fn.fnameescape(args.file) }
+      elseif name ~= vim.b[args.buf].ipynb_edit_name then
+        -- :saveas (or :file) gave the new name to this buffer, but it belongs to the notebook.
+        -- Neovim has checked for an existing file after :saveas, but not after :file.
+        if not cmd.bang and not vim.o.writeany and vim.fn.filereadable(name) == 1 then
+          error('E13: File exists (add ! to override)')
+        end
+        vim.api.nvim_buf_set_name(args.buf, vim.b[args.buf].ipynb_edit_name)
+        cmd = { cmd = 'saveas', bang = true, args = { vim.fn.fnameescape(name) } }
       end
+      local ok, err
+      vim.api.nvim_buf_call(current_state.facade_buf, function() ok, err = pcall(vim.cmd, cmd) end)
+      -- Without the traces of the nested calls the message still fits on the screen
+      if not ok then error(err:gsub('\nstack traceback.*', ''), 0) end
+
+      -- Clear modified flag on the edit buffer too
+      if not to_other_file then vim.bo[args.buf].modified = false end
     end,
   })
 
