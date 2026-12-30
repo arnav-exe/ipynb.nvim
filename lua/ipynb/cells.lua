@@ -86,6 +86,23 @@ function M.get_cell_at_line(state, target_line)
   return nil, nil
 end
 
+---Get the cell that keys and commands act on: the one being edited in Cell mode,
+---and the one under the cursor in Notebook mode
+---@param state NotebookState
+---@return number|nil cell_idx, Cell|nil cell
+function M.get_current_cell(state)
+  local buf = vim.api.nvim_get_current_buf()
+  local edit = state.edit_state
+  if edit and buf == edit.buf then
+    return edit.cell_idx, state.cells[edit.cell_idx]
+  end
+  -- Lines of any other buffer say nothing about the notebook
+  if buf ~= state.facade_buf then
+    return nil, nil
+  end
+  return M.get_cell_at_line(state, vim.api.nvim_win_get_cursor(0)[1] - 1)
+end
+
 ---Get the full line range for a cell (0-indexed, inclusive)
 ---Includes start marker, content, and end marker
 ---@param state NotebookState

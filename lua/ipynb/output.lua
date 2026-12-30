@@ -514,8 +514,7 @@ function M.open_output_float(state, cell_idx)
 
   -- Get current cell if not specified
   if not cell_idx then
-    local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1
-    cell_idx = cells_mod.get_cell_at_line(state, cursor_line)
+    cell_idx = cells_mod.get_current_cell(state)
   end
 
   if not cell_idx then
