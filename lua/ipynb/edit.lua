@@ -88,14 +88,15 @@ install_changetracking_wrapper()
 local EDIT_ZINDEX = 40
 
 ---Match wrap-related display options so the overlay mirrors the facade.
+---Set here and below for the cell's buffer only ([0]), so that a file opened in this window does not get them.
 ---@param parent_win number
 ---@param win number
 local function sync_edit_window_display_options(parent_win, win)
-  vim.wo[win].wrap = vim.wo[parent_win].wrap
-  vim.wo[win].linebreak = vim.wo[parent_win].linebreak
-  vim.wo[win].breakindent = vim.wo[parent_win].breakindent
-  vim.wo[win].breakindentopt = vim.wo[parent_win].breakindentopt
-  vim.wo[win].showbreak = vim.wo[parent_win].showbreak
+  vim.wo[win][0].wrap = vim.wo[parent_win].wrap
+  vim.wo[win][0].linebreak = vim.wo[parent_win].linebreak
+  vim.wo[win][0].breakindent = vim.wo[parent_win].breakindent
+  vim.wo[win][0].breakindentopt = vim.wo[parent_win].breakindentopt
+  vim.wo[win][0].showbreak = vim.wo[parent_win].showbreak
 end
 
 ---@param parent_win number
@@ -103,14 +104,14 @@ end
 ---@param show_line_numbers boolean
 local function sync_edit_window_chrome(parent_win, win, show_line_numbers)
   if show_line_numbers then
-    vim.wo[win].number = vim.wo[parent_win].number
-    vim.wo[win].relativenumber = vim.wo[parent_win].relativenumber
-    vim.wo[win].numberwidth = vim.wo[parent_win].numberwidth
-    vim.wo[win].signcolumn = vim.wo[parent_win].signcolumn
+    vim.wo[win][0].number = vim.wo[parent_win].number
+    vim.wo[win][0].relativenumber = vim.wo[parent_win].relativenumber
+    vim.wo[win][0].numberwidth = vim.wo[parent_win].numberwidth
+    vim.wo[win][0].signcolumn = vim.wo[parent_win].signcolumn
   else
-    vim.wo[win].number = false
-    vim.wo[win].relativenumber = false
-    vim.wo[win].signcolumn = 'no'
+    vim.wo[win][0].number = false
+    vim.wo[win][0].relativenumber = false
+    vim.wo[win][0].signcolumn = 'no'
   end
 
   sync_edit_window_display_options(parent_win, win)
@@ -154,6 +155,23 @@ local function edit_window_group_name(edit_buf)
   return 'NotebookEditWindow_' .. edit_buf
 end
 
+---Another buffer was opened in the cell's window (`:edit`, a picker, go to definition). Leave Cell mode and show it
+---in the notebook's window instead.
+---@param state NotebookState
+local function move_buffer_to_parent(state)
+  local edit = state.edit_state --[[@as EditState]]
+  local buf = vim.api.nvim_win_get_buf(edit.win)
+  local cursor = vim.api.nvim_win_get_cursor(edit.win)
+  vim.fn.settagstack(edit.parent_win, vim.fn.gettagstack(edit.win)) -- <C-t> goes back from a definition
+  -- Do this while the float still shows the buffer, or 'bufhidden' could wipe it.
+  vim.api.nvim_win_call(edit.parent_win, function()
+    vim.cmd(('hide buffer %d'):format(buf))
+    vim.api.nvim_win_set_cursor(0, cursor)
+  end)
+  if vim.api.nvim_get_current_win() == edit.win then vim.api.nvim_set_current_win(edit.parent_win) end
+  M.close(state)
+end
+
 ---Realign the edit overlay to its parent window or close it if detached.
 ---@param state NotebookState
 ---@param reason? 'parent_cursor'|'output'
@@ -175,6 +193,11 @@ local function refresh_edit_window(state, reason)
 
   if not vim.api.nvim_win_is_valid(edit.parent_win) or vim.api.nvim_win_get_buf(edit.parent_win) ~= state.facade_buf then
     M.close(state)
+    return
+  end
+
+  if vim.api.nvim_win_get_buf(edit.win) ~= edit.buf then
+    move_buffer_to_parent(state)
     return
   end
 
@@ -313,6 +336,46 @@ local function find_reusable_edit_buf(source_path, cell_id)
   return nil
 end
 
+---Find the cell that an edit buffer belongs to, also when the cell is not being edited
+---@param buf number
+---@return NotebookState|nil state, number|nil cell_idx
+local function find_cell(buf)
+  local path, id = vim.b[buf].ipynb_edit_source_path, vim.b[buf].ipynb_edit_cell_id
+  for _, state in pairs(require('ipynb.state').notebooks) do
+    for idx, cell in ipairs(state.cells) do
+      if cell.edit_buf == buf or (cell.id == id and state.source_path == path) then return state, idx end
+    end
+  end
+end
+
+---Show the notebook in a window that has the buffer of a cell but is not the editor of that cell
+---@param win number
+---@param buf number
+local function replace_with_notebook(win, buf)
+  if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then return end
+  -- A preview of another plugin
+  if vim.api.nvim_win_get_config(win).relative ~= '' and win ~= vim.api.nvim_get_current_win() then return end
+  for _, state in pairs(require('ipynb.state').notebooks) do
+    if state.edit_state and state.edit_state.win == win then return end
+  end
+
+  local cursor = vim.api.nvim_win_get_cursor(win)
+  local state = find_cell(buf)
+  if state then M.close(state) end -- brings the notebook up to date if the cell is being edited
+  vim.api.nvim_win_call(win, function()
+    local mods = { hide = true, keepalt = true, keepjumps = true }
+    if state then
+      vim.cmd.buffer({ count = state.facade_buf, mods = mods })
+    elseif vim.b[buf].ipynb_edit_source_path then -- the cell was deleted, or its notebook closed
+      vim.cmd.edit({ args = { vim.fn.fnameescape(vim.b[buf].ipynb_edit_source_path) }, mods = mods })
+    end
+    local notebook, cell_idx = find_cell(buf)
+    if not cell_idx then return end
+    local first, last = require('ipynb.cells').get_content_range(notebook, cell_idx)
+    vim.api.nvim_win_set_cursor(0, { math.min(first + cursor[1], last + 1), cursor[2] })
+  end)
+end
+
 local function get_or_create_edit_buf(cell, lines)
   -- Reuse existing buffer if valid (preserves undo history)
   if cell.edit_buf and vim.api.nvim_buf_is_valid(cell.edit_buf) then
@@ -394,8 +457,11 @@ local function get_or_create_edit_buf(cell, lines)
     nested = true,
     callback = function(args)
       -- Use get_from_edit_buf since we're in the edit buffer, not facade
-      local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
-      if not current_state then return end
+      local current_state = require('ipynb.state').get_from_edit_buf(args.buf) or find_cell(args.buf)
+      if not current_state then
+        vim.notify('Nothing was saved: this cell is not in an open notebook', vim.log.levels.ERROR)
+        return
+      end
 
       -- In `:s/a/b/ | w` the change has not reached the notebook yet: TextChanged fires after the whole line
       M.sync_edit(current_state, vim.fn.mode():match('^[iR]') ~= nil)
@@ -445,6 +511,22 @@ local function get_or_create_edit_buf(cell, lines)
     callback = function(args)
       require('ipynb.lsp.util').detach_clients(args.buf)
     end,
+  })
+
+  -- Only its editor keeps this buffer in sync with the notebook. Every other window that gets it (from a split, the
+  -- jump list, a mark, `:buffer`, a quickfix entry) shows the notebook instead.
+  vim.api.nvim_create_autocmd({ 'BufEnter', 'WinEnter' }, {
+    buffer = buf,
+    callback = function()
+      local win = vim.api.nvim_get_current_win()
+      vim.schedule(function() replace_with_notebook(win, buf) end)
+    end,
+  })
+
+  -- `:edit` puts the buffer in the buffer list, where `:bnext` and tab lines find it.
+  vim.api.nvim_create_autocmd('BufAdd', {
+    buffer = buf,
+    callback = function() vim.bo[buf].buflisted = false end,
   })
 
   -- Enable undo in edit buffers for natural undo behavior while typing
@@ -504,9 +586,11 @@ function M.open(state, mode)
     geometry = edit_geometry(parent_win, content_start, content_end, config.float.show_line_numbers)
   end
   if not geometry then return end
+  vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, geometry)
   vim.wo[win].scrolloff = 0
   vim.wo[win].smoothscroll = vim.wo[parent_win].smoothscroll
+  vim.wo[win].winfixbuf = vim.wo[parent_win].winfixbuf
 
   -- Copy window settings from parent to match appearance
   sync_edit_window_chrome(parent_win, win, config.float.show_line_numbers)
@@ -803,7 +887,7 @@ function M.setup_window_sync(state)
     end,
   })
 
-  vim.api.nvim_create_autocmd({ 'WinResized', 'WinEnter' }, {
+  vim.api.nvim_create_autocmd({ 'WinResized', 'WinEnter', 'BufEnter' }, {
     group = group,
     callback = refresh_or_close,
   })
@@ -1184,6 +1268,7 @@ function M.discard(state)
   pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
   if vim.api.nvim_buf_is_valid(edit.buf) then
     vim.bo[edit.buf].modified = false
+    vim.bo[edit.buf].modifiable = false
   end
   if vim.api.nvim_win_is_valid(edit.win) then
     vim.api.nvim_win_close(edit.win, true)
@@ -1204,6 +1289,8 @@ function M.close(state)
   if facade_valid and vim.api.nvim_buf_is_valid(edit.buf) then
     sync_pending_edit(state, edit)
     vim.bo[edit.buf].modified = false
+    -- From here on nothing copies this buffer to the notebook, so nothing may be typed in it.
+    vim.bo[edit.buf].modifiable = false
   end
 
   -- Closing the float can itself fire WinEnter on the notebook.
