@@ -37,7 +37,7 @@ local function modified(state)
 end
 
 ---Open a notebook with a kernel whose messages the test sends itself.
----@return NotebookState state, string path, fun(cell_id: string, count: number|nil, output: string|table|nil) reply
+---@return NotebookState state, string path, fun(cell_id: string, count: number|nil, output: string|table|nil) reply, fun(msg: table) send
 local function open(cells)
   h.close_all_notebooks()
   local path = vim.fn.tempname() .. '.ipynb'
@@ -72,7 +72,7 @@ local function open(cells)
     if output then
       send({ type = 'output', cell_id = cell_id, output = output })
     end
-  end
+  end, send
 end
 
 local function goto_cell(state, idx)
@@ -238,6 +238,62 @@ h.run_test('output_while_editing_a_cell', function()
   h.assert_eq(state.cells[2].source, 'x = 1')
   h.assert_true(modified(state), 'The output is still unsaved')
   h.assert_true(h.is_in_edit_float(), 'The cell should stay open')
+end)
+
+-- After an error the kernel skips the queued cells: they get busy and idle, but no execute_input.
+h.run_test('skipped_cell_is_saved_as_not_run', function()
+  local state, path, reply, send = open({ code_cell('c1', '1 / 0'), code_cell('c2', 'print(1)', 7, '1\n') })
+  vim.cmd('NotebookExecuteAll')
+  reply('c1', 1, 'error')
+  vim.cmd('write')
+  for _, name in ipairs({ 'busy', 'idle' }) do
+    send({ type = 'status', state = name, cell_id = 'c2' })
+  end
+  h.assert_false(modified(state), 'The cell was already saved without its old results')
+  local cell = vim.json.decode(table.concat(vim.fn.readfile(path), '\n')).cells[2]
+  h.assert_eq(cell.execution_count, vim.NIL, 'nbformat requires the key')
+  h.assert_eq(#cell.outputs, 0)
+end)
+
+h.run_test('skipped_empty_cell_leaves_nothing_to_save', function()
+  local function skip(send)
+    send({ type = 'status', state = 'busy', cell_id = 'c2' })
+    send({ type = 'status', state = 'idle', cell_id = 'c2' })
+  end
+  local function reset(send)
+    send({ type = 'interrupted' })
+  end
+  for name, stop in pairs({ skip = skip, reset = reset }) do
+    local state, _, reply, send = open({ code_cell('c1', 'x = 1'), code_cell('c2', 'print(1)') })
+    run(state, 1)
+    reply('c1', 1)
+    vim.cmd('write')
+    run(state, 2)
+    h.assert_true(modified(state), name .. ': leaving should warn while the cell waits')
+    stop(send)
+    h.assert_eq(state.cells[2].execution_state, 'idle')
+    h.assert_false(modified(state), name .. ': the file has the same')
+
+    -- Nor may it bring the mark back later, or hide that something else is unsaved.
+    edit(state, 1, ' # new')
+    run(state, 2)
+    stop(send)
+    h.assert_true(modified(state), name .. ': the text is unsaved')
+    h.undo()
+    h.assert_false(modified(state), name .. ': undo restored the saved text')
+    run(state, 1)
+    run(state, 2)
+    reply('c1', 2)
+    stop(send)
+    h.assert_true(modified(state), name .. ': the count of the other cell is unsaved')
+
+    -- A cell that started has something to save, even if it was stopped before it printed.
+    vim.cmd('write')
+    run(state, 2)
+    reply('c2', 3)
+    stop(send)
+    h.assert_true(modified(state), name .. ': the count is unsaved')
+  end
 end)
 
 -- Loading a figure runs the event loop, so more output of the cell can arrive before it is drawn.
