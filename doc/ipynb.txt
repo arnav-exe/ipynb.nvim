@@ -617,7 +617,9 @@ Kernel won't start ~
 `input()` appears stuck ~
 
     The kernel is waiting for stdin input.
-    Enter text in the floating prompt and press <CR>.
+    Enter text in the floating prompt and press <CR>. An answer is one line:
+    pasted lines are joined with spaces, and a password prompt takes only the
+    first one.
     If you are typing something else when the cell asks, the prompt waits
     until you pause in Normal mode, and a line at the top right says that a
     cell is waiting.
