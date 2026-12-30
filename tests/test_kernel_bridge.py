@@ -176,6 +176,24 @@ def test_shutdown_while_the_same_thread_is_sending():
     assert not thread.is_alive(), "shutdown() waits for the lock its own thread holds"
 
 
+def test_large_stderr_is_read_and_only_its_end_kept():
+    """Far more than a pipe holds, from a kernel and from the one after a restart."""
+    bridge = new_bridge()
+    readers = []
+    for name in ("first", "second"):
+        code = f"import sys; sys.stderr.write('x' * 5_000_000 + 'end of the {name}')"
+
+        def launch(**streams):
+            subprocess.run([sys.executable, "-c", code], timeout=20, check=True, **streams)
+
+        bridge._launch_kernel(launch)
+        readers.append(bridge.stderr_thread)
+        bridge.stderr_thread.join(5)
+        assert bridge.kernel_stderr.endswith(f"end of the {name}".encode()), bridge.kernel_stderr[-50:]
+        assert len(bridge.kernel_stderr) <= 4000, f"{len(bridge.kernel_stderr)} bytes are kept"
+    assert not any(reader.is_alive() for reader in readers), "A reader should end with its kernel"
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -576,6 +594,7 @@ def run_all_tests():
         test_fast_output_finds_requesting_cell,
         test_messages_from_two_threads_do_not_share_a_line,
         test_shutdown_while_the_same_thread_is_sending,
+        test_large_stderr_is_read_and_only_its_end_kept,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

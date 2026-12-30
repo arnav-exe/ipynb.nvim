@@ -12,7 +12,6 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import queue
 import uuid
@@ -52,7 +51,8 @@ class KernelBridge:
         self.running = True
         self.shutting_down = False
         self.owns_kernel = False
-        self.kernel_stderr = None
+        self.kernel_stderr = bytearray()
+        self.stderr_thread: Optional[threading.Thread] = None
         self.output_queue = queue.Queue()
 
     def send_message(self, msg: Dict[str, Any]):
@@ -67,21 +67,33 @@ class KernelBridge:
 
         The kernel must not inherit our stdout, which carries the messages for
         Neovim, or our stderr, which Neovim shows as notifications. What cells
-        write there still arrives over IOPub. Stderr is kept in a file, to
-        explain a failed start. Not in a pipe: we would have to read it all the
-        time, and on a busy machine more output then came too late for its cell.
+        write there still arrives over IOPub. Only the end of stderr is kept, to
+        explain a failed start.
         """
-        self.kernel_stderr = tempfile.TemporaryFile()
-        launch(stdout=subprocess.DEVNULL, stderr=self.kernel_stderr)
+        read_fd, write_fd = os.pipe()
+        tail = self.kernel_stderr = bytearray()
+
+        # Reads until the kernel is gone: a full pipe would block it.
+        def reader():
+            with open(read_fd, "rb", buffering=0) as pipe:
+                for chunk in iter(lambda: pipe.read(65536), b""):
+                    tail.extend(chunk)
+                    del tail[:-4000]
+
+        self.stderr_thread = threading.Thread(target=reader, daemon=True)
+        self.stderr_thread.start()
+        try:
+            launch(stdout=subprocess.DEVNULL, stderr=write_fd)
+        finally:
+            os.close(write_fd)
 
     def _wait_for_launched_kernel(self):
         """Wait until the kernel answers. If it does not, say what it wrote to stderr."""
         try:
             self.kernel_client.wait_for_ready(timeout=30)
         except RuntimeError as e:
-            size = self.kernel_stderr.seek(0, os.SEEK_END)
-            self.kernel_stderr.seek(max(0, size - 4000))
-            lines = self.kernel_stderr.read().decode(errors="replace").strip().splitlines()
+            self.stderr_thread.join(timeout=1)  # ends when the kernel is dead
+            lines = self.kernel_stderr.decode(errors="replace").strip().splitlines()
             raise RuntimeError("\n".join([str(e), *lines[-10:]])) from e
 
     def start_kernel(self, kernel_name: str = "python3") -> bool:

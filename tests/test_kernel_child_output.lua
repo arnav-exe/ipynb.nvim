@@ -117,15 +117,15 @@ end)
 h.run_test('child_stderr_is_shown_under_the_cell_only', function()
   local state = open_and_start({
     'import subprocess\nsubprocess.run("for i in 1 2 3; do echo log $i >&2; done", shell=True); None',
-    -- More than a pipe holds: the kernel would stop here if its stderr were a pipe that nobody reads.
-    'subprocess.run("head -c 200000 /dev/zero | tr \'\\\\0\' x >&2", shell=True); None',
-    'print("last")',
+    -- Far more than a pipe holds: the kernel would stop here if nobody read its stderr.
+    'subprocess.run("seq 200000 >&2", shell=True); None',
+    'subprocess.run("echo after it >&2", shell=True); None',
   })
   wait_connected(state)
   local shown = run_all(state)
   h.assert_eq(shown[1], '1: log 1\nlog 2\nlog 3\n')
-  h.assert_eq(#shown[2], #'2: ' + 200000, 'A large output should arrive whole')
-  h.assert_eq(shown[3], '3: last\n')
+  h.assert_eq(#shown[2], #'2: ' + 1288895, 'A large output should arrive whole')
+  h.assert_eq(shown[3], '3: after it\n')
   h.assert_eq(find_message('stderr'), nil, 'Nothing should be notified, at the start or by a cell')
 end)
 
