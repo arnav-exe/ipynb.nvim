@@ -478,8 +478,7 @@ end
 ---@param state NotebookState
 function M.format_current_cell(state)
   local cells_mod = require('ipynb.cells')
-  local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1
-  local cell_idx, cell = cells_mod.get_cell_at_line(state, cursor_line)
+  local cell_idx, cell = cells_mod.get_current_cell(state)
 
   if not cell_idx or not cell then
     vim.notify('No cell at cursor', vim.log.levels.WARN)

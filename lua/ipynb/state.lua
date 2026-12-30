@@ -29,7 +29,7 @@ local M = {}
 ---@field top_border_extmark number|nil Top border underline extmark
 ---@field output_extmark number|nil Output virtual lines extmark
 ---@field edit_buf number|nil Persistent edit buffer for this cell
----@field _stream_state { output_index: number, cursor: number }|nil Transient stream cursor state
+---@field _stream_state { text: string, line_start: number, cursor: number }|nil Transient stream cursor state, and the text it belongs to
 ---@field _rendering boolean|nil Whether render_outputs is drawing this cell
 ---@field outputs_unsaved boolean|nil Outputs or execution count changed since the notebook was last saved
 
@@ -63,6 +63,7 @@ local M = {}
 ---@field metadata table Notebook-level metadata
 ---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
 ---@field images table|nil Image objects indexed by cell.id (string)
+---@field output_draws table<string, "drawn"|"waiting">|nil Cells whose output was just drawn, by cell.id, and whether newer output waits
 ---@field skip_sync boolean|nil Temporarily skip sync during undo/redo
 
 -- Store all notebook states, keyed by facade buffer
@@ -236,6 +237,7 @@ function M.remove(buf)
       folding_mod.clear_cache(buf)
     end
 
+    require('ipynb.lsp.util').detach_clients(buf)
     require('ipynb.lsp.shadow').remove(state)
     M.notebooks[buf] = nil
   end

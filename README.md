@@ -234,13 +234,13 @@ require("ipynb").setup({
     paste_cell_above = "P",        -- paste cell above
     move_cell_down = "<M-j>",      -- move cell down
     move_cell_up = "<M-k>",        -- move cell up
+    fold_toggle = "<leader>kf",    -- toggle cell fold
     -- Cell operations (both Notebook mode and Cell mode)
     add_cell_above = "<leader>ka", -- insert cell above
     add_cell_below = "<leader>kb", -- insert cell below
     make_markdown = "<leader>km",  -- convert to markdown cell
     make_code = "<leader>ky",      -- convert to code cell
     make_raw = "<leader>kr",       -- convert to raw cell
-    fold_toggle = "<leader>kf",    -- toggle cell fold
     -- Execution (both Notebook mode and Cell mode)
     execute_cell = "<C-CR>",            -- execute cell, stay
     execute_and_next = "<S-CR>",        -- execute cell, move to next
@@ -253,7 +253,7 @@ require("ipynb").setup({
     clear_output = "<leader>kc",     -- clear current cell output
     clear_all_outputs = "<leader>kC", -- clear all outputs
     -- Kernel (both Notebook mode and Cell mode)
-    interrupt_kernel = "<C-c>",      -- interrupt execution
+    interrupt_kernel = "<C-c>",      -- interrupt execution (in Insert mode, <C-c> only leaves it)
     kernel_interrupt = "<leader>ki", -- interrupt (menu)
     kernel_restart = "<leader>k0",   -- restart kernel
     kernel_start = "<leader>ks",     -- start kernel
@@ -397,6 +397,8 @@ Entries merge by client name and action kind. Set an existing kind to a differen
 | `:NotebookInspect` | Inspect variable at cursor | `variable_inspect` | `<leader>kh` |
 | `:NotebookInspectCell` | Show all cell variables | `cell_variables` | `<leader>kv` |
 | `:NotebookToggleAutoHover` | Toggle auto-hover | `toggle_auto_hover` | `<leader>kH` |
+
+In Cell mode, the commands act on the cell being edited. Those that insert, delete, move, cut, paste or fold cells, and `:NotebookExecuteAndNext`, `:NotebookFormatAll` and `:NotebookJumpToCell`, leave that cell first.
 
 Note: `vim.lsp.buf.format()` is wrapped to work with notebooks automatically.
 Disable with `format.enabled = false`.
