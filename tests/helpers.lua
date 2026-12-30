@@ -8,6 +8,14 @@ M.results = {
 	errors = {},
 }
 
+---Tell tests/run_all.lua how a test went, if it started this file
+---@param result { status: "pass"|"fail"|"retry"|"done", name: string?, error: string? }
+local function report(result)
+	if vim.env.IPYNB_TEST_RESULTS then
+		vim.fn.writefile({ vim.json.encode(result) }, vim.env.IPYNB_TEST_RESULTS, "a")
+	end
+end
+
 ---Run a single test with error handling
 ---@param name string Test name
 ---@param fn function Test function
@@ -16,6 +24,14 @@ function M.run_test(name, fn)
 	M.close_all_notebooks()
 
 	local ok, err = pcall(fn)
+	if not ok and vim.list_contains(vim.split(vim.env.IPYNB_TEST_RETRIES or "", ","), name) then
+		print("  RETRY: " .. name)
+		print("        " .. tostring(err))
+		report({ status = "retry", name = name, error = tostring(err) })
+		M.close_all_notebooks()
+		ok, err = pcall(fn)
+	end
+	report({ status = ok and "pass" or "fail", name = name, error = not ok and tostring(err) or nil })
 	if ok then
 		print("  PASS: " .. name)
 		M.results.passed = M.results.passed + 1
@@ -29,6 +45,7 @@ end
 
 ---Print final test summary
 function M.summary()
+	report({ status = "done" })
 	print("")
 	print(string.rep("=", 60))
 	print(string.format("Results: %d passed, %d failed", M.results.passed, M.results.failed))
@@ -295,47 +312,24 @@ function M.append_line_to_edit(line)
 	vim.wait(50)
 end
 
----Perform undo (works in both facade and edit float)
-function M.undo()
+---Press a key in the notebook or in the cell editor, whichever has the cursor
+---@param key string
+local function press(key)
 	local state = M.get_state()
-	if state and state.edit_state then
-		-- In edit float, use global undo
-		require("ipynb.edit").global_undo(state)
-	else
-		-- In facade, use regular undo
-		vim.bo[state.facade_buf].modifiable = true
-		vim.api.nvim_buf_call(state.facade_buf, function()
-			vim.cmd("silent! undo")
-		end)
-		vim.bo[state.facade_buf].modifiable = false
-
-		-- Sync state after undo
-		local cells_mod = require("ipynb.cells")
-		cells_mod.sync_cells_from_facade(state)
-		cells_mod.place_markers(state)
-		require("ipynb.lsp").refresh_shadow(state)
-	end
+	local buf = vim.api.nvim_get_current_buf()
+	assert(state and (buf == state.facade_buf or buf == M.get_edit_buf()), "The cursor should be in the notebook")
+	M.feedkeys(key)
 	vim.wait(50)
 end
 
----Perform redo (works in both facade and edit float)
-function M.redo()
-	local state = M.get_state()
-	if state and state.edit_state then
-		require("ipynb.edit").global_redo(state)
-	else
-		vim.bo[state.facade_buf].modifiable = true
-		vim.api.nvim_buf_call(state.facade_buf, function()
-			vim.cmd("silent! redo")
-		end)
-		vim.bo[state.facade_buf].modifiable = false
+---Undo with the plugin's own key (works in both facade and edit float)
+function M.undo()
+	press("u")
+end
 
-		local cells_mod = require("ipynb.cells")
-		cells_mod.sync_cells_from_facade(state)
-		cells_mod.place_markers(state)
-		require("ipynb.lsp").refresh_shadow(state)
-	end
-	vim.wait(50)
+---Redo with the plugin's own key (works in both facade and edit float)
+function M.redo()
+	press("<C-r>")
 end
 
 ---Get facade buffer

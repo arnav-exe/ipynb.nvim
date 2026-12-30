@@ -11,7 +11,9 @@ local check_script = table.concat({
   "  local ok_parser = pcall(vim.treesitter.language.inspect, 'ipynb')",
   "  return ok_parser",
   "end",
-  "local ok_parser = vim.wait(8000, parser_ready, 200)",
+  -- Usually well under a second, but the tree-sitter CLI flushes a file to disk, which can take long
+  -- when a lot has just been written, as on a new CI machine.
+  "local ok_parser = vim.wait(60000, parser_ready, 200)",
   "print('IPYNB_AUTOINSTALL_OK=' .. tostring(ok_parser))",
   "if not ok_parser then vim.cmd('cquit') end",
   "vim.cmd('qa!')",
@@ -22,11 +24,21 @@ vim.fn.mkdir(tmp_dir, 'p')
 local check_path = tmp_dir .. '/check_autoinstall.lua'
 vim.fn.writefile(vim.split(check_script, '\n'), check_path)
 
+-- Neither this copy of the plugin nor the new data directory has a compiled parser, so the nested
+-- Neovim cannot find one left behind by an earlier run.
+local plugin_copy = tmp_dir .. '/plugin'
+vim.fn.mkdir(plugin_copy .. '/tests', 'p')
+vim.fn.system({ 'cp', '-R', plugin_dir .. '/lua', plugin_dir .. '/tree-sitter-ipynb', plugin_copy })
+vim.fn.system({ 'cp', plugin_dir .. '/tests/minimal_init.lua', plugin_copy .. '/tests' })
+local appname = vim.env.NVIM_APPNAME or 'nvim'
+vim.fn.mkdir(tmp_dir .. '/data/' .. appname .. '/site', 'p') -- Neovim ignores it if created after startup
+vim.uv.fs_symlink(vim.fn.stdpath('data') .. '/lazy', tmp_dir .. '/data/' .. appname .. '/lazy')
+
 local cmd = {
-  'nvim',
+  vim.v.progpath,
   '--headless',
   '-u',
-  plugin_dir .. '/tests/minimal_init.lua',
+  plugin_copy .. '/tests/minimal_init.lua',
   '-l',
   check_path,
 }
@@ -34,6 +46,7 @@ local cmd = {
 local result = vim.system(cmd, {
   env = {
     IPYNB_TEST_SKIP_PARSER_SO = '1',
+    XDG_DATA_HOME = tmp_dir .. '/data',
   },
   text = true,
 }):wait()

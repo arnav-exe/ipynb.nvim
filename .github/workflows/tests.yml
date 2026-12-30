@@ -1,0 +1,48 @@
+name: tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests: # the name of the required check: do not rename
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.12.3
+          enable-cache: false
+
+      - name: Install Neovim 0.11.6 and the tree-sitter CLI
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o nvim.tar.gz https://github.com/neovim/neovim/releases/download/v0.11.6/nvim-linux-x86_64.tar.gz
+          curl -fsSL --retry 5 -o tree-sitter.gz https://github.com/tree-sitter/tree-sitter/releases/download/v0.26.12/tree-sitter-linux-x64.gz
+          sha256sum --check <<'SUMS'
+          2fc90b962327f73a78afbfb8203fd19db8db9cdf4ee5e2bef84704339add89cc  nvim.tar.gz
+          d00ac0daefc4bf8c4b57842a5c0509927232faad1d83157b64fbad4e2e8d9a8b  tree-sitter.gz
+          SUMS
+          tar -xzf nvim.tar.gz
+          gunzip tree-sitter.gz
+          install -D -t bin tree-sitter
+          echo "$PWD/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+
+      # Compiling gopls takes longer than all other preparation together.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/.nvim-test/gopls-*
+          key: gopls-${{ runner.os }}-${{ hashFiles('tests/run_all.lua') }}
+
+      - name: Run the tests
+        run: ./tests/run_all.sh

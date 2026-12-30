@@ -29,12 +29,12 @@ class KernelBridgeTest:
     def start(self):
         """Start the kernel bridge process."""
         self.proc = subprocess.Popen(
-            ["uv", "run", "python", BRIDGE_PATH],
+            [sys.executable, BRIDGE_PATH],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            # Unbuffered: select() does not see a line that is already in Python's buffer.
+            bufsize=0,
             cwd=PLUGIN_DIR,
         )
 
@@ -50,7 +50,7 @@ class KernelBridgeTest:
 
     def send(self, cmd: dict):
         """Send a command to the bridge."""
-        self.proc.stdin.write(json.dumps(cmd) + "\n")
+        self.proc.stdin.write((json.dumps(cmd) + "\n").encode())
         self.proc.stdin.flush()
 
     def read_message(self, timeout: float = 5.0) -> dict | None:
@@ -505,6 +505,27 @@ def test_restart():
         bridge.stop()
 
 
+def report(**result):
+    """Tell tests/run_all.lua how a test went, if it started this file."""
+    if path := os.environ.get("IPYNB_TEST_RESULTS"):
+        with open(path, "a") as results:
+            results.write(json.dumps(result) + "\n")
+
+
+def run_test(test) -> str | None:
+    """Run one test and return its error, if any."""
+    print(f"\n--- {test.__name__} ---")
+    try:
+        test()
+        return None
+    except AssertionError as e:
+        print(f"FAIL: {e}")
+        return str(e)
+    except Exception as e:
+        print(f"ERROR: {e}")
+        return repr(e)
+
+
 def run_all_tests():
     """Run all tests."""
     tests = [
@@ -528,18 +549,22 @@ def run_all_tests():
     passed = 0
     failed = 0
 
+    retries = os.environ.get("IPYNB_TEST_RETRIES", "").split(",")
+
     for test in tests:
-        print(f"\n--- {test.__name__} ---")
-        try:
-            test()
+        name = test.__name__
+        error = run_test(test)
+        if error is not None and name in retries:
+            report(status="retry", name=name, error=error)
+            error = run_test(test)
+        if error is None:
+            report(status="pass", name=name)
             passed += 1
-        except AssertionError as e:
-            print(f"FAIL: {e}")
-            failed += 1
-        except Exception as e:
-            print(f"ERROR: {e}")
+        else:
+            report(status="fail", name=name, error=error)
             failed += 1
 
+    report(status="done")
     print("\n" + "=" * 60)
     print(f"Results: {passed} passed, {failed} failed")
     print("=" * 60)

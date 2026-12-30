@@ -28,18 +28,19 @@ Thanks for your interest in contributing!
 
 ## Running Tests
 
-From the repo root:
+From the repo root, on Linux or macOS:
 
 ```sh
-./tests/run_all.sh
+./tests/run_all.sh                      # everything, about half a minute
+./tests/run_all.sh tests/test_undo.lua  # one file
 ```
 
-Notes:
+This is also the check that every pull request has to pass (on Neovim 0.11.6). Notes:
 
-- The test runner bootstraps a minimal Neovim + plugins into a temp XDG dir.
-- It will create a small Python venv for LSP tests (basedpyright + ruff) if available.
-- Set `IPYNB_TEST_SKIP_BOOTSTRAP=1` to skip lazy.nvim bootstrapping.
-- Set `IPYNB_TEST_SKIP_LSP_BOOTSTRAP=1` to skip Python venv/LSP setup.
+- You need `nvim`, a C compiler (`cc`), `curl`, `tar`, `pgrep`, `go`, [`uv`](https://docs.astral.sh/uv/) and the [`tree-sitter` CLI](https://github.com/tree-sitter/tree-sitter/releases) 0.26.1 or later.
+- The runner builds the parser and installs everything else in fixed versions into `tests/.nvim-test`. Your own Neovim setup is not used or changed. Full logs are in `tests/.nvim-test/logs`.
+- Any failed or skipped test fails the run, except those listed in `tests/known_failures.lua`. If your change makes a listed test pass, or removes it, delete its entry.
+- New `tests/test_*.lua` and `tests/test_*.py` files are picked up automatically. Use `run_test` and `summary` from `tests/helpers.lua`, and call a file that starts real kernels `test_kernel_*`. Those run one at a time on the whole machine, and are stopped after 90 seconds.
 
 ## Change Guidelines
 

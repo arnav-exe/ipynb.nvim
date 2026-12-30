@@ -70,7 +70,7 @@ end
 -- Helper: Check if LSP is available
 local function lsp_available()
   h.open_notebook('lsp_test.ipynb')
-  local has_lsp = wait_for_lsp(5000)
+  local has_lsp = wait_for_lsp(30000)
   h.close_all_notebooks()
   return has_lsp
 end
@@ -788,7 +788,8 @@ h.run_test('notebook_action_allowlist_checks_provider_kind_and_input_granularity
 
     configure('whole_notebook')
     vim.lsp.buf.code_action({ context = { only = { kind } }, apply = true })
-    h.assert_true(vim.wait(5000, function() return state.cells[2].source == 'print(sys.version)' end))
+    h.assert_true(vim.wait(5000, function() return state.cells[2].source == 'print(sys.version)' end),
+      'whole_notebook Fix All should change cell 2')
     h.assert_eq(state.cells[1].source, nb.cells[1].source, 'Whole-notebook analysis sees the later use of sys')
     h.assert_false(vim.bo[state.shadow_buf].modified)
     require('ipynb.edit').global_undo(state)
@@ -893,7 +894,9 @@ h.run_test('workspace_edits_reject_shadow_before_editing_other_files', function(
   local shadow_uri = vim.uri_from_fname(state.shadow_path)
   local edits = { { range = { start = { line = 0, character = 0 }, ['end'] = { line = 0, character = 8 } },
     newText = 'changed' } }
-  local external_edit = { textDocument = { uri = uri, version = vim.NIL }, edits = edits }
+  -- A null version, as Neovim hands it over: 0.11 decodes it to nil, and cannot handle vim.NIL here.
+  local version = vim.fn.has('nvim-0.12') == 1 and vim.NIL or nil
+  local external_edit = { textDocument = { uri = uri, version = version }, edits = edits }
   for _, workspace_edit in ipairs({
     { changes = { [shadow_uri] = edits, [uri] = edits } },
     { documentChanges = { external_edit, { textDocument = { uri = shadow_uri }, edits = edits } } },
