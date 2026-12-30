@@ -158,6 +158,13 @@ function M.create_shadow(state)
   -- If a buffer with this name already exists (e.g., reopening notebook),
   -- wipe it to avoid E95 "Buffer with this name already exists".
   local existing = vim.fn.bufnr(shadow_path)
+  -- Unless another notebook uses it: one that was opened with this name and then saved with :saveas.
+  local base, number = shadow_path:sub(1, -#ext - 1), 1
+  while require('ipynb.state').get_by_shadow(existing) do
+    number = number + 1
+    shadow_path = base .. '_' .. number .. ext
+    existing = vim.fn.bufnr(shadow_path)
+  end
   if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
     pcall(vim.api.nvim_buf_delete, existing, { force = true })
   end
