@@ -99,6 +99,17 @@ function M.create(state, buf)
     end,
   })
 
+  -- Scheduled, to not slow down opening, and because a notebook can be entered only for a moment.
+  vim.api.nvim_create_autocmd('BufEnter', {
+    buffer = buf,
+    callback = vim.schedule_wrap(function()
+      local current = require('ipynb.state').get(buf)
+      if current then
+        require('ipynb.kernel').auto_connect(current)
+      end
+    end),
+  })
+
   -- Insert mode belongs to the whole editor: a click, or a cell that closes while being typed in, brings it along to the
   -- notebook, and InsertEnter does not fire then. Scheduled, because :stopinsert has no effect during InsertEnter, and
   -- because a preview can also show the notebook while the user is typing elsewhere.

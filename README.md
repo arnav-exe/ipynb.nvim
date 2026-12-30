@@ -95,6 +95,8 @@ The plugin compiles its treesitter parser with `cc` when you open the first note
 ### 3. Start a kernel
 
 - Start a Jupyter kernel with `:NotebookKernelStart` (default keymap: `<leader>ks`)
+- Or let it [start by itself](#start-the-kernel-automatically) when you open a notebook
+- Cells that you execute while the kernel is starting run when it is ready
 
 ### 4. Execute a cell
 
@@ -182,6 +184,20 @@ require("ipynb").setup({
   },
 })
 ```
+
+### Start the kernel automatically
+
+```lua
+require("ipynb").setup({
+  kernel = {
+    auto_connect = true,
+  },
+})
+```
+
+The kernel then starts when you first go to a notebook. Notebooks that are only loaded in the background get none, and headless Neovim starts none. After `:NotebookKernelShutdown` it stays off until you start it or open the notebook again.
+
+This is off by default, because the plugin runs the Python of a virtual environment in the notebook's folder or a folder above it. If you open a notebook from a downloaded project, that can be a program that came with the project.
 
 ## 🗂️ Multi-Language Support
 
@@ -294,7 +310,7 @@ require("ipynb").setup({
     show_on_edit = true,   -- Show hints in Cell mode
   },
   kernel = {
-    auto_connect = false,  -- Auto-connect to kernel on notebook open
+    auto_connect = false,  -- Start the kernel when a notebook is opened
     show_status = true,    -- Show kernel status in statusline
     python_path = nil,     -- Custom Python path (otherwise auto-discovered)
   },

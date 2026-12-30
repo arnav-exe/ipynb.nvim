@@ -7,6 +7,7 @@ local M = {}
 ---@field job_id number|nil Job handle for Python bridge
 ---@field connected boolean Whether kernel is connected
 ---@field starting boolean Whether a start was requested and has not succeeded or failed yet
+---@field automatic boolean|nil Whether that start came from kernel.auto_connect, so that nobody waits for its messages
 ---@field waiting_cells {cell_id: string, source: string}[] Cells that were run during the start, as they were then
 ---@field python_path string|nil Python that runs the bridge
 ---@field kernel_id string|nil Kernel ID
@@ -268,6 +269,12 @@ local function start_failed(state, text)
   if waiting > 0 then
     text = (waiting == 1 and "Cell not run. " or waiting .. " cells not run. ") .. text
   end
+  -- Nobody asked for an automatic start, so it must not stop Neovim at a hit-enter prompt.
+  if state.kernel.automatic and (text:find("\n") or vim.fn.strdisplaywidth(text) > vim.v.echospace) then
+    local more = "… See :NotebookKernelStart"
+    local width = math.max(vim.v.echospace - vim.fn.strdisplaywidth(more), 0)
+    text = vim.fn.printf("%.*S", width, text:match("^[^\n]*")) .. more
+  end
   vim.schedule(function()
     vim.notify(text, vim.log.levels.ERROR)
   end)
@@ -373,7 +380,7 @@ local function handle_message(state, msg)
     msg.duration_ms = nil
   end
 
-  if msg_type == "ready" then
+  if msg_type == "ready" and not kernel.automatic then
     vim.schedule(function()
       vim.notify("Kernel bridge ready", vim.log.levels.INFO)
     end)
@@ -620,7 +627,10 @@ function M.start_bridge(state, python_path)
     return false
   end
 
-  vim.notify("Using Python: " .. python .. " (" .. source .. ")", vim.log.levels.INFO)
+  local automatic = state.kernel.automatic
+  if not automatic then
+    vim.notify("Using Python: " .. python .. " (" .. source .. ")", vim.log.levels.INFO)
+  end
 
   local cmd = { python, bridge_path }
 
@@ -646,6 +656,9 @@ function M.start_bridge(state, python_path)
       end
     end,
     on_stderr = function(_, data, _)
+      if automatic and state.kernel.starting then
+        return -- One message is enough if this start fails
+      end
       for _, line in ipairs(data) do
         if line and line ~= "" then
           vim.schedule(function()
@@ -750,11 +763,15 @@ function M.set_kernel_name(state, kernel_name, spec)
   require('ipynb.visuals').render_all(state)
 
   vim.notify('Kernel set to: ' .. kernel_name .. ' (language: ' .. lang .. ')', vim.log.levels.INFO)
+
+  -- It waited for the kernel of a new notebook
+  state.choosing_kernel = nil
+  M.auto_connect(state)
 end
 
 ---Connect to a Jupyter kernel
 ---@param state NotebookState
----@param opts table|nil Options: connection_file, python_path
+---@param opts table|nil Options: connection_file, python_path, automatic
 ---@return boolean success
 function M.connect(state, opts)
   opts = opts or {}
@@ -769,6 +786,8 @@ function M.connect(state, opts)
     return true
   end
 
+  state.kernel = state.kernel or create_kernel_state()
+  state.kernel.automatic = opts.automatic
   if not M.start_bridge(state, opts.python_path) then
     return false
   end
@@ -798,6 +817,25 @@ function M.connect(state, opts)
   return true
 end
 
+---Start the kernel of a notebook that the user has gone to, if kernel.auto_connect is on.
+---Only once: after that the notebook has a kernel state, also if the start failed or the
+---kernel was shut down.
+---@param state NotebookState
+function M.auto_connect(state)
+  local buf = vim.api.nvim_get_current_buf()
+  if
+    not require("ipynb.config").get().kernel.auto_connect
+    or state.kernel
+    or state.choosing_kernel
+    -- Something only passed through the notebook, like :bufdo or a session
+    or (buf ~= state.facade_buf and not (state.edit_state and state.edit_state.buf == buf))
+    or #vim.api.nvim_list_uis() == 0 -- a script
+  then
+    return
+  end
+  M.connect(state, { automatic = true })
+end
+
 ---Disconnect from kernel
 ---@param state NotebookState
 function M.disconnect(state)
@@ -811,6 +849,7 @@ end
 ---@param cell_idx number
 ---@return boolean success
 function M.execute(state, cell_idx)
+  M.auto_connect(state) -- if the cell is run right after opening the notebook
   if not state.kernel or not (state.kernel.connected or state.kernel.starting) then
     vim.notify("No kernel connected. Use :NotebookKernelStart", vim.log.levels.WARN)
     return false
