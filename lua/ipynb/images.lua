@@ -346,6 +346,102 @@ function M.get_image_data(output)
 	return false, nil, nil, false
 end
 
+-- Padding constants for image sizing
+local WIDTH_PADDING = 2 -- horizontal margin to avoid overflow
+local HEIGHT_PADDING = 1 -- vertical margin to guarantee cursor landing with image fully visible
+
+-- Windows with less room than this are too small to show a figure
+local MIN_COLUMNS, MIN_ROWS = 10, 5
+
+---Get the largest size an image may have. All windows of a notebook show the same rows, so it has
+---to fit the smallest one. Windows that were squeezed, e.g. by <C-w>_ in another one, don't count.
+---@param state NotebookState
+---@return number columns
+---@return number rows
+local function get_max_size(state)
+	local columns, rows, usable
+	local on_screen = vim.fn.bufwinid(state.facade_buf) ~= -1
+	for _, win in ipairs(on_screen and vim.api.nvim_tabpage_list_wins(0) or vim.api.nvim_list_wins()) do
+		-- Not the edit float, whose size is not stable
+		if vim.api.nvim_win_get_buf(win) == state.facade_buf then
+			local wininfo = vim.fn.getwininfo(win)[1]
+			local win_columns = vim.api.nvim_win_get_width(win) - (wininfo and wininfo.textoff or 0) - WIDTH_PADDING
+			local win_rows = vim.api.nvim_win_get_height(win) - vim.wo[win].scrolloff - HEIGHT_PADDING
+			local win_usable = win_columns >= MIN_COLUMNS and win_rows >= MIN_ROWS
+			if usable and win_usable then
+				columns, rows = math.min(columns, win_columns), math.min(rows, win_rows)
+			elseif win_usable or not columns then
+				columns, rows, usable = win_columns, win_rows, win_usable
+			end
+		end
+	end
+	-- Fallback to terminal size if no window shows the notebook
+	columns = columns or (vim.o.columns - WIDTH_PADDING)
+	rows = rows or (vim.o.lines - HEIGHT_PADDING)
+
+	local img_config = require("ipynb.config").get().images or {}
+	return math.min(columns, img_config.max_width or columns), img_config.max_height or rows
+end
+
+---Scale an image down to a maximum size, if it is larger
+---@param img snacks.Image
+---@param text_width number
+---@param max_img_height number
+---@return number width Width in terminal cells
+---@return number height Height in terminal cells
+local function fit_image(img, text_width, max_img_height)
+	local native_width_cells, native_height_cells = pixels_to_cells(img.info.size.width, img.info.size.height)
+
+	-- Calculate scaled dimensions
+	local img_width = native_width_cells or text_width
+	local img_height = native_height_cells or max_img_height
+
+	if native_width_cells and native_height_cells and native_width_cells > text_width then
+		local scale = text_width / native_width_cells
+		img_width = text_width
+		img_height = math.floor(native_height_cells * scale + 0.5)
+	end
+
+	if img_height > max_img_height then
+		local scale = max_img_height / img_height
+		img_height = max_img_height
+		img_width = math.floor(img_width * scale + 0.5)
+	end
+
+	return math.max(1, img_width), math.max(1, img_height)
+end
+
+---Place an image in the terminal, or resize it if it was placed before
+---@param entry table Item of state.images
+---@param width number Width in terminal cells
+---@param height number Height in terminal cells
+---@return table[] virt_line_entries
+---@return string hl_group
+local function place_image(entry, width, height)
+	entry.width, entry.height = width, height
+
+	-- Send placement command to terminal
+	require("snacks").image.terminal.request({
+		a = "p",
+		U = 1,
+		i = entry.img.id,
+		p = entry.placement_id,
+		C = 1,
+		c = width,
+		r = height,
+	})
+
+	-- Generate placeholder grid lines
+	local placeholder_lines, hl_group = generate_placeholder_grid(entry.img.id, entry.placement_id, width, height)
+
+	-- Convert to virt_lines format
+	local virt_line_entries = {}
+	for _, line in ipairs(placeholder_lines) do
+		table.insert(virt_line_entries, { { line, hl_group } })
+	end
+	return virt_line_entries, hl_group
+end
+
 ---Generate virt_lines entries for an image output
 ---@param state NotebookState
 ---@param cell table Cell object
@@ -387,92 +483,39 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 	local data_hash = vim.fn.sha256(image_data)
 	local img, path = load_image(Snacks, cache_dir .. "/" .. data_hash, ext, file_content)
 	if not img then return nil, 0 end
-	local native_width_px, native_height_px = img.info.size.width, img.info.size.height
-	local native_width_cells, native_height_cells = pixels_to_cells(native_width_px, native_height_px)
 
-	-- Get config for size limits
-	local config = require("ipynb.config").get()
-	local img_config = config.images or {}
-
-	-- Padding constants for image sizing
-	local width_padding = 2 -- horizontal margin to avoid overflow
-	local height_padding = 1 -- vertical margin to guarantee cursor landing with image fully visible
-
-	-- Find facade window to get stable dimensions (avoids resize when undo triggered from edit float)
-	local facade_win = nil
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		if vim.api.nvim_win_get_buf(win) == state.facade_buf then
-			facade_win = win
-			break
-		end
-	end
-
-	local text_width, max_img_height
-	if facade_win then
-		local wininfo = vim.fn.getwininfo(facade_win)[1]
-		text_width = vim.api.nvim_win_get_width(facade_win) - (wininfo and wininfo.textoff or 0) - width_padding
-		max_img_height = img_config.max_height
-			or (vim.api.nvim_win_get_height(facade_win) - vim.wo[facade_win].scrolloff - height_padding)
-	else
-		-- Fallback to terminal size if facade window not found
-		text_width = vim.o.columns - width_padding
-		max_img_height = img_config.max_height or (vim.o.lines - height_padding)
-	end
-
-	text_width = math.min(text_width, img_config.max_width or text_width)
-
-	-- Calculate scaled dimensions
-	local img_width = native_width_cells or text_width
-	local img_height = native_height_cells or max_img_height
-
-	if native_width_cells and native_height_cells and native_width_cells > text_width then
-		local scale = text_width / native_width_cells
-		img_width = text_width
-		img_height = math.floor(native_height_cells * scale + 0.5)
-	end
-
-	if img_height > max_img_height then
-		local scale = max_img_height / img_height
-		img_height = max_img_height
-		img_width = math.floor(img_width * scale + 0.5)
-	end
-
-	img_width = math.max(1, img_width)
-	img_height = math.max(1, img_height)
-
-	-- Generate unique placement ID
-	local placement_id = next_placement_id()
-
-	-- Send placement command to terminal
-	Snacks.image.terminal.request({
-		a = "p",
-		U = 1,
-		i = img.id,
-		p = placement_id,
-		C = 1,
-		c = img_width,
-		r = img_height,
-	})
-
-	-- Generate placeholder grid lines
-	local placeholder_lines, hl_group = generate_placeholder_grid(img.id, placement_id, img_width, img_height)
-
-	-- Convert to virt_lines format
-	local virt_line_entries = {}
-	for _, line in ipairs(placeholder_lines) do
-		table.insert(virt_line_entries, { { line, hl_group } })
-	end
+	local entry = { img = img, placement_id = next_placement_id(), path = path }
+	local virt_line_entries = place_image(entry, fit_image(img, get_max_size(state)))
 
 	-- Track for cleanup
 	state.images = state.images or {}
 	state.images[cell_id] = state.images[cell_id] or {}
-	table.insert(state.images[cell_id], {
-		img = img,
-		placement_id = placement_id,
-		path = path,
-	})
+	table.insert(state.images[cell_id], entry)
 
-	return virt_line_entries, img_height
+	return virt_line_entries, entry.height
+end
+
+---Fit a cell's images to the windows again. They stay loaded and keep their ids.
+---@param state NotebookState
+---@param cell_id string Unique cell ID
+---@return table<string, table[]> resized New virt_line entries of each image whose size changed, by highlight group
+function M.refit_images(state, cell_id)
+	local resized = {}
+	local columns, rows = get_max_size(state)
+	for _, entry in ipairs(state.images[cell_id] or {}) do
+		-- There was no ColorScheme event if an autocommand changed the color scheme
+		set_highlight(entry.img.id, entry.placement_id)
+		local width, height = fit_image(entry.img, columns, rows)
+		-- Images that are a little too wide are still whole, thanks to the padding. Keep them, because
+		-- the text gets narrower right after a notebook was opened, when the sign column appears.
+		local fits = entry.height <= math.max(1, rows) and math.abs(width - entry.width) <= WIDTH_PADDING
+			and math.abs(height - entry.height) <= 1
+		if not fits and not output_window_open() then
+			local virt_line_entries, hl_group = place_image(entry, width, height)
+			resized[hl_group] = virt_line_entries
+		end
+	end
+	return resized
 end
 
 ---Clear images for a cell

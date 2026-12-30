@@ -150,6 +150,110 @@ h.run_test('max_width_limits_the_width_of_figures', function()
   assert(ok, err)
 end)
 
+---Press keys that change the windows, and wait until the figures have been fitted
+local function change_windows(keys)
+  h.feedkeys(keys)
+  -- Neovim fires this before it waits for the next key, which it never does in a test
+  vim.api.nvim_exec_autocmds('WinResized', {})
+  vim.wait(150)
+end
+
+h.run_test('figures_follow_the_size_of_the_windows', function()
+  h.assert_eq(vim.o.columns .. 'x' .. vim.o.lines, '80x24')
+  local state = open_with_outputs({
+    { text('A'), figure(100, 20), text('B'), figure(10, 5), text('C') },
+    { figure(60, 22) },
+  })
+  local ids_before = ids(state)
+  vim.wait(150)
+  h.assert_eq(drawn(state), 'A/78x16/B/10x5/C, 57x21')
+  h.assert_eq(#requests, 0, 'Opening a notebook should not draw the figures twice')
+
+  for _, case in ipairs({
+    { ':vsplit<CR>', 'A/35x7/B/10x5/C, 35x13', 'It should fit a window of 39 columns' },
+    { '20<C-w><lt>', 'A/16x3/B/10x5/C, 16x6', 'It should fit the narrower window' },
+    { '<C-w>|', 'A/74x15/B/10x5/C, 57x21', 'A window with no room for a figure should not count' },
+    { ':only<CR>', 'A/74x15/B/10x5/C, 57x21', 'Two columns more should not matter' },
+    { ':split<CR>', 'A/46x9/B/10x5/C, 25x9', 'It should fit the lower window' },
+    { '<C-w>c', 'A/76x15/B/10x5/C, 57x21', 'It should grow again' },
+    { ':tab split<CR>', 'A/76x15/B/10x5/C, 55x20', 'The tab line takes one row' },
+  }) do
+    change_windows(case[1])
+    h.assert_eq(drawn(state), case[2], case[3] .. ' after ' .. case[1])
+  end
+  h.assert_eq(ids(state), ids_before, 'The figures should keep their ids')
+  h.assert_eq(loads, 0, 'The images should not be loaded again')
+end)
+
+h.run_test('figures_are_fitted_once_after_a_window_edge_was_dragged', function()
+  local state = open_with_outputs({ { figure(100, 20) }, { figure(10, 5) } })
+  change_windows(':vsplit | enew<CR><C-w>p')
+  requests = {}
+  for _ = 1, 10 do
+    h.feedkeys('2<C-w><lt>')
+    vim.api.nvim_exec_autocmds('WinResized', {})
+  end
+  h.assert_eq(#requests, 0, 'Nothing should be sent while the edge is moving')
+  vim.wait(150)
+  h.assert_eq(drawn(state), '15x3, 10x5')
+  h.assert_eq(#requests, 1, 'Only the wide figure has to change')
+  local request = requests[1]
+  h.assert_eq(
+    ('%s i=%d p=%d %dx%d'):format(request.a, request.i, request.p, request.c, request.r),
+    ('p i=2000 p=%d 15x3'):format(state.images['cell-1'][1].placement_id)
+  )
+end)
+
+h.run_test('figures_fit_the_window_that_a_hidden_notebook_is_shown_in', function()
+  local state = open_with_outputs({ { figure(100, 20) } })
+  change_windows(':vsplit | enew<CR>')
+  h.assert_eq(drawn(state), '35x7')
+  change_windows(':only<CR>')
+  h.assert_eq(drawn(state), '35x7', 'The notebook is not on screen')
+  h.feedkeys(':buffer ' .. state.facade_buf .. '<CR>')
+  vim.wait(150)
+  h.assert_eq(drawn(state), '76x15')
+end)
+
+h.run_test('figures_wait_until_the_output_window_is_closed', function()
+  local state = open_with_outputs({ { figure(100, 20) } })
+  change_windows(':vsplit | enew<CR>')
+  local other = vim.api.nvim_get_current_win()
+  h.feedkeys('<C-w>p\\ko')
+  h.assert_eq(vim.bo.filetype, 'notebook_output')
+  vim.api.nvim_win_close(other, true)
+  change_windows('')
+  h.assert_eq(drawn(state), '35x7', 'The output window shows the figure at this size')
+  change_windows('q')
+  h.assert_eq(drawn(state), '76x15')
+end)
+
+h.run_test('the_cell_editor_moves_with_the_figures_above_it', function()
+  local state = open_with_outputs({ { figure(60, 10) }, { text('B') } })
+  change_windows(':vsplit | enew<CR>')
+  local other = vim.api.nvim_get_current_win()
+  h.feedkeys('<C-w>pG<CR>')
+  local editor = state.edit_state.win
+  local row = vim.api.nvim_win_get_config(editor).row
+  h.assert_eq(drawn(state), '35x6, B')
+  vim.api.nvim_win_close(other, true)
+  change_windows('')
+  h.assert_eq(drawn(state), '60x10, B')
+  h.assert_eq(vim.api.nvim_win_get_config(editor).row, row + 4)
+end)
+
+h.run_test('figures_get_their_ids_back_when_an_autocommand_changed_the_color_scheme', function()
+  local state = open_with_outputs({ { figure(20, 5) } })
+  local before = ids(state)
+  -- Neovim fires no ColorScheme event here, because the autocommand is not `nested`
+  vim.api.nvim_create_autocmd('CursorMoved', { once = true, command = 'colorscheme habamax' })
+  vim.cmd('doautocmd CursorMoved')
+  h.assert_true(ids(state) ~= before)
+  h.feedkeys(':split<CR>')
+  vim.wait(150)
+  h.assert_eq(ids(state), before)
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')

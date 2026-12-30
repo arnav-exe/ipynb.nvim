@@ -292,6 +292,10 @@ ImageConfig                                                        *ImageConfig*
     Requires snacks.nvim for inline image rendering in terminals that
     support the kitty graphics protocol.
 
+    Images that are larger than the window are scaled down, and follow it
+    when it changes size. A notebook in several windows shows them at one
+    size, which fits the smallest of these windows.
+
     Fields: ~
         {enabled}     (boolean)     Enable image rendering
                                     Default: true

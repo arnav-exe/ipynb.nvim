@@ -1293,7 +1293,11 @@ Images are rendered inline within cell outputs using the Kitty Graphics Protocol
 
 4. **Actual terminal cell dimensions**: Uses `Snacks.image.terminal.size()` to get real terminal cell dimensions for accurate pixel-to-cell conversion. This ensures the placeholder grid size matches what the terminal allocates.
 
-5. **Snacks dimensions as source of truth**: We use `img.info.size` from snacks' converted image for dimensions. For SVGs, ImageMagick converts at 192 DPI which may differ from declared pt values. Using snacks' dimensions ensures the placeholder grid matches the actual image pixels, preventing placement misalignment. Images are scaled down proportionally to fit the terminal width.
+5. **Snacks dimensions as source of truth**: We use `img.info.size` from snacks' converted image for dimensions. For SVGs, ImageMagick converts at 192 DPI which may differ from declared pt values. Using snacks' dimensions ensures the placeholder grid matches the actual image pixels, preventing placement misalignment. Images are scaled down proportionally to fit the notebook's windows, `images.max_width` and `images.max_height`.
+
+6. **One size for all windows**: Virtual lines belong to the buffer, so every window shows an image at the same size: the one that fits the smallest window of the notebook in the current tab page (windows with almost no room are ignored). `output.refit_images()` runs 100 ms after the last change to the windows. It places the loaded images again under the same ids, which resizes them in the terminal, and replaces their rows in the extmark. It waits while an output window is open, because that shows the same placements.
+
+7. **Ids live in highlight groups**: `:colorscheme` clears them, so a `ColorScheme` autocommand sets them again. Neovim never frees a highlight group and has room for about 20,000, so the placement ids of cleared images are used again.
 
 **How Kitty Graphics Protocol placeholders work:**
 

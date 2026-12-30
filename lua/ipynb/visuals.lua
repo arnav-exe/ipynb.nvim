@@ -7,6 +7,7 @@ local visual_ns = vim.api.nvim_create_namespace('notebook_visuals')
 -- Throttle state for active cell updates (per-buffer)
 local throttle_state = {}
 local THROTTLE_MS = 50
+local REFIT_DELAY_MS = 100
 
 ---Create throttled function for a specific buffer
 ---@param buf number Buffer handle
@@ -746,6 +747,20 @@ function M.setup_active_tracking(state)
         -- Full re-render on resize since border widths change
         M.render_all(current_state)
       end
+    end,
+  })
+
+  -- Fit the figures again when windows change size, or when the notebook is shown in another one.
+  -- Dragging a window edge sends many events, so wait until they stop.
+  local refit_timer
+  vim.api.nvim_create_autocmd({ 'WinResized', 'WinEnter', 'WinClosed', 'BufWinEnter' }, {
+    group = group,
+    callback = function()
+      if refit_timer then vim.fn.timer_stop(refit_timer) end
+      refit_timer = vim.fn.timer_start(REFIT_DELAY_MS, function()
+        local current_state = require('ipynb.state').get(buf)
+        if current_state then require('ipynb.output').refit_images(current_state) end
+      end)
     end,
   })
 
