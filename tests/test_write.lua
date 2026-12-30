@@ -248,6 +248,27 @@ for _, mode in ipairs({ 'notebook', 'cell' }) do
   end
 end
 
+for _, case in ipairs({
+  { cmd = 's/1/7/ | w', text = 'x = 7' },
+  { cmd = 's/1/7/ | wq', text = 'x = 7' },
+  { cmd = 's/1/7/ | x', text = 'x = 7' },
+  { cmd = 's/1/7/ | wall', text = 'x = 7' },
+  { cmd = 'g/1/d | w', text = '' },
+  { cmd = 's/1/7/ | saveas other.ipynb', text = 'x = 7', file = 'other.ipynb' },
+}) do
+  h.run_test('change_and_write_on_one_line: ' .. case.cmd, function()
+    local state, dir = open()
+    h.enter_cell(1)
+    command(case.cmd)
+    local file = case.file or 'good.ipynb'
+    check(state, dir, case.cmd, file, false, { [file] = case.text })
+    h.assert_eq(state.cells[1].source, case.text)
+    h.exit_cell()
+    h.undo()
+    h.assert_eq(h.get_cell_content(1), 'x = 1', 'Undo should bring back the text')
+  end)
+end
+
 h.run_test('original_reopened_after_saveas_has_its_own_cell_editor', function()
   local other, dir = open()
   h.enter_cell(1)

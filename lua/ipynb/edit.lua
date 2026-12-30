@@ -393,6 +393,9 @@ local function get_or_create_edit_buf(cell, lines)
       local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
       if not current_state then return end
 
+      -- In `:s/a/b/ | w` the change has not reached the notebook yet: TextChanged fires after the whole line
+      M.sync_edit(current_state, vim.fn.mode():match('^[iR]') ~= nil)
+
       -- Compare with bufname(), not the full path: :cd does not update the short name of this buffer.
       local to_other_file = args.file ~= vim.fn.bufname(args.buf)
       local name = vim.api.nvim_buf_get_name(args.buf)
