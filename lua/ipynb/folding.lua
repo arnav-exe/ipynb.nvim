@@ -35,7 +35,7 @@ function M.foldtext()
   return string.format('%s  (%s %d lines)', first_line, icon, line_count)
 end
 
----Custom foldexpr using treesitter to find cell_content nodes
+---Custom foldexpr with one fold for the text of each cell
 ---@return string
 function M.foldexpr()
   local bufnr = vim.api.nvim_get_current_buf()
@@ -51,6 +51,18 @@ function M.foldexpr()
   return cache.levels[lnum] or '0'
 end
 
+---Get the last line of a cell's fold
+---@param first number First line of the cell's text
+---@param last number Last line of the cell's text
+---@return number|nil fold_end Nothing if the cell cannot be folded: a fold has at least two lines
+local function fold_end(first, last)
+  -- The outputs are virtual lines attached to the end marker, so a fold that includes it hides them
+  if require('ipynb.config').get().folding.hide_output then
+    last = last + 1
+  end
+  return last > first and last or nil
+end
+
 ---Compute fold levels for all lines in buffer
 ---@param bufnr number
 ---@return table
@@ -60,49 +72,24 @@ function M.compute_folds(bufnr)
     levels = {},
   }
 
-  -- Get treesitter parser
-  local ok, parser = pcall(vim.treesitter.get_parser, bufnr, 'ipynb')
-  if not ok or not parser then
-    return result
-  end
-
-  local tree = parser:parse()[1]
-  if not tree then
-    return result
-  end
-
-  local root = tree:root()
-
-  -- Query for cell_content nodes
-  local query_ok, query = pcall(vim.treesitter.query.parse, 'ipynb', '(cell_content) @content')
-  if not query_ok or not query then
-    return result
-  end
-
-  local hide_output = require('ipynb.config').get().folding.hide_output
-
-  -- Find all cell_content nodes and mark their lines for folding
-  for _, node in query:iter_captures(root, bufnr, 0, -1) do
-    local start_row, _, end_row, _ = node:range()
-    -- Note: end_row from treesitter is exclusive, so actual last line is end_row - 1
-    local last_row = end_row - 1
-
-    -- If hide_output is enabled, extend fold to include end marker line
-    -- This hides virt_lines (output) attached to the end marker
-    if hide_output then
-      last_row = last_row + 1
-    end
-
-    -- Only create fold if content spans multiple lines (at least 2)
-    if last_row > start_row then
-      -- First line of content starts the fold
-      result.levels[start_row] = '>1'
-      -- Middle lines are inside fold
-      for row = start_row + 1, last_row - 1 do
-        result.levels[row] = '1'
+  -- Not from the syntax tree: undo asks for the levels before the parser has been told about the change
+  local first
+  for lnum, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+    if line:match('^# <<ipynb_nvim:%w+>>$') then
+      first = lnum -- 0-indexed, so this is the line below the marker
+    elseif first and line == '# <</ipynb_nvim>>' then
+      local last = fold_end(first, lnum - 2)
+      if last then
+        -- First line of content starts the fold
+        result.levels[first] = '>1'
+        -- Middle lines are inside fold
+        for row = first + 1, last - 1 do
+          result.levels[row] = '1'
+        end
+        -- Last line ends the fold
+        result.levels[last] = '<1'
       end
-      -- Last line ends the fold
-      result.levels[last_row] = '<1'
+      first = nil
     end
   end
 
@@ -124,8 +111,7 @@ function M.fold_all_cells(state, action)
 
   for cell_idx = 1, #state.cells do
     local content_start, content_end = cells_mod.get_content_range(state, cell_idx)
-    -- Only fold cells with multiple lines of content
-    if content_start and content_end and content_end > content_start then
+    if content_start and content_end and fold_end(content_start, content_end) then
       local content_start_1 = content_start + 1
       local fold_level = vim.fn.foldlevel(content_start_1)
       if fold_level > 0 then
@@ -151,8 +137,8 @@ function M.toggle_cell_fold(state)
   -- Get content range (excluding markers)
   local content_start, content_end = cells_mod.get_content_range(state, cell_idx)
 
-  -- Check if cell has content to fold (need at least 2 lines for a fold)
-  if not content_start or not content_end or content_end <= content_start then
+  -- Check if cell has content to fold
+  if not content_start or not content_end or not fold_end(content_start, content_end) then
     vim.notify('Cell has no content to fold (single line or empty)', vim.log.levels.INFO)
     return
   end

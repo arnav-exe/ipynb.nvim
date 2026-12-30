@@ -137,7 +137,7 @@ function M.try_highlighter(buf)
   return not ok and parser_available() and err or nil
 end
 
----Highlight a notebook, which also works without, but then has no folds either
+---Highlight a notebook, which also works without
 ---@param buf number
 function M.start_highlighter(buf)
   local err = M.try_highlighter(buf)

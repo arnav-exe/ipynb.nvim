@@ -444,7 +444,7 @@ Run `:checkhealth ipynb` to verify all dependencies are properly configured.
 **No highlighting**
 
 The plugin compiles its treesitter parser with `cc` when you open the first notebook. If that fails, a message
-appears and the notebook opens without highlighting and folds. Everything else works.
+appears and the notebook opens without highlighting. Everything else works.
 
 1. Install a C compiler that runs as `cc`, for example with `sudo apt install build-essential` on Debian and Ubuntu,
    or `xcode-select --install` on macOS.
