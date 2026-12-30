@@ -248,6 +248,95 @@ for _, mode in ipairs({ 'notebook', 'cell' }) do
   end
 end
 
+-- The name in a command can lead to the notebook's own file through a symlink or '..'. Neovim resolves
+-- symlinked folders in the full name of the buffer, but not in the name it passes to autocommands.
+for _, mode in ipairs({ 'notebook', 'cell' }) do
+  ---Type "0", :w, and check that the notebook counts as saved in `file`
+  local function save(state, file)
+    local text = state.cells[1].source .. '0'
+    type_text(mode, '0')
+    h.assert_true(vim.bo[state.facade_buf].modified, 'Typing should modify the notebook')
+    command('w')
+    h.assert_eq(text_in(file), text, file)
+    h.assert_false(vim.bo[state.facade_buf].modified, 'modified after :w')
+  end
+
+  ---Open `name` with link/ as a symlink to folder/, which holds folder.ipynb and file.ipynb, a symlink to it
+  local function open_linked(name)
+    local _, dir = open()
+    vim.fn.mkdir(dir .. 'folder')
+    vim.uv.fs_symlink(dir .. 'folder', dir .. 'link')
+    write_notebook(dir .. 'folder/folder.ipynb', 'y = 1')
+    vim.uv.fs_symlink('folder.ipynb', dir .. 'folder/file.ipynb')
+    local state = h.open_notebook_path(name:gsub('^/', dir))
+    if mode == 'cell' then h.enter_cell(1) end
+    return state, dir
+  end
+
+  h.run_test(('saveas_into_linked_folder, %s mode'):format(mode), function()
+    local state, dir = open_linked('/good.ipynb')
+    command('saveas ' .. dir .. 'link/other.ipynb')
+    h.assert_false(vim.bo[state.facade_buf].modified, 'modified after :saveas')
+    save(state, dir .. 'folder/other.ipynb')
+    vim.cmd.cd('/')
+    save(state, dir .. 'folder/other.ipynb')
+    save(state, dir .. 'folder/other.ipynb')
+    h.assert_eq(text_in(dir .. 'good.ipynb'), 'x = 1')
+  end)
+
+  for name, file in pairs({
+    ['/link/folder.ipynb'] = 'folder.ipynb',
+    ['link/folder.ipynb'] = 'folder.ipynb',
+    ['/folder/file.ipynb'] = 'folder.ipynb',
+    ['folder/../link/file.ipynb'] = 'folder.ipynb',
+    ['/link/new.ipynb'] = 'new.ipynb',
+  }) do
+    h.run_test(('save_through_link: %s, %s mode'):format(name, mode), function()
+      local state, dir = open_linked(name)
+      save(state, dir .. 'folder/' .. file)
+      vim.cmd.cd('/')
+      save(state, dir .. 'folder/' .. file)
+      save(state, dir .. 'folder/' .. file)
+      h.assert_eq(vim.uv.fs_lstat(dir .. 'folder/file.ipynb').type, 'link', 'The link should still be a link')
+    end)
+  end
+
+  h.run_test(('link_moved_to_another_folder, %s mode'):format(mode), function()
+    for _, name in ipairs({ '/link/folder.ipynb', 'link/folder.ipynb' }) do
+      local state, dir = open_linked(name)
+      vim.fn.mkdir(dir .. 'moved')
+      write_notebook(dir .. 'moved/folder.ipynb', 'z = 1')
+      vim.uv.fs_unlink(dir .. 'link')
+      vim.uv.fs_symlink(dir .. 'moved', dir .. 'link')
+      type_text(mode, '0')
+      local ok, err = pcall(vim.cmd, 'w')
+      h.assert_true(not ok and err:find('changed on disk', 1, true), ':w should be refused: ' .. tostring(err))
+      h.assert_true(vim.bo[state.facade_buf].modified, 'modified after a refused :w')
+      h.assert_eq(text_in(dir .. 'moved/folder.ipynb'), 'z = 1')
+      h.assert_eq(text_in(dir .. 'folder/folder.ipynb'), 'y = 1')
+    end
+  end)
+end
+
+h.run_test('another_name_for_the_notebook_file', function()
+  -- A link made while the notebook is open leads to the notebook's file: that is not a copy
+  local state, dir = open()
+  vim.uv.fs_symlink('good.ipynb', dir .. 'alias.ipynb')
+  type_text('notebook', '0')
+  command('w! alias.ipynb')
+  check(state, dir, ':w! alias.ipynb', 'good.ipynb', false, { ['good.ipynb'] = 'x = 10' })
+  type_text('notebook', '0')
+  command('w')
+  check(state, dir, ':w', 'good.ipynb', false, { ['good.ipynb'] = 'x = 100' })
+
+  -- A link that leads nowhere is another file, also when the notebook's file is gone
+  vim.uv.fs_symlink('missing.ipynb', dir .. 'broken.ipynb')
+  vim.uv.fs_unlink(dir .. 'good.ipynb')
+  type_text('notebook', '0')
+  command('w! broken.ipynb')
+  check(state, dir, ':w! broken.ipynb', 'good.ipynb', true, { ['missing.ipynb'] = 'x = 1000', ['good.ipynb'] = false })
+end)
+
 for _, case in ipairs({
   { cmd = 's/1/7/ | w', text = 'x = 7' },
   { cmd = 's/1/7/ | wq', text = 'x = 7' },

@@ -661,7 +661,7 @@ end
 
 ---Save a notebook file
 ---@param buf number Buffer number
----@param path string|nil Path to save to (defaults to source_path)
+---@param path string|nil Path to save to (defaults to the buffer's name)
 function M.save_notebook(buf, path)
   local state = state_mod.get(buf)
   if not state then
@@ -669,9 +669,13 @@ function M.save_notebook(buf, path)
     return
   end
 
-  path = path or state.source_path
+  path = path or vim.fn.bufname(buf)
 
-  local source_file = vim.fn.fnamemodify(path, ':p') == vim.fn.fnamemodify(state.source_path, ':p')
+  -- For the notebook's own file Neovim passes the short name of the buffer. Any other name counts as
+  -- a copy, unless it leads to the same existing file (through a symlink).
+  local real = vim.uv.fs_realpath(path)
+  local source_file = path == vim.fn.bufname(buf)
+    or (real ~= nil and real == vim.uv.fs_realpath(vim.api.nvim_buf_get_name(buf)))
   if source_file and vim.v.cmdbang == 0 then
     local current = vim.fn.filereadable(path) == 1
       and vim.fn.sha256(table.concat(vim.fn.readfile(path, 'b'), '\n')) or nil
