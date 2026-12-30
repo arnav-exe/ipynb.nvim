@@ -68,6 +68,7 @@ local client_context_methods = {
   ['textDocument/references'] = true,
   ['textDocument/prepareRename'] = true,
   ['textDocument/rename'] = true,
+  ['textDocument/signatureHelp'] = true,
 }
 
 local function needs_client_context(ctx, method)
@@ -202,6 +203,10 @@ local function wrap_client(client, shadow_buf)
         end
       end
 
+      if method == 'textDocument/signatureHelp' and ctx.is_edit_buf then
+        require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+      end
+
       -- Rewrite params to point to shadow buffer
       params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
 
@@ -228,7 +233,8 @@ local function wrap_client(client, shadow_buf)
           end
           if hctx and not preserve_shadow_handler_context(method) then
             hctx = vim.deepcopy(hctx)
-            hctx.bufnr = state.facade_buf
+            -- Neovim drops signature help that does not belong to the current buffer
+            hctx.bufnr = method == 'textDocument/signatureHelp' and bufnr or state.facade_buf
           end
           return orig_handler(err, result, hctx, config)
         end
@@ -274,6 +280,7 @@ function M.install()
   local orig_get_clients = vim.lsp.get_clients
   local orig_make_position_params = vim.lsp.util.make_position_params
   local orig_make_text_document_params = vim.lsp.util.make_text_document_params
+  local orig_make_floating_popup_options = vim.lsp.util.make_floating_popup_options
   local orig_buf_detach_client = vim.lsp.buf_detach_client
 
   -- Wrap buf_detach_client to suppress warnings for facade/edit buffers
@@ -344,6 +351,22 @@ function M.install()
     end
 
     return params
+  end
+
+  -- Neovim fits a popup into the height of the current window. In a short cell that leaves
+  -- one line, or none if the popup has a border, which is an error. Use the screen instead.
+  vim.lsp.util.make_floating_popup_options = function(width, height, opts)
+    local options = orig_make_floating_popup_options(width, height, opts)
+    if options.height < height and options.relative == 'cursor'
+      and state_mod.get_from_edit_buf(vim.api.nvim_get_current_buf()) then
+      local above = vim.fn.win_screenpos(0)[1] + vim.fn.winline() - 2
+      local below = vim.o.lines - vim.o.cmdheight - above - 1
+      local down = below > above
+      options.anchor = (down and 'N' or 'S') .. options.anchor:sub(2)
+      options.row = (down and 1 or 0) + (opts and opts.offset_y or 0)
+      options.height = math.max(1, math.min(height, math.max(above, below) - 2)) -- 2 for the border
+    end
+    return options
   end
 
   -- Wrap buf_request (core interception - all vim.lsp.buf.* functions use this)

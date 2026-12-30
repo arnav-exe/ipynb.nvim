@@ -261,7 +261,7 @@ end
 ---Format a single cell using LSP range formatting
 ---@param state NotebookState
 ---@param cell_idx number
----@param callback function|nil Optional callback called after formatting completes
+---@param callback fun(changed: boolean|nil)|nil Called after formatting completes, without `changed` if it failed
 function M.format_cell(state, cell_idx, callback)
   local cells_mod = require('ipynb.cells')
   local shadow = require('ipynb.lsp.shadow')
@@ -270,6 +270,7 @@ function M.format_cell(state, cell_idx, callback)
 
   -- Only format code cells
   if cell.type ~= 'code' then
+    vim.notify('Can only format code cells', vim.log.levels.INFO)
     if callback then callback() end
     return
   end
@@ -284,7 +285,7 @@ function M.format_cell(state, cell_idx, callback)
   local clients = vim.lsp.get_clients({ bufnr = state.shadow_buf })
   local has_formatter = false
   for _, lsp_client in ipairs(clients) do
-    if lsp_client:supports_method('textDocument/rangeFormatting') then
+    if lsp_client:supports_method('textDocument/rangeFormatting', state.shadow_buf) then
       has_formatter = true
       break
     end
@@ -329,8 +330,7 @@ function M.format_cell(state, cell_idx, callback)
       end
 
       if not result or #result == 0 then
-        -- No changes needed
-        if callback then callback() end
+        if callback then callback(false) end
         return
       end
 
@@ -355,7 +355,8 @@ function M.format_cell(state, cell_idx, callback)
 
       if #translated > 0 then
         -- Get current cell content and apply edits
-        local new_lines = vim.api.nvim_buf_get_lines(state.facade_buf, current_start, current_end + 1, false)
+        local old_lines = vim.api.nvim_buf_get_lines(state.facade_buf, current_start, current_end + 1, false)
+        local new_lines = vim.deepcopy(old_lines)
         M.apply_edits_to_lines(new_lines, translated)
 
         -- Trim trailing blank lines (formatters often add these, not useful in notebooks)
@@ -373,6 +374,12 @@ function M.format_cell(state, cell_idx, callback)
           if #new_lines > 1 then
             table.remove(new_lines)
           end
+        end
+
+        -- ruff also sends an edit when the cell is already formatted
+        if vim.deep_equal(new_lines, old_lines) then
+          if callback then callback(false) end
+          return
         end
 
         local new_count = #new_lines
@@ -423,7 +430,7 @@ function M.format_cell(state, cell_idx, callback)
         end
       end
 
-      if callback then callback() end
+      if callback then callback(#translated > 0) end
     end)
 end
 
@@ -464,14 +471,22 @@ function M.format_all_cells(state, callback)
     end
 
     local cell_idx = code_cells[idx]
-    M.format_cell(state, cell_idx, function()
-      formatted = formatted + 1
+    M.format_cell(state, cell_idx, function(changed)
+      if changed then formatted = formatted + 1 end
       -- Process next cell
       format_next(idx + 1)
     end)
   end
 
   format_next(1)
+end
+
+---Tell the user what `format_cell` did. A failure has already been reported.
+---@param changed boolean|nil
+local function notify_result(changed)
+  if changed ~= nil then
+    vim.notify(changed and 'Cell formatted' or 'No formatting changes', vim.log.levels.INFO)
+  end
 end
 
 ---Format the cell at cursor position
@@ -490,9 +505,7 @@ function M.format_current_cell(state)
     return
   end
 
-  M.format_cell(state, cell_idx, function()
-    vim.notify('Cell formatted', vim.log.levels.INFO)
-  end)
+  M.format_cell(state, cell_idx, notify_result)
 end
 
 ---Install the vim.lsp.buf.format wrapper and register interceptors
@@ -523,9 +536,7 @@ function M.install()
     if state and format_config.enabled then
       if ctx.is_edit_buf and state.edit_state then
         -- In edit buffer: format current cell
-        M.format_cell(state, state.edit_state.cell_idx, function()
-          vim.notify('Cell formatted', vim.log.levels.INFO)
-        end)
+        M.format_cell(state, state.edit_state.cell_idx, notify_result)
       else
         -- In facade buffer: format all cells
         M.format_all_cells(state)
