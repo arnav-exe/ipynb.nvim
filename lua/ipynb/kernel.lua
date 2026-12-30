@@ -7,6 +7,7 @@ local M = {}
 ---@field job_id number|nil Job handle for Python bridge
 ---@field connected boolean Whether kernel is connected
 ---@field starting boolean Whether a start was requested and has not succeeded or failed yet
+---@field python_path string|nil Python that runs the bridge
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
 ---@field execution_state string Current state: "idle", "busy", "starting"
@@ -21,6 +22,7 @@ local function create_kernel_state()
     job_id = nil,
     connected = false,
     starting = false,
+    python_path = nil,
     kernel_id = nil,
     kernel_name = "python3",
     execution_state = "idle",
@@ -230,6 +232,20 @@ local function set_language(state, lang)
   end
 end
 
+---Describe a failed start: which Python was tried, and what to install if that is the problem
+---@param python string
+---@param err string Error from the bridge
+---@return string
+local function start_error(python, err)
+  local missing = err:find("jupyter_client not installed", 1, true) and "jupyter_client"
+    or err:find("No such kernel named python3$") and "ipykernel"
+  if missing then
+    return ("Kernel not started: %s is not installed. Run: %s -m pip install jupyter_client ipykernel")
+      :format(missing, python)
+  end
+  return ("Kernel error: %s (Python: %s)"):format(err, python)
+end
+
 ---Handle a message from the Python bridge
 ---@param state NotebookState
 ---@param msg table Parsed JSON message
@@ -353,9 +369,15 @@ local function handle_message(state, msg)
     close_input_prompt(state)
 
   elseif msg_type == "error" then
-    kernel.starting = false
+    local text = "Kernel error: " .. (msg.error or "Unknown error")
+    if kernel.starting then
+      text = start_error(kernel.python_path, msg.error or "Unknown error")
+      -- Stop the bridge, and with it a kernel that was launched but never
+      -- answered. The next start may be given another Python.
+      M.shutdown(state)
+    end
     vim.schedule(function()
-      vim.notify("Kernel error: " .. (msg.error or "Unknown error"), vim.log.levels.ERROR)
+      vim.notify(text, vim.log.levels.ERROR)
     end)
 
   elseif msg_type == "is_alive" then
@@ -521,13 +543,16 @@ function M.start_bridge(state, python_path)
       if not (state.kernel and state.kernel.job_id == job) then
         return
       end
+      local starting = state.kernel.starting
       state.kernel.job_id = nil
       state.kernel.connected = false
       state.kernel.starting = false
       reset_execution(state)
       vim.schedule(function()
         close_input_prompt(state)
-        if code ~= 0 then
+        if starting then
+          vim.notify("Kernel not started: " .. python .. " exited with code " .. code, vim.log.levels.ERROR)
+        elseif code ~= 0 then
           vim.notify("Kernel bridge exited with code " .. code, vim.log.levels.WARN)
         end
       end)
@@ -542,6 +567,7 @@ function M.start_bridge(state, python_path)
   end
 
   state.kernel.job_id = job_id
+  state.kernel.python_path = python
   return true
 end
 
