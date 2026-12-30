@@ -147,19 +147,17 @@ function M.render_output(output)
       if output.data and output.data['text/plain'] then
         add_text_plain_lines(lines, output.data['text/plain'], 'Out: ', 'IpynbOutput')
       else
-        table.insert(lines, { { 'Out: ' .. vim.inspect(output.data), 'IpynbOutput' } })
+        add_text_plain_lines(lines, vim.inspect(output.data), 'Out: ', 'IpynbOutput')
       end
     end
   elseif output.output_type == 'error' then
     local msg = (output.ename or 'Error') .. ': ' .. (output.evalue or 'Unknown error')
-    table.insert(lines, { { msg, 'IpynbOutputError' } })
+    add_text_plain_lines(lines, msg, nil, 'IpynbOutputError')
     -- Include traceback if available
-    if output.traceback then
-      for _, tb_line in ipairs(output.traceback) do
-        -- Strip ANSI codes from traceback
-        local clean = tb_line:gsub('\027%[[%d;]*m', '')
-        table.insert(lines, { { clean, 'IpynbOutputError' } })
-      end
+    if output.traceback and #output.traceback > 0 then
+      -- Strip ANSI codes from traceback
+      local clean = table.concat(output.traceback, '\n'):gsub('\027%[[%d;]*m', '')
+      add_text_plain_lines(lines, clean, nil, 'IpynbOutputError')
     end
   elseif output.output_type == 'display_data' then
     -- Check if this has image data
@@ -212,22 +210,10 @@ function M.build_output_text(cell)
     elseif output.output_type == 'error' then
       local ename = output.ename or 'Error'
       local evalue = output.evalue or 'Unknown error'
-      -- Split error message by newlines
-      for i, line in ipairs(vim.split(evalue, '\n', { plain = true })) do
-        if i == 1 then
-          table.insert(lines, ename .. ': ' .. line)
-        else
-          table.insert(lines, line)
-        end
-      end
-      if output.traceback then
-        for _, tb_line in ipairs(output.traceback) do
-          local clean = tb_line:gsub('\027%[[%d;]*m', '')
-          -- Traceback lines might also contain newlines
-          for _, l in ipairs(vim.split(clean, '\n', { plain = true })) do
-            table.insert(lines, l)
-          end
-        end
+      vim.list_extend(lines, to_rows(ename .. ': ' .. evalue))
+      if output.traceback and #output.traceback > 0 then
+        local clean = table.concat(output.traceback, '\n'):gsub('\027%[[%d;]*m', '')
+        vim.list_extend(lines, to_rows(clean))
       end
     elseif output.output_type == 'display_data' then
       local has_image = images_mod.get_image_data(output)

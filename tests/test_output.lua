@@ -582,6 +582,33 @@ local function output_window()
   return shown, vim.fn.getreg('"')
 end
 
+h.run_test('every_line_of_an_error_or_result_has_its_own_row', function()
+  local state = open_with_outputs({
+    {
+      output_type = 'error',
+      ename = 'ValueError',
+      evalue = 'first\nsecond',
+      traceback = {
+        '\27[31m-----\27[39m',
+        '\27[36mCell In[1], line 2\27[39m\n\27[32m      1\27[39m x = 1\n\27[32m----> 2\27[39m f(x)\n',
+        '\27[31mValueError\27[39m: first\nsecond',
+      },
+    },
+    { output_type = 'error', ename = 'KeyError', evalue = '1', traceback = {} },
+    { output_type = 'execute_result', metadata = vim.empty_dict(), data = { ['text/html'] = { '<b>1</b>', '2' } } },
+  })
+  local rows = {
+    'ValueError: first/second/-----/Cell In[1], line 2/      1 x = 1/----> 2 f(x)//ValueError: first/second',
+    'KeyError: 1',
+    'Out: {/       ["text/html"] = { "<b>1</b>", "2" }/     }',
+  }
+  h.assert_eq(drawn(state), table.concat(rows, ', '))
+
+  local shown, copied = output_window()
+  h.assert_eq(shown, rows[1], 'The output window should show the same rows')
+  h.assert_eq(copied, (rows[1]:gsub('/', '\n')))
+end)
+
 h.run_test('rows_of_a_result_line_up', function()
   local function result(text)
     return { output_type = 'execute_result', metadata = vim.empty_dict(), data = { ['text/plain'] = text } }
