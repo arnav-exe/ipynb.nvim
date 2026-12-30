@@ -132,6 +132,27 @@ def test_fast_output_finds_requesting_cell():
     assert output["cell_id"] == "first-cell", output
 
 
+def test_messages_from_two_threads_do_not_share_a_line():
+    """With unbuffered output, as PYTHONUNBUFFERED=1 sets it for the bridge."""
+    code = """
+import threading
+from kernel_bridge import KernelBridge
+bridge = KernelBridge()
+def send():
+    for _ in range(2000):
+        bridge.send_message({"type": "pong"})
+threads = [threading.Thread(target=send) for _ in range(2)]
+for thread in threads: thread.start()
+for thread in threads: thread.join()
+"""
+    out = subprocess.run(
+        [sys.executable, "-u", "-c", code],
+        cwd=os.path.dirname(BRIDGE_PATH), stdout=subprocess.PIPE, text=True, check=True,
+    ).stdout
+    broken = [line for line in out.split("\n")[:-1] if line != '{"type": "pong"}']
+    assert not broken, f"{len(broken)} of 4000 lines are broken, the first is {broken[0]!r}"
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -530,6 +551,7 @@ def run_all_tests():
     """Run all tests."""
     tests = [
         test_fast_output_finds_requesting_cell,
+        test_messages_from_two_threads_do_not_share_a_line,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

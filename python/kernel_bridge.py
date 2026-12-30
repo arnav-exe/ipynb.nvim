@@ -42,6 +42,7 @@ class KernelBridge:
         self.execution_count: int = 0
         self.pending_executions: Dict[str, Dict[str, Any]] = {}
         self.executions_lock = threading.Lock()
+        self.send_lock = threading.Lock()
         self.pause_iopub = threading.Event()
         self.iopub_thread: Optional[threading.Thread] = None
         self.stdin_thread: Optional[threading.Thread] = None
@@ -54,7 +55,10 @@ class KernelBridge:
 
     def send_message(self, msg: Dict[str, Any]):
         """Send a JSON message to stdout."""
-        print(json.dumps(msg), flush=True)
+        # Unbuffered (PYTHONUNBUFFERED), print writes the text and the newline
+        # separately, and another thread's message could get in between.
+        with self.send_lock:
+            print(json.dumps(msg), flush=True)
 
     def _launch_kernel(self, launch):
         """Call launch, keeping the new kernel's output away from our own.
