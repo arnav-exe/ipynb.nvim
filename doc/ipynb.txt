@@ -179,16 +179,21 @@ KeymapConfig                                                      *KeymapConfig*
                                          Default: '<M-j>'
         {move_cell_up}         (string)  [N] Move cell up
                                          Default: '<M-k>'
-        {execute_and_insert}   (string)  [N] Execute cell, insert below
-                                         Default: '<M-CR>'
-        {interrupt_kernel}     (string)  [N] Interrupt kernel
-                                         Default: '<C-c>'
 
     Direct keys (both): ~
         {execute_cell}         (string)  [N+C] Execute cell, stay
                                          Default: '<C-CR>'
         {execute_and_next}     (string)  [N+C] Execute cell, move next
                                          Default: '<S-CR>'
+        {execute_and_insert}   (string)  [N+C] Execute cell, insert below
+                                         Default: '<M-CR>'
+        {interrupt_kernel}     (string)  [N+C] Interrupt kernel
+                                         Default: '<C-c>'
+
+    In Cell mode, the keys that execute cells also work in Insert mode, but
+    only if they start with a key like `<C-CR>` or `<F5>`, not with
+    `<leader>`. {interrupt_kernel} does not: in Insert mode, `<C-c>` leaves
+    Insert mode as always. Press it again to interrupt the kernel.
 
     <leader>k menu (both Notebook mode and Cell mode): ~
         {add_cell_above}       (string)  [N+C] Add cell above
@@ -384,8 +389,6 @@ Notebook mode only (entering Cell mode, cell operations): ~
     `[[`         [N]   Jump to previous cell (takes a count)
     `<M-j>`      [N]   Move cell down
     `<M-k>`      [N]   Move cell up
-    `<M-CR>`     [N]   Execute cell, insert below
-    `<C-c>`      [N]   Interrupt kernel
 
 Cell mode only: ~
 
@@ -399,6 +402,8 @@ Both Notebook mode and Cell mode: ~
 
     `<S-CR>`     [N+C] Execute cell, move next
     `<C-CR>`     [N+C] Execute cell, stay
+    `<M-CR>`     [N+C] Execute cell, insert below
+    `<C-c>`      [N+C] Interrupt kernel (Normal mode only)
     `u`          [N+C] Undo (global)
     `<C-r>`      [N+C] Redo (global)
 
@@ -456,6 +461,10 @@ LSP: ~
 COMMANDS                                                       *ipynb-commands*
 
 All commands are prefixed with `:Notebook` and operate on the current buffer.
+
+In Cell mode, they act on the cell being edited. Those that insert, delete,
+move, cut, paste or fold cells, and `:NotebookExecuteAndNext`,
+`:NotebookFormatAll` and `:NotebookJumpToCell`, leave that cell first.
 
 Cell Operations: ~
 
