@@ -11,7 +11,7 @@ local M = {}
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
 ---@field execution_state string Current state: "idle", "busy", "starting"
----@field pending_cells table<string, {cell_id: string, started_ns: number|nil, saved_if_skipped: boolean|nil}> Cells waiting for execution
+---@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
 ---@field waiting_stream table|nil Last message with stream text, until it is added to its cell
@@ -164,24 +164,14 @@ local function redraw_execution(state)
   end)
 end
 
--- A queued cell counts as unsaved. If it had no results and the kernel skips it, it is still as it was saved.
-local function unmark_if_skipped(state, cell)
-  local pending = state.kernel.pending_cells[cell.id]
-  if pending and pending.saved_if_skipped and #(cell.outputs or {}) == 0 then
-    cell.outputs_unsaved = nil
-    require("ipynb.state").mark_if_unsaved(state)
-  end
-end
-
 local function reset_execution(state)
   state.kernel.execution_state = "idle"
+  state.kernel.pending_cells = {}
   for _, cell in ipairs(state.cells or {}) do
     if cell.execution_state == "busy" or cell.execution_state == "queued" then
       cell.execution_state = "idle"
-      unmark_if_skipped(state, cell)
     end
   end
-  state.kernel.pending_cells = {}
   redraw_execution(state)
 end
 
@@ -191,15 +181,8 @@ local function update_execution(state, msg)
   if msg.type == "status" then
     cell.execution_state = msg.state
     cell.execution_duration_ms = msg.duration_ms
-    if msg.state == "idle" then
-      unmark_if_skipped(state, cell)
-    end
   else
     cell.execution_count = msg.execution_count
-    local pending = state.kernel.pending_cells[cell.id]
-    if pending then
-      pending.saved_if_skipped = nil
-    end
     cell.outputs_unsaved = true
     require("ipynb.state").mark_if_unsaved(state)
   end
@@ -764,7 +747,6 @@ function M.execute(state, cell_idx)
   require("ipynb.output").clear_outputs(state, cell_idx)
 
   -- Even a run that prints nothing changes the execution count.
-  local saved_if_skipped = not cell.outputs_unsaved and type(cell.execution_count) ~= "number"
   cell.outputs_unsaved = true
   require("ipynb.state").mark_if_unsaved(state)
 
@@ -774,7 +756,6 @@ function M.execute(state, cell_idx)
   cell.execution_state = "queued"
   state.kernel.pending_cells[cell.id] = {
     cell_id = cell.id,
-    saved_if_skipped = saved_if_skipped,
   }
 
   require("ipynb.visuals").render_all(state)

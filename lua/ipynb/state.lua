@@ -62,7 +62,6 @@ local M = {}
 ---@field kernel table|nil Kernel connection
 ---@field metadata table Notebook-level metadata
 ---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
----@field saved_text_tick number|nil b:changedtick of the facade buffer when its text was last seen to be saved
 ---@field images table|nil Image objects indexed by cell.id (string)
 ---@field output_draws table<string, "drawn"|"waiting">|nil Cells whose output was just drawn, by cell.id, and whether newer output waits
 ---@field skip_sync boolean|nil Temporarily skip sync while a formatted cell is written
@@ -202,7 +201,6 @@ end
 ---Set 'modified' if the notebook has unsaved outputs, execution counts or
 ---metadata. They are not part of the buffer's text, so Neovim does not notice
 ---them, and it resets the option when an undo or a reload restores the text.
----Reset it here if nothing is unsaved any more and the text has not changed.
 ---@param state NotebookState
 function M.mark_if_unsaved(state)
   if M.notebooks[state.facade_buf] ~= state then
@@ -212,15 +210,8 @@ function M.mark_if_unsaved(state)
   for _, cell in ipairs(state.cells) do
     unsaved = unsaved or cell.outputs_unsaved
   end
-  local bo = vim.bo[state.facade_buf]
-  local tick = vim.api.nvim_buf_get_changedtick(state.facade_buf)
   if unsaved then
-    if not bo.modified then
-      state.saved_text_tick = tick
-    end
-    bo.modified = true
-  elseif state.saved_text_tick == tick then
-    bo.modified = false
+    vim.bo[state.facade_buf].modified = true
   end
 end
 
