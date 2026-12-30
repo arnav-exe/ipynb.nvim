@@ -51,9 +51,29 @@ setmetatable(positions, {
 -- Counter for generating unique placement IDs
 local placement_id_counter = 100
 
+-- IDs of cleared images. Each ID has its own highlight group, and Neovim has room for about
+-- 20,000 groups and never frees one, so IDs are used again.
+local free_placement_ids = {}
+
+---Check if an output window is open. It shows images by the same IDs as the notebook, at the
+---size they had when it was opened.
+---@return boolean
+local function output_window_open()
+	for _, win in ipairs(vim.api.nvim_list_wins()) do
+		if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "notebook_output" then
+			return true
+		end
+	end
+	return false
+end
+
 ---Generate a unique placement ID
 ---@return number
 local function next_placement_id()
+	-- An output window may still show a cleared image, and must not show another one there
+	if #free_placement_ids > 0 and not output_window_open() then
+		return table.remove(free_placement_ids)
+	end
 	placement_id_counter = placement_id_counter + 1
 	return placement_id_counter
 end
@@ -463,7 +483,9 @@ function M.clear_images(state, cell_id)
 
 	local ok, Snacks = pcall(require, "snacks")
 	if ok and Snacks.image and Snacks.image.terminal then
-		for _, entry in ipairs(state.images[cell_id]) do
+		-- Backwards, so that a cell that is drawn again gets the same IDs in the same order
+		for i = #state.images[cell_id], 1, -1 do
+			local entry = state.images[cell_id][i]
 			if entry.img and entry.placement_id then
 				pcall(Snacks.image.terminal.request, {
 					a = "d",
@@ -471,6 +493,7 @@ function M.clear_images(state, cell_id)
 					i = entry.img.id,
 					p = entry.placement_id,
 				})
+				table.insert(free_placement_ids, entry.placement_id)
 			end
 		end
 	end

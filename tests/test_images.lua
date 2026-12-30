@@ -83,6 +83,39 @@ h.run_test('figures_keep_their_ids_when_the_color_scheme_changes', function()
   end
 end)
 
+local function count_groups()
+  return #vim.tbl_filter(function(name)
+    return name:match('^IpynbImage%d') ~= nil
+  end, vim.fn.getcompletion('IpynbImage', 'highlight'))
+end
+
+h.run_test('drawing_figures_again_makes_no_new_highlight_groups', function()
+  local state = open_with_outputs({ { figure(20, 5), figure(30, 6) }, { figure(20, 5) } })
+  local groups, before = count_groups(), ids(state)
+  for _ = 1, 20 do
+    require('ipynb.output').render_all(state)
+    h.assert_eq(ids(state), before, 'Each figure should keep its ids')
+  end
+  h.feedkeys('dd')
+  h.feedkeys('p')
+  h.feedkeys('\\kc')
+  vim.cmd('silent write | edit!')
+  h.assert_eq(count_groups(), groups)
+end)
+
+h.run_test('an_output_window_never_shows_the_figure_of_another_cell', function()
+  local state = open_with_outputs({ { figure(20, 5) }, {} })
+  local output = require('ipynb.output')
+  local shown = state.images['cell-1'][1].placement_id
+  output.open_output_float(state, 1)
+  output.clear_outputs(state, 1)
+  output.append_output(state.cells[2], figure(30, 6))
+  output.render_outputs(state, 2)
+  local id = state.images['cell-2'][1].placement_id
+  vim.cmd('close')
+  h.assert_true(id ~= shown, 'The figure of cell 2 would appear in the output window of cell 1')
+end)
+
 local success = h.summary()
 if success then
   vim.cmd('qa!')
