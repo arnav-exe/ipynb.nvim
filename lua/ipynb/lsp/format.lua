@@ -401,9 +401,9 @@ function M.format_cell(state, cell_idx, callback)
           vim.bo[state.facade_buf].modifiable = false
         end
 
-        -- Update edit buffer if it exists and is valid (for when formatting from edit float)
+        -- Update edit buffer if the cell is being edited (for when formatting from edit float)
         -- Skip sync since we already updated facade above
-        if cell.edit_buf and vim.api.nvim_buf_is_valid(cell.edit_buf) then
+        if state.edit_state and state.edit_state.buf == cell.edit_buf then
           state.skip_sync = true
           vim.api.nvim_buf_set_lines(cell.edit_buf, 0, -1, false, new_lines)
           state.skip_sync = false
