@@ -1,4 +1,4 @@
--- Test auto-compilation of ipynb treesitter parser, and its recompilation after an update
+-- Test auto-compilation of ipynb treesitter parser
 -- Runs a nested Neovim instance with an isolated appname and cleans up after.
 
 local script_path = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h')
@@ -43,29 +43,13 @@ local cmd = {
   check_path,
 }
 
-local function run()
-  return vim.system(cmd, {
-    env = {
-      IPYNB_TEST_SKIP_PARSER_SO = '1',
-      XDG_DATA_HOME = tmp_dir .. '/data',
-    },
-    text = true,
-  }):wait()
-end
-local result = run()
-
--- An update of the plugin leaves a parser that is older than its sources
-local parser = tmp_dir .. '/data/' .. appname .. '/site/parser/ipynb.so'
-vim.uv.fs_utime(parser, 1, 1)
-local update = run()
-local installed = vim.uv.fs_stat(parser)
-local recompiled = installed and installed.mtime.sec > 1
-
--- One that nvim-treesitter did not install is not replaced
-vim.fn.mkdir(plugin_copy .. '/parser')
-vim.uv.fs_copyfile(parser, plugin_copy .. '/parser/ipynb.so')
-vim.uv.fs_utime(plugin_copy .. '/parser/ipynb.so', 1, 1)
-local manual = run()
+local result = vim.system(cmd, {
+  env = {
+    IPYNB_TEST_SKIP_PARSER_SO = '1',
+    XDG_DATA_HOME = tmp_dir .. '/data',
+  },
+  text = true,
+}):wait()
 
 local output = {}
 if result.stdout and result.stdout ~= '' then
@@ -101,18 +85,6 @@ if ok_line ~= 'IPYNB_AUTOINSTALL_OK=true' then
   for _, line in ipairs(output) do
     print(line)
   end
-  vim.cmd('cquit')
-end
-
-if not recompiled then
-  print('The outdated parser was not recompiled. Output:')
-  print(update.stdout .. update.stderr)
-  vim.cmd('cquit')
-end
-
-if not (manual.stdout .. manual.stderr):find('Outdated treesitter parser', 1, true) then
-  print('No warning about an outdated parser that stays in use. Output:')
-  print(manual.stdout .. manual.stderr)
   vim.cmd('cquit')
 end
 

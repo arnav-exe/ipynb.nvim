@@ -443,14 +443,16 @@ The parser should auto-compile on first load. If it fails:
 
 **Outdated parser**
 
-After an update that changes the parser's sources, the parser is recompiled the next time Neovim
-starts. This needs the `main` branch of nvim-treesitter. If a warning says that the parser is still
-outdated, delete the file that it names or compile it again. To compile without nvim-treesitter, run
-this in the plugin's directory and restart Neovim:
+When an update has changed the parser's sources, the plugin recompiles the parser at the next start of
+Neovim, with `cc`. If that fails, the old parser stays in use and a warning appears at every start. An
+old parser can crash Neovim, so compile it yourself:
 
-```sh
-mkdir -p parser && cc -O2 -shared -fPIC -I tree-sitter-ipynb/src tree-sitter-ipynb/src/*.c -o parser/ipynb.so
-```
+1. Run `:echo nvim_get_runtime_file('parser/ipynb.*', 0)[0]` to see which file Neovim loads.
+2. In the plugin's directory, write a new parser to that file, then restart Neovim:
+
+   ```sh
+   cc -O2 -shared -fPIC -I tree-sitter-ipynb/src tree-sitter-ipynb/src/*.c -o /path/from/step/1
+   ```
 
 **No LSP**
 
