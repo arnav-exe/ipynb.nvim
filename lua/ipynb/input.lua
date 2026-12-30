@@ -63,8 +63,9 @@ function M.request(state, request, on_submit, on_cancel)
   local is_password = request and request.password == true
 
   if is_password then
-    local ok, value = pcall(vim.fn.inputsecret, prompt)
-    if ok then
+    -- A cancelled prompt returns cancelreturn, by default the same "" as an empty password.
+    local ok, value = pcall(vim.fn.inputsecret, { prompt = prompt, cancelreturn = vim.NIL })
+    if ok and value ~= vim.NIL then
       on_submit(value or "")
     else
       if on_cancel then
