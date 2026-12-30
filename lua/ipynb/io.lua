@@ -15,6 +15,211 @@ local function ensure_dict(t)
   return t
 end
 
+-- What the text of a notebook says and Lua tables cannot hold, looked up by table.
+-- encode_json() uses it to leave alone what the user did not change.
+local weak_keys = { __mode = 'k' }
+local key_ranks = setmetatable({}, weak_keys) -- position of each key, if they are not sorted
+local number_texts = setmetatable({}, weak_keys) -- numbers as written, since Lua has only doubles
+local cell_ranks = setmetatable({}, weak_keys) -- by metadata of a cell: key_ranks of the cell itself
+local styles = setmetatable({}, weak_keys) -- by metadata of a notebook: JsonStyle
+
+---@class JsonStyle
+---@field newline string
+---@field indent string
+---@field eof string What follows the last bracket
+---@field strings table<string, string> Strings with other escapes than encode_string() uses
+---@field rank? table<string, integer> key_ranks of the outermost object
+
+---@type JsonStyle
+local nbformat_style = { newline = '\n', indent = ' ', eof = '\n', strings = {} }
+
+local empty_dict_mt = getmetatable(vim.empty_dict())
+local escapes = { ['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+
+---@param str string
+---@return string
+local function encode_string(str)
+  return '"' .. str:gsub('[%z\1-\31"\\]', function(char)
+    return escapes[char] or ('\\u%04x'):format(char:byte())
+  end) .. '"'
+end
+
+---@param num number
+---@return string
+local function encode_number(num)
+  if num ~= num then
+    return 'NaN'
+  elseif math.abs(num) == math.huge then
+    return num > 0 and 'Infinity' or '-Infinity'
+  elseif num % 1 == 0 and math.abs(num) < 1e16 then
+    return ('%.0f'):format(num)
+  end
+  -- The shortest text that is read back as the same number
+  local text
+  for precision = 15, 17 do
+    text = ('%.' .. precision .. 'g'):format(num)
+    if tonumber(text) == num then
+      break
+    end
+  end
+  return text
+end
+
+---Encode like nbformat.write (sorted keys, 1-space indent, compact empty
+---containers), except for what the file had in another style
+---@param value any
+---@param nl string Line break plus the current indentation
+---@param style JsonStyle
+---@return string
+local function encode_json(value, nl, style)
+  if type(value) == 'string' then
+    return style.strings[value] or encode_string(value)
+  elseif type(value) == 'number' then
+    return encode_number(value)
+  elseif type(value) ~= 'table' then
+    return vim.json.encode(value)
+  elseif next(value) == nil then
+    return getmetatable(value) == empty_dict_mt and '{}' or '[]'
+  end
+
+  local inner = nl .. style.indent
+  local texts = number_texts[value] or {}
+  local function encode_item(key)
+    -- The text is outdated if the number was changed since
+    if texts[key] and tonumber(texts[key]) == value[key] then
+      return texts[key]
+    end
+    return encode_json(value[key], inner, style)
+  end
+
+  local items = {}
+  if vim.islist(value) then
+    for i = 1, #value do
+      items[i] = encode_item(i)
+    end
+    return '[' .. inner .. table.concat(items, ',' .. inner) .. nl .. ']'
+  end
+
+  local keys = vim.tbl_keys(value)
+  local rank = key_ranks[value] or {}
+  table.sort(keys, function(a, b)
+    local rank_a, rank_b = rank[a] or 0, rank[b] or 0
+    if rank_a == rank_b then
+      return a < b
+    end
+    return rank_a < rank_b
+  end)
+  for i, key in ipairs(keys) do
+    items[i] = encode_json(key, inner, style) .. ': ' .. encode_item(key)
+  end
+  return '{' .. inner .. table.concat(items, ',' .. inner) .. nl .. '}'
+end
+
+---Record how a notebook is written: fills key_ranks and number_texts
+---@param json_str string Valid JSON
+---@param notebook table The same, decoded
+---@return JsonStyle
+local function read_style(json_str, notebook)
+  local newline, indent = json_str:match('^%s*{(\r?\n)([ \t]*)"')
+  -- A file without line breaks gets the layout of nbformat
+  local style = { newline = newline or '\n', indent = indent or ' ', strings = {} }
+  local pos = 1
+
+  ---Go to the next token. The JSON is valid, so separators say nothing new.
+  ---@return string char Its first character
+  local function next_token()
+    pos = json_str:find('[^%s,:]', pos)
+    return json_str:sub(pos, pos)
+  end
+
+  ---@return string
+  local function read_string()
+    local start = pos
+    repeat
+      pos = json_str:find('["\\]', pos + 1)
+      local closed = json_str:sub(pos, pos) == '"'
+      pos = pos + 1
+    until closed
+    local text = json_str:sub(start, pos - 1)
+    if not text:find('\\', 1, true) then
+      return text:sub(2, -2)
+    end
+    local str = vim.json.decode(text)
+    if text:find('\\[/u]') and encode_string(str) ~= text then
+      style.strings[str] = text
+    end
+    return str
+  end
+
+  ---@param parent table
+  ---@param key string|integer
+  local function read_value(parent, key)
+    local char = next_token()
+    if char == '"' then
+      read_string()
+    elseif char == '{' or char == '[' then
+      -- If an object has a key twice, only the last value was decoded
+      local value = type(parent[key]) == 'table' and parent[key] or {}
+      local rank, count, sorted, previous = {}, 0, true, ''
+      pos = pos + 1
+      while not next_token():find('[%]}]') do
+        count = count + 1
+        local item = count
+        if char == '{' then
+          item = read_string()
+          rank[item] = count
+          sorted = sorted and previous <= item
+          previous = item
+        end
+        read_value(value, item)
+      end
+      pos = pos + 1
+      key_ranks[value] = not sorted and rank or nil
+    else
+      local text = json_str:match('^[^%s,%]}]+', pos)
+      pos = pos + #text
+      local num = type(parent[key]) == 'number' and tonumber(text)
+      -- encode_number() writes short integers the same way. They are recorded
+      -- too if there is a record, which may be of an earlier value of this key.
+      if num and (number_texts[parent] or #text > 15 or text:find('[^%d-]')) then
+        number_texts[parent] = number_texts[parent] or {}
+        number_texts[parent][key] = text
+        parent[key] = num -- vim.json.decode() stops at 2^63
+      end
+    end
+  end
+
+  read_value({ notebook }, 1)
+  style.eof = json_str:sub(pos)
+  style.rank = key_ranks[notebook]
+  return style
+end
+
+---Keep what was recorded for a table when its contents move to another one
+---@param from table|nil
+---@param to table
+local function copy_layout(from, to)
+  key_ranks[to] = key_ranks[from]
+  number_texts[to] = number_texts[from]
+  cell_ranks[to] = cell_ranks[from]
+end
+
+---vim.deepcopy() for outputs, metadata and attachments, which also keeps their layout
+---@generic T
+---@param value T
+---@return T
+function M.deepcopy(value)
+  if type(value) ~= 'table' then
+    return value
+  end
+  local copy = setmetatable({}, getmetatable(value))
+  copy_layout(value, copy)
+  for k, v in pairs(value) do
+    copy[k] = M.deepcopy(v)
+  end
+  return copy
+end
+
 ---Create default metadata for a new notebook
 ---@param kernel_name string|nil Kernel name (default: "python3")
 ---@return table metadata
@@ -59,12 +264,13 @@ end
 ---@return Cell[], table metadata, table<string, boolean> cell_ids
 ---@param json_str? string Contents already read by the caller
 function M.read_ipynb(path, json_str)
-  json_str = json_str or table.concat(vim.fn.readfile(path), '\n')
+  json_str = json_str or table.concat(vim.fn.readfile(path, 'b'), '\n')
 
   local ok, notebook = pcall(vim.json.decode, json_str)
   if not ok then
     error('Failed to parse notebook JSON: ' .. tostring(notebook))
   end
+  local style = read_style(json_str, notebook)
 
   -- Assign IDs against a live "already used" set so malformed notebooks with
   -- duplicate IDs are repaired during load. The first valid occurrence wins.
@@ -97,6 +303,7 @@ function M.read_ipynb(path, json_str)
       attachments = nb_cell.attachments,
     }
     table.insert(cells, cell)
+    cell_ranks[cell.metadata] = key_ranks[nb_cell]
   end
 
   -- Extract notebook metadata, preserving ALL fields (Colab, Kaggle, widgets, etc.)
@@ -108,6 +315,10 @@ function M.read_ipynb(path, json_str)
     kernelspec = default.kernelspec,
     language_info = default.language_info,
   })
+  styles[metadata] = style
+  copy_layout(nb_meta, metadata)
+  copy_layout(nb_meta.kernelspec, metadata.kernelspec)
+  copy_layout(nb_meta.language_info, metadata.language_info)
 
   -- Auto-upgrade to nbformat 4.5 (cell IDs required per JEP 62)
   metadata.nbformat = notebook.nbformat or default.nbformat
@@ -116,29 +327,16 @@ function M.read_ipynb(path, json_str)
   return cells, metadata, existing_ids, generated_ids
 end
 
+-- Python's splitlines(), which nbformat uses, ends lines at more than \n
+local line_end = vim.lpeg.P('\r\n') + vim.lpeg.S('\n\r\v\f\28\29\30') + '\194\133' + '\226\128\168' + '\226\128\169'
+local line = vim.lpeg.C((1 - line_end) ^ 0 * line_end + (1 - line_end) ^ 1)
+local source_lines = vim.lpeg.Ct(line ^ 0)
+
 ---Split source string into array of lines (matches nbformat/splitlines behavior)
 ---@param source string
 ---@return string[]
 local function split_source(source)
-  if source == '' then
-    return {}
-  end
-
-  local source_lines = {}
-  local lines = vim.split(source, '\n', { plain = true })
-
-  for i, line in ipairs(lines) do
-    if i < #lines then
-      -- Not the last element - add newline back
-      table.insert(source_lines, line .. '\n')
-    elseif line ~= '' then
-      -- Last element: only include if non-empty
-      -- (empty last element means source ended with \n, already captured above)
-      table.insert(source_lines, line)
-    end
-  end
-
-  return source_lines
+  return source_lines:match(source)
 end
 
 ---Write cells back to .ipynb format
@@ -156,8 +354,6 @@ function M.write_ipynb(path, cells, metadata)
 
   local nb_cells = {}
   for _, cell in ipairs(cells) do
-    local source_lines = split_source(cell.source)
-
     -- Use existing ID, or generate if missing (safety net)
     local id = cell.id
     if not id then
@@ -168,18 +364,19 @@ function M.write_ipynb(path, cells, metadata)
     local nb_cell = {
       id = id,
       cell_type = cell.type,
-      source = source_lines,
+      source = split_source(cell.source),
       metadata = ensure_dict(cell.metadata),
     }
 
     if cell.type == 'code' then
       nb_cell.outputs = cell.outputs or {}
-      nb_cell.execution_count = cell.execution_count
+      nb_cell.execution_count = cell.execution_count or vim.NIL -- required by nbformat, null if never run
     else
       -- nbformat does not allow attachments on code cells
       nb_cell.attachments = cell.attachments
     end
 
+    key_ranks[nb_cell] = cell_ranks[cell.metadata]
     table.insert(nb_cells, nb_cell)
   end
 
@@ -194,6 +391,7 @@ function M.write_ipynb(path, cells, metadata)
         nb_metadata[k] = v
       end
     end
+    copy_layout(metadata, nb_metadata)
   end
 
   -- Ensure required fields have defaults
@@ -207,12 +405,12 @@ function M.write_ipynb(path, cells, metadata)
     nbformat_minor = metadata and metadata.nbformat_minor or default.nbformat_minor,
   }
 
-  local json_str = vim.json.encode(notebook)
-  -- Pretty format JSON for readability
-  json_str = M.pretty_json(json_str)
+  local style = styles[metadata] or nbformat_style
+  key_ranks[notebook] = style.rank
+  local json_str = encode_json(notebook, style.newline, style) .. style.eof
 
-  vim.fn.writefile(vim.split(json_str, '\n'), path)
-  return vim.fn.sha256(json_str .. '\n')
+  vim.fn.writefile(vim.split(json_str, '\n'), path, 'b')
+  return vim.fn.sha256(json_str)
 end
 
 ---Convert cells to facade format with explicit start/end delimiters
@@ -499,56 +697,6 @@ function M.save_notebook(buf, path)
   state.metadata_unsaved = nil
 
   vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
-end
-
----Simple JSON pretty printer
----@param json_str string
----@return string
-function M.pretty_json(json_str)
-  local indent = 0
-  local result = {}
-  local in_string = false
-  local escape_next = false
-
-  for i = 1, #json_str do
-    local char = json_str:sub(i, i)
-
-    if escape_next then
-      table.insert(result, char)
-      escape_next = false
-    elseif char == '\\' and in_string then
-      table.insert(result, char)
-      escape_next = true
-    elseif char == '"' then
-      table.insert(result, char)
-      in_string = not in_string
-    elseif not in_string then
-      if char == '{' or char == '[' then
-        indent = indent + 1
-        table.insert(result, char)
-        table.insert(result, '\n')
-        table.insert(result, string.rep(' ', indent * 2))
-      elseif char == '}' or char == ']' then
-        indent = indent - 1
-        table.insert(result, '\n')
-        table.insert(result, string.rep(' ', indent * 2))
-        table.insert(result, char)
-      elseif char == ',' then
-        table.insert(result, char)
-        table.insert(result, '\n')
-        table.insert(result, string.rep(' ', indent * 2))
-      elseif char == ':' then
-        table.insert(result, char)
-        table.insert(result, ' ')
-      elseif char ~= ' ' and char ~= '\n' and char ~= '\t' then
-        table.insert(result, char)
-      end
-    else
-      table.insert(result, char)
-    end
-  end
-
-  return table.concat(result)
 end
 
 return M

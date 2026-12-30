@@ -870,8 +870,6 @@ h.run_test('empty_metadata_serializes_as_object_not_array', function()
   local raw = table.concat(vim.fn.readfile(temp_path), '\n')
   vim.fn.delete(temp_path)
 
-  -- Output is pretty-printed, so an empty object/array spans multiple lines,
-  -- e.g. `"metadata": {\n\n},` rather than `"metadata": {}` on one line.
   h.assert_true(
     raw:match('"metadata"%s*:%s*{%s*}') ~= nil,
     'cell/notebook metadata with no entries should serialize as "metadata": {} (object), not []. Raw JSON: '
@@ -970,6 +968,288 @@ h.run_test('cut_and_paste_keeps_everything_but_the_id', function()
   local other = open_cells({ CELLS[4] })
   h.feedkeys('p')
   assert_saved(other, { 4, 1 }, 'pasted into another notebook')
+end)
+
+--------------------------------------------------------------------------------
+-- What :write changes in the file
+--------------------------------------------------------------------------------
+-- Byte for byte what nbformat.write() makes of it, and thus Jupyter
+local JUPYTER = ([==[
+{
+ "cells": [
+  {
+   "attachments": {},
+   "cell_type": "markdown",
+   "id": "note",
+   "metadata": {},
+   "source": [
+    "é 日本 🎉 <b>\"a/b\\c\"</b>\t<DEL>\n",
+    "<LS>",
+    "form feed\f",
+    "\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "new",
+   "metadata": {},
+   "outputs": [],
+   "source": []
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 3,
+   "id": "run",
+   "metadata": {
+    "collapsed": false,
+    "tags": [
+     "x"
+    ]
+   },
+   "outputs": [
+    {
+     "data": {
+      "application/json": {
+       "B": [
+        NaN,
+        Infinity,
+        -Infinity
+       ],
+       "a": [
+        1700000000123456789,
+        12345678901234567890,
+        1e+16,
+        1e-07,
+        0.30000000000000004,
+        -0.0,
+        1.0
+       ],
+       "empty": [
+        [],
+        {}
+       ],
+       "é": null
+      }
+     },
+     "metadata": {},
+     "output_type": "display_data"
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "\u001b[31mred\u001b[0m\b\r\n"
+     ]
+    }
+   ],
+   "source": [
+    "x = 1"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "codemirror_mode": {
+    "name": "ipython",
+    "version": 3
+   },
+   "name": "python"
+  },
+  "version": 2.0
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+]==]):gsub('<DEL>', '\127'):gsub('<LS>', '\226\128\168')
+
+-- Own key order, other indentation, escapes that JSON does not need, no line break at the end
+local OTHER_TOOL = [==[
+{
+  "nbformat": 4,
+  "nbformat_minor": 5,
+  "metadata": {
+    "version": 2.0,
+    "kernelspec": {
+      "name": "python3",
+      "language": "python",
+      "display_name": "Python 3"
+    },
+    "language_info": {
+      "name": "python"
+    }
+  },
+  "cells": [
+    {
+      "id": "one",
+      "cell_type": "code",
+      "source": [
+        "print('\u003cb\u003e')\n",
+        "x = '\u00e9'"
+      ],
+      "metadata": {},
+      "execution_count": 1,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "\u003cb\u003e\n"
+          ]
+        }
+      ]
+    }
+  ]
+}]==]
+
+local function open_text(text)
+  local path = vim.fn.tempname() .. '.ipynb'
+  vim.fn.writefile(vim.split(text, '\n'), path, 'b')
+  h.open_notebook_path(path)
+  return path
+end
+
+local function save(path)
+  vim.cmd('write')
+  return table.concat(vim.fn.readfile(path, 'b'), '\n')
+end
+
+h.run_test('saving_without_edits_changes_nothing', function()
+  local test4_5 = table.concat(vim.fn.readfile(h.fixture_path('nbformat/test4.5.ipynb'), 'b'), '\n')
+  for _, text in ipairs({ JUPYTER, test4_5, OTHER_TOOL, (JUPYTER:gsub('\n', '\r\n')) }) do
+    h.assert_eq(save(open_text(text)), text)
+  end
+end)
+
+h.run_test('an_edit_changes_only_its_own_line', function()
+  for text, last_line in pairs({ [JUPYTER] = '"x = 1', [OTHER_TOOL] = [["x = '\u00e9']] }) do
+    local path = open_text(text)
+    h.enter_cell(#h.get_state().cells)
+    h.feedkeys('GA #<Esc>')
+    h.exit_cell()
+    local first, last = text:find(last_line, 1, true)
+    -- An edited line is written as Jupyter would
+    local edited = vim.json.decode('"' .. text:sub(first + 1, last) .. '"')
+    h.assert_eq(save(path), text:sub(1, first) .. edited .. ' #' .. text:sub(last + 1))
+    h.undo()
+    h.assert_eq(save(path), text)
+  end
+end)
+
+local function numbers_notebook(numbers)
+  return ('{"cells": [{"cell_type": "code", "id": "a", "source": ["a"], "execution_count": 1, "metadata": {"n": %s},'
+    .. ' "outputs": [{"output_type": "display_data", "metadata": {}, "data": {"application/json": [%s]}}]},'
+    .. ' {"cell_type": "raw", "id": "b", "metadata": {}, "source": []}],'
+    .. ' "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'):format(numbers[1], table.concat(numbers, ', '))
+end
+
+---The numbers in the output of the notebook's only code cell
+local function saved_numbers(path)
+  return vim.split(save(path):match('"application/json": %[%s*(.-)%s*%]'), ',%s*')
+end
+
+h.run_test('notebook_with_nan_can_be_saved', function()
+  local numbers = { 'NaN', 'Infinity', '-Infinity' }
+  local path = open_text(numbers_notebook(numbers))
+  h.enter_cell(1)
+  h.append_line_to_edit('b')
+  h.exit_cell()
+  h.assert_eq(table.concat(saved_numbers(path), ' '), table.concat(numbers, ' '))
+  h.assert_false(vim.bo.modified, 'saved')
+end)
+
+h.run_test('saving_keeps_numbers_as_they_are_written', function()
+  local numbers = {
+    '1700000000123456789', '1700000000123456790', '12345678901234567890', '9007199254740993', '-9223372036854775809',
+    '0.30000000000000004', '3.141592653589793', '1.0', '-0.0', '1e22', '1E-7', '5e-324', '1000000000000000.0', '0', '-12', '100000000000000',
+  }
+  local path = open_text(numbers_notebook(numbers))
+  h.assert_eq(table.concat(saved_numbers(path), ' '), table.concat(numbers, ' '))
+  h.assert_true(save(path):find('"n": 1700000000123456789\n', 1, true) ~= nil, 'cell metadata')
+
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  h.feedkeys('ddp')
+  h.assert_eq(table.concat(saved_numbers(path), ' '), table.concat(numbers, ' '), 'cut and paste')
+  h.assert_true(save(path):find('"n": 1700000000123456789\n', 1, true) ~= nil, 'cell metadata after cut and paste')
+
+  h.get_state().cells[2].metadata.n = 0.1 + 0.2
+  h.assert_true(save(path):find('"n": 0.30000000000000004\n', 1, true) ~= nil, 'changed since it was read')
+end)
+
+-- Not valid in a notebook, but it can be opened: the last value counts.
+h.run_test('object_with_the_same_key_again_keeps_the_last_value', function()
+  local path = open_text((numbers_notebook({ '1' }):gsub('"n": 1', '"n": {"b": 1.5, "a": 1}, "n": 2.0, "m": 3.0, "m": {"b": 2.0, "a": 1}')))
+  h.assert_true(save(path):find('"n": 2.0,\n    "m": {\n     "b": 2.0,\n     "a": 1\n    }\n', 1, true) ~= nil, save(path))
+
+  local values = { '1', '1.5', '12345678901234567890', 'NaN', 'null', 'true', '"s"', '{"b": 1.5, "a": 1}', '{"a": 2}', '[1.5, 2]', '[1]' }
+  local objects = {}
+  for _, a in ipairs(values) do
+    for _, b in ipairs(values) do
+      table.insert(objects, ('{"n": %s, "n": %s}'):format(a, b))
+      for _, c in ipairs(values) do
+        table.insert(objects, ('{"n": %s, "n": %s, "n": %s}'):format(a, b, c))
+      end
+    end
+  end
+  path = open_text((numbers_notebook({ '1' }):gsub('"n": 1', '"n": [' .. table.concat(objects, ', ') .. ']')))
+  local saved = vim.json.decode(save(path)).cells[1].metadata.n
+  for i, object in ipairs(objects) do
+    h.assert_eq(vim.inspect(saved[i]), vim.inspect(vim.json.decode(object)), object)
+  end
+end)
+
+h.run_test('code_cells_never_run_are_saved_with_a_null_execution_count', function()
+  local function assert_all_null(path, count)
+    local _, nulls = save(path):gsub('"execution_count": null', '')
+    h.assert_eq(nulls, count)
+  end
+
+  local path = open_cells({ CELLS[1], CELLS[2] })
+  vim.cmd('NotebookInsertCellBelow')
+  vim.cmd('stopinsert')
+  if h.is_in_edit_float() then
+    h.exit_cell()
+  end
+  assert_all_null(path, 1)
+  vim.cmd('NotebookClearAllOutputs')
+  assert_all_null(path, 2)
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd('NotebookMakeCode')
+  assert_all_null(path, 3)
+
+  local new = vim.fn.tempname() .. '.ipynb'
+  local state = h.open_notebook_path(new)
+  h.assert_eq(save(new), ([==[
+{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "%s",
+   "metadata": {},
+   "outputs": [],
+   "source": []
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+]==]):format(state.cells[1].id))
 end)
 
 --------------------------------------------------------------------------------

@@ -271,8 +271,9 @@ local function handle_message(state, msg)
     kernel.execution_state = "idle"
     redraw_execution(state)
 
-    -- Update language from kernelspec if provided and different
-    if msg.language then
+    -- Update language from kernelspec if provided and different.
+    -- Not if another kernel was chosen while this one started.
+    if msg.language and msg.kernel_name == M.get_kernel_name(state) then
       local lang = msg.language:lower()  -- treesitter needs lowercase
       local current_lang = state.metadata
         and state.metadata.language_info
@@ -584,26 +585,30 @@ function M.get_kernel_name(state)
   return "python3"
 end
 
----Map kernel name to language name for treesitter injection
+---Guess the language of a kernel from its name
 ---@param kernel_name string Kernel name (e.g., "python3", "julia-1.9")
----@return string language name for treesitter (e.g., "python", "julia")
+---@return string|nil language name for treesitter (e.g., "python", "julia"), nil if the name does not tell
 local function kernel_to_language(kernel_name)
   if kernel_name:match('^python') then
     return 'python'
   elseif kernel_name:match('^julia') then
     return 'julia'
-  elseif kernel_name:match('^ir') or kernel_name:match('^r') then
+  elseif kernel_name:match('^i?r%f[%A]') then
     return 'r'
-  else
-    return kernel_name:lower()
   end
 end
 
 ---Set the kernel name in notebook metadata
 ---@param state NotebookState
 ---@param kernel_name string Kernel name (e.g., "python3", "conda-ml")
-function M.set_kernel_name(state, kernel_name)
-  local lang = kernel_to_language(kernel_name)
+---@param spec table|nil Entry of this kernel in list_kernels(), nil if it is not installed or Jupyter could not be asked
+function M.set_kernel_name(state, kernel_name, spec)
+  local lang = spec and spec.language and spec.language:lower() -- treesitter needs lowercase
+  if not lang or lang == '' then
+    local info = state.metadata and state.metadata.language_info
+    -- A notebook that was never saved has only the default language, so there the name says more.
+    lang = not state.disk_hash and kernel_to_language(kernel_name) or info and info.name or 'python'
+  end
 
   -- Update kernelspec metadata
   if not state.metadata then
@@ -616,10 +621,7 @@ function M.set_kernel_name(state, kernel_name)
     }
   else
     state.metadata.kernelspec.name = kernel_name
-    if state.metadata.kernelspec.display_name == 'Python 3' or
-       state.metadata.kernelspec.display_name:match('^python') then
-      state.metadata.kernelspec.display_name = kernel_name
-    end
+    state.metadata.kernelspec.display_name = spec and spec.display_name or kernel_name
   end
 
   state.metadata_unsaved = true

@@ -309,6 +309,7 @@ function M.cut_cell(state)
 
   local cells_mod = require('ipynb.cells')
   local facade_mod = require('ipynb.facade')
+  local io_mod = require('ipynb.io')
 
   local cell_idx, cell = get_cell_at_cursor(state)
 
@@ -317,10 +318,10 @@ function M.cut_cell(state)
     cell_register = {
       type = cell.type,
       source = cell.source,
-      outputs = cell.outputs and vim.deepcopy(cell.outputs) or nil,
+      outputs = cell.outputs and io_mod.deepcopy(cell.outputs) or nil,
       execution_count = cell.execution_count,
-      metadata = vim.deepcopy(cell.metadata),
-      attachments = vim.deepcopy(cell.attachments),
+      metadata = io_mod.deepcopy(cell.metadata),
+      attachments = io_mod.deepcopy(cell.attachments),
     }
 
     facade_mod.delete_cell(state, cell_idx)
@@ -343,6 +344,7 @@ function M.paste_cell(state, position)
   end
 
   local facade_mod = require('ipynb.facade')
+  local io_mod = require('ipynb.io')
 
   local cell_idx = get_cell_at_cursor(state) or #state.cells
 
@@ -353,10 +355,10 @@ function M.paste_cell(state, position)
   local new_cell = state.cells[new_idx]
   new_cell.source = cell_register.source
   new_cell.execution_count = cell_register.execution_count
-  new_cell.metadata = vim.deepcopy(cell_register.metadata)
-  new_cell.attachments = vim.deepcopy(cell_register.attachments)
+  new_cell.metadata = io_mod.deepcopy(cell_register.metadata)
+  new_cell.attachments = io_mod.deepcopy(cell_register.attachments)
   if cell_register.outputs then
-    new_cell.outputs = vim.deepcopy(cell_register.outputs)
+    new_cell.outputs = io_mod.deepcopy(cell_register.outputs)
   end
 
   -- Refresh to show pasted content
