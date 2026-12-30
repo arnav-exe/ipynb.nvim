@@ -256,6 +256,17 @@ function M.attach_lsp(state)
         modeline = false,
       })
     end)
+
+    -- A server that was already running attached when create_shadow set the filetype, before the
+    -- LspAttach autocmd for the facade existed.
+    for _, client in ipairs(vim.lsp.get_clients({ bufnr = state.shadow_buf })) do
+      vim.api.nvim_exec_autocmds('LspAttach', {
+        group = 'ipynb_lsp_attach_' .. state.shadow_buf,
+        buffer = state.shadow_buf,
+        modeline = false,
+        data = { client_id = client.id },
+      })
+    end
   end)
 end
 
