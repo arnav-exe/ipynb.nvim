@@ -441,6 +441,17 @@ The parser should auto-compile on first load. If it fails:
 - Ensure nvim-treesitter is installed
 - Run `:TSInstall! ipynb` to manually compile
 
+**Outdated parser**
+
+After an update that changes the parser's sources, the parser is recompiled the next time Neovim
+starts. This needs the `main` branch of nvim-treesitter. If a warning says that the parser is still
+outdated, delete the file that it names or compile it again. To compile without nvim-treesitter, run
+this in the plugin's directory and restart Neovim:
+
+```sh
+mkdir -p parser && cc -O2 -shared -fPIC -I tree-sitter-ipynb/src tree-sitter-ipynb/src/*.c -o parser/ipynb.so
+```
+
 **No LSP**
 
 Ensure you have a language server installed for the notebook's language.

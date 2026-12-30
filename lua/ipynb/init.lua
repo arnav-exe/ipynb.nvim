@@ -11,6 +11,20 @@ local function parser_available()
   return ok
 end
 
+---Get the parser that Neovim would load, if it was compiled before its sources last changed
+---@param parser_dir string
+---@return string|nil path
+local function outdated_parser(parser_dir)
+  local path = vim.api.nvim_get_runtime_file('parser/ipynb.*', false)[1]
+  local compiled = path and vim.uv.fs_stat(path)
+  for _, name in ipairs({ 'parser.c', 'scanner.c' }) do
+    local source = vim.uv.fs_stat(parser_dir .. '/src/' .. name)
+    if compiled and source and source.mtime.sec > compiled.mtime.sec then
+      return path
+    end
+  end
+end
+
 ---Register custom directive for dynamic language injection
 ---This allows the injection query to read the language from a buffer variable
 local function setup_injection_directive()
@@ -47,6 +61,23 @@ local function setup_treesitter()
       }
     end,
   })
+
+  -- Recompile the parser after an update of its sources. This has to wait for the result, because
+  -- Neovim cannot replace a parser once it is loaded.
+  if outdated_parser(parser_dir) then
+    vim.notify('[ipynb.nvim] Recompiling outdated treesitter parser...', vim.log.levels.INFO)
+    -- Fails without the main branch of nvim-treesitter
+    pcall(function()
+      require('nvim-treesitter').install('ipynb', { force = true }):wait(60000)
+    end)
+    local path = outdated_parser(parser_dir)
+    if path then
+      vim.notify(
+        '[ipynb.nvim] Outdated treesitter parser, which can crash Neovim: ' .. path .. '\nSee :help ipynb-outdated-parser',
+        vim.log.levels.WARN
+      )
+    end
+  end
 
   -- Check if parser is already compiled and available
   if parser_available() then
