@@ -222,7 +222,11 @@ local function replace_buf_lines(buf, lines)
   if not was_modifiable then
     vim.bo[buf].modifiable = true
   end
+  -- Not undoable: `:undo` would bring back what the buffer held before, at first nothing
+  local undolevels = vim.bo[buf].undolevels
+  vim.bo[buf].undolevels = -1
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].undolevels = undolevels
   vim.bo[buf].modified = false
   if not was_modifiable then
     vim.bo[buf].modifiable = false
