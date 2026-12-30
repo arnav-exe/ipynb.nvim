@@ -168,6 +168,8 @@ function M.setup(opts)
     pattern = '*.ipynb',
     group = vim.api.nvim_create_augroup('NotebookWrite', { clear = true }),
     callback = function(args)
+      -- :w other.ipynb in a cell: the edit buffer has its own handler (see edit.lua)
+      if require('ipynb.state').get_from_edit_buf(args.buf) then return end
       require('ipynb.io').save_notebook(args.buf, args.file)
     end,
   })
