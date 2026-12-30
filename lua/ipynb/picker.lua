@@ -30,6 +30,9 @@ function M.jump_to_cell()
       end
     end
 
+    -- The default vim.ui.select rejects text with a NUL, so show it as Vim does
+    preview = preview:gsub('%z', '^@')
+
     -- Truncate long previews
     if #preview > 60 then
       preview = preview:sub(1, 57) .. '...'
