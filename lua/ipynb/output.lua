@@ -381,9 +381,12 @@ function M.clear_outputs(state, cell_idx)
     require('ipynb.edit').refresh_after_output(state, cell_idx)
   end
 
+  if cell.outputs and #cell.outputs > 0 then
+    cell.outputs_unsaved = true
+    require('ipynb.state').mark_if_unsaved(state)
+  end
   cell.outputs = {}
   cell._stream_state = nil
-  cell.outputs_unsaved = true
 end
 
 ---Clear all outputs

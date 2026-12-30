@@ -248,17 +248,20 @@ h.run_test('output_while_unloaded_shows_on_return', function()
     vim.o.hidden = false
     start_echo_bridge(state, 300)
     h.assert_true(kernel.execute(state, 1), 'Execute should reach the kernel')
+    vim.cmd('write') -- a run is an unsaved change, which 'nohidden' does not let you leave
     vim.cmd('enew')
     h.assert_false(vim.api.nvim_buf_is_loaded(buf), 'Leaving should unload the notebook buffer')
     h.assert_true(state_mod.get(buf) == state, 'Unloading should keep the notebook state')
     h.assert_true(vim.wait(5000, function()
       return #state.cells[1].outputs > 0
     end, 10), 'Output should arrive while unloaded')
+    h.assert_true(vim.bo[buf].modified, 'Quitting should warn about the output')
 
     vim.cmd('buffer ' .. buf)
     h.assert_true(state_mod.get(buf) == state, 'Returning should reuse the notebook state')
     h.assert_true(state.kernel.connected, 'The kernel should still be attached')
     h.assert_eq(output_text(state.cells[1]), 'ran a = 1\n')
+    h.assert_true(vim.bo[buf].modified, 'The output is still unsaved')
   end, debug.traceback)
   vim.o.hidden = hidden
   stop_echo_bridge(state)
