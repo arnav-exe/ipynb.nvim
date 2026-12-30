@@ -38,6 +38,11 @@ static bool check_end_marker(TSLexer *lexer) {
 }
 
 bool tree_sitter_ipynb_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+  // No token starts at the end of the file. Ask eof(): lookahead is also 0 for a NUL in the text.
+  if (lexer->eof(lexer)) {
+    return false;
+  }
+
   // Check for cell end marker: # <</ipynb_nvim>>
   if (valid_symbols[CELL_END]) {
     if (lexer->lookahead == '#') {
@@ -65,7 +70,7 @@ bool tree_sitter_ipynb_external_scanner_scan(void *payload, TSLexer *lexer, cons
     }
 
     // Consume until newline (including empty lines within cells)
-    while (lexer->lookahead != '\n' && lexer->lookahead != 0) {
+    while (lexer->lookahead != '\n' && !lexer->eof(lexer)) {
       advance(lexer);
     }
 
@@ -77,7 +82,7 @@ bool tree_sitter_ipynb_external_scanner_scan(void *payload, TSLexer *lexer, cons
     }
 
     // Handle EOF without trailing newline - only if we consumed something
-    if (lexer->lookahead == 0) {
+    if (lexer->eof(lexer)) {
       lexer->result_symbol = CONTENT_LINE;
       return true;
     }
