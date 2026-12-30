@@ -389,7 +389,8 @@ local function handle_message(state, msg)
     end
 
   elseif msg_type == "interrupted" then
-    reset_execution(state)
+    -- The signal was sent, but a cell can catch it and go on. The kernel reports
+    -- the end of the running cell and of every cell that it skips after it.
     close_input_prompt(state)
     vim.schedule(function()
       vim.notify("Kernel interrupted", vim.log.levels.INFO)
