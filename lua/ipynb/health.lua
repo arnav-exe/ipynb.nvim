@@ -34,13 +34,19 @@ local function check_treesitter()
     health.error('nvim-treesitter is not installed', {
       'Install nvim-treesitter: https://github.com/nvim-treesitter/nvim-treesitter',
     })
-    return
   end
 
   -- Check ipynb parser
   local parser_ok = pcall(vim.treesitter.language.inspect, 'ipynb')
   if parser_ok then
     health.ok('ipynb tree-sitter parser is installed')
+
+    local buf = vim.api.nvim_create_buf(false, true)
+    local err = require('ipynb').try_highlighter(buf)
+    vim.api.nvim_buf_delete(buf, { force = true })
+    if err then
+      health.error('Notebooks cannot be highlighted: ' .. err)
+    end
   else
     -- Check if parser source exists
     local plugin_root = util.get_plugin_root()

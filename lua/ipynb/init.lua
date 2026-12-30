@@ -36,11 +36,12 @@ local function compile_parser(path, parser_dir)
   -- Not in the parser folder, where nvim-treesitter takes every file for a parser
   local new = ('%s/ipynb-%d.so'):format(vim.fn.fnamemodify(path, ':h:h'), vim.uv.hrtime())
   local cmd = { 'cc', '-O2', '-shared', '-fPIC', '-I', src, src .. '/parser.c', src .. '/scanner.c', '-o', new }
-  local ok, result = pcall(function()
-    return vim.system(cmd):wait(60000)
+  local ok, compiled = pcall(function()
+    -- Without pipes, because wait() waits for all processes that have them open, also after a timeout
+    return vim.system(cmd, { stdout = false, stderr = false }):wait(10000).code == 0
   end)
   -- loadlib() does not register the parser with Neovim
-  if ok and result.code == 0 and package.loadlib(new, 'tree_sitter_ipynb') and vim.uv.fs_rename(new, path) then
+  if ok and compiled and package.loadlib(new, 'tree_sitter_ipynb') and vim.uv.fs_rename(new, path) then
     return true
   end
   vim.uv.fs_unlink(new)
@@ -122,6 +123,27 @@ function M.ensure_parser()
     end
   end
   vim.notify('[ipynb.nvim] No parser, see :help ipynb-no-parser', vim.log.levels.WARN)
+end
+
+---Start the highlighter, if there is a parser
+---@param buf number
+---@return string|nil err
+function M.try_highlighter(buf)
+  local ok, err = pcall(function()
+    vim.treesitter.query.get('ipynb', 'injections') -- start() does not say what is wrong with this one
+    vim.treesitter.start(buf, 'ipynb')
+  end)
+  -- ensure_parser() tells the user about a missing parser
+  return not ok and parser_available() and err or nil
+end
+
+---Highlight a notebook, which also works without, but then has no folds either
+---@param buf number
+function M.start_highlighter(buf)
+  local err = M.try_highlighter(buf)
+  if err then
+    vim.notify_once('[ipynb.nvim] No highlighting: ' .. err, vim.log.levels.ERROR)
+  end
 end
 
 ---Setup the notebook plugin

@@ -66,8 +66,7 @@ function M.create(state, buf)
 
   -- Start treesitter highlighting for the notebook grammar
   -- This enables syntax highlighting via our custom parser and injection queries
-  -- Without the parser the notebook works too, only without highlighting and folds
-  pcall(vim.treesitter.start, buf, 'ipynb')
+  require('ipynb').start_highlighter(buf)
 
   -- Create shadow buffer for LSP (also installs global LSP proxy)
   local lsp_mod = require('ipynb.lsp')

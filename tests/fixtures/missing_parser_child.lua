@@ -30,6 +30,10 @@ if path_with_cc then
   vim.env.PATH = path_with_cc
   vim.cmd('edit')
   result.highlighted_after_reload = is_highlighted()
+  result.all_messages = messages
+
+  vim.cmd('checkhealth ipynb')
+  result.health = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
 end
 
 print('result=' .. vim.json.encode(result))

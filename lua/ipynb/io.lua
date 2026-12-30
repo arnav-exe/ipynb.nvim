@@ -581,7 +581,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
 
   -- :edit! unloads the buffer first, which detaches its highlighter.
   if not vim.treesitter.highlighter.active[state.facade_buf] then
-    pcall(vim.treesitter.start, state.facade_buf, 'ipynb')
+    require('ipynb').start_highlighter(state.facade_buf)
   end
   -- Like opening, reloading starts a fresh undo history: undo only restores
   -- text, so undoing past a reload would bring back the old cells without

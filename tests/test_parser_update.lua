@@ -36,6 +36,8 @@ local function make_path(name, cc)
 end
 local no_cc = make_path('no_cc')
 local failing_cc = make_path('failing_cc', { '#!/bin/sh', 'for last; do :; done', 'echo half > "$last"', 'exit 1' })
+-- The compiler driver is gone, but one of its processes hangs and has the output open
+local lingering_cc = make_path('lingering_cc', { '#!/bin/sh', vim.fn.exepath('sleep') .. ' 30 &', 'exit 1' })
 -- Like one for another architecture: it succeeds, but Neovim cannot load the result
 local wrong_cc = make_path('wrong_cc', { '#!/bin/sh', 'for last; do :; done', 'echo wrong > "$last"' })
 
@@ -164,6 +166,7 @@ end)
 for name, case in pairs({
   no_compiler = { no_cc, '[ipynb.nvim] Install a C compiler (cc), then :e' },
   failing_compiler = { failing_cc, '[ipynb.nvim] No parser, see :help ipynb-no-parser' },
+  compiler_that_leaves_a_process = { lingering_cc, '[ipynb.nvim] No parser, see :help ipynb-no-parser' },
   wrong_compiler = { wrong_cc, '[ipynb.nvim] No parser, see :help ipynb-no-parser' },
 }) do
   h.run_test('notebook_works_without_parser_with_' .. name, function()
@@ -205,6 +208,35 @@ h.run_test('instances_starting_together_compile_a_missing_parser', function()
   h.assert_eq(vim.fn.join(vim.fn.readdir(vim.fs.dirname(in_plugin))), 'ipynb.so', 'Files next to the parser')
   h.assert_eq(vim.fn.glob(plugin .. '/*.so'), '', 'Files that the compilation left')
 end)
+
+h.run_test('nvim_treesitter_can_install_the_parser', function()
+  remove_parsers()
+  vim.fn.mkdir(parser_dir, 'p')
+  -- The function behind :TSInstall
+  local script = dir .. '/install.lua'
+  vim.fn.writefile({ "require('nvim-treesitter').install({ 'ipynb' }):wait(60000)" }, script)
+  vim.fn.writefile(vim.fn.readfile(dir .. '/check.lua'), script, 'a')
+  assert_started(start(nil, script), false)
+  assert_installed(true)
+end)
+
+for _, query in ipairs({ 'highlights', 'injections' }) do
+  h.run_test('broken_' .. query .. '_query_is_reported_once', function()
+    remove_parsers()
+    local queries = plugin .. '/queries/ipynb'
+    vim.fn.mkdir(queries, 'p')
+    vim.fn.writefile({ ';; extends', '(no_such_node) @keyword' }, queries .. '/' .. query .. '.scm')
+    local process = open(nil, vim.env.PATH)
+    process:wait(60000)
+    vim.fn.delete(plugin .. '/queries', 'rf')
+
+    local opened = assert_opened(process, false, '[ipynb.nvim] No highlighting: ')
+    local all = table.concat(opened.all_messages, '\n')
+    h.assert_eq(select(2, all:gsub('No highlighting', '')), 1, 'Messages: ' .. all)
+    h.assert_true(all:find('no_such_node', 1, true), 'Error in the message: ' .. all)
+    h.assert_true(opened.health:find('no_such_node', 1, true), 'Error in :checkhealth: ' .. opened.health)
+  end)
+end
 
 vim.fn.delete(dir, 'rf')
 os.exit(h.summary() and 0 or 1)
