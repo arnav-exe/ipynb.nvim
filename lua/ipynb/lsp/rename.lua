@@ -26,7 +26,7 @@ local function handle_rename(ctx, method, params, handler, client, req_bufnr)
   params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
 
   -- Wrap handler to apply edits ourselves
-  local orig_handler = handler
+  local orig_handler = handler or vim.lsp.handlers[method]
   handler = function(err, result, ctx_arg, config)
     if err then
       if orig_handler then
@@ -44,7 +44,7 @@ local function handle_rename(ctx, method, params, handler, client, req_bufnr)
 
     -- Apply workspace edit to facade buffer
     vim.schedule(function()
-      M.apply_workspace_edit(state, result, ctx.is_edit_buf)
+      M.apply_workspace_edit(result, client)
       -- Don't call orig_handler - we already applied edits and notified user
     end)
   end
@@ -54,103 +54,75 @@ local function handle_rename(ctx, method, params, handler, client, req_bufnr)
   return true, select(2, orig_request(client, method, params, handler, state.shadow_buf))
 end
 
----Apply a workspace edit from rename to the facade buffer
----@param state NotebookState
+---Apply a workspace edit from rename: open notebooks get the edits for their
+---own shadow document, Neovim applies the rest
 ---@param workspace_edit table LSP WorkspaceEdit
----@param is_edit_buf boolean Whether the rename was triggered from edit buffer
-function M.apply_workspace_edit(state, workspace_edit, is_edit_buf)
-  local cells_mod = require('ipynb.cells')
-  local shadow = require('ipynb.lsp.shadow')
-  local diagnostics = require('ipynb.lsp.diagnostics')
-
-  -- Extract all edits from workspace edit (we know they're for our notebook)
-  local edits = {}
-
-  if workspace_edit.changes then
-    -- Map of URI -> TextEdit[]
-    for _, uri_edits in pairs(workspace_edit.changes) do
-      for _, edit in ipairs(uri_edits) do
-        table.insert(edits, edit)
-      end
-    end
-  elseif workspace_edit.documentChanges then
-    -- Array of TextDocumentEdit
-    for _, change in ipairs(workspace_edit.documentChanges) do
-      for _, edit in ipairs(change.edits or {}) do
-        table.insert(edits, edit)
-      end
+---@param client vim.lsp.Client Server that sent the edit
+function M.apply_workspace_edit(workspace_edit, client)
+  local changes = workspace_edit.documentChanges
+  if not changes then
+    changes = {}
+    for uri, edits in pairs(workspace_edit.changes or {}) do
+      table.insert(changes, { textDocument = { uri = uri }, edits = edits })
     end
   end
 
-  if #edits == 0 then
+  local notebooks, others, saved, count = {}, {}, {}, 0
+  for _, change in ipairs(changes) do
+    local path = change.edits and vim.uri_to_fname(change.textDocument.uri)
+    local state = path and require('ipynb.state').get_by_path(path)
+    if state and state.shadow_path == path then
+      notebooks[state] = notebooks[state] or {}
+      table.insert(notebooks[state], change)
+      count = count + #change.edits
+    elseif path and path:match('%.ipynb$') then
+      -- Some servers also read saved notebooks, with rows relative to a cell.
+      saved[path] = state or false
+    else
+      -- Another file, or a file operation (renaming a module renames its file).
+      table.insert(others, change)
+      count = count + #(change.edits or {})
+    end
+  end
+
+  if count == 0 and #others == 0 then
     vim.notify('Rename: no changes to apply', vim.log.levels.INFO)
     return
   end
 
-  local count = #edits
-
-  -- Sort edits bottom-to-top to apply without offset issues
-  table.sort(edits, function(a, b)
-    if a.range.start.line == b.range.start.line then
-      return a.range.start.character > b.range.start.character
+  -- Check the edits of every notebook before changing anything.
+  local scratch = vim.api.nvim_create_buf(false, true)
+  local updates = {}
+  local ok, err = pcall(function()
+    for state, edits in pairs(notebooks) do
+      updates[state] = {}
+      local doc = { uri = edits[1].textDocument.uri, version = vim.lsp.util.buf_versions[state.shadow_buf] }
+      require('ipynb.lsp.action_edits').stage(state, doc, { documentChanges = edits }, client, scratch, updates[state])
     end
-    return a.range.start.line > b.range.start.line
+    if #others > 0 then
+      vim.lsp.util.apply_workspace_edit({ documentChanges = others }, client.offset_encoding)
+    end
   end)
-
-  -- Apply each edit individually to preserve extmarks on unaffected lines
-  vim.bo[state.facade_buf].modifiable = true
-  for _, edit in ipairs(edits) do
-    local start_line = edit.range.start.line
-    local end_line = edit.range['end'].line
-    local start_char = edit.range.start.character
-    local end_char = edit.range['end'].character
-
-    -- Get the affected lines
-    local lines = vim.api.nvim_buf_get_lines(state.facade_buf, start_line, end_line + 1, false)
-    if #lines > 0 then
-      -- Apply the edit to the lines
-      local prefix = lines[1]:sub(1, start_char)
-      local suffix = lines[#lines]:sub(end_char + 1)
-      local new_text_lines = vim.split(edit.newText, '\n', { plain = true })
-
-      -- Build replacement
-      local replacement = {}
-      for i, text in ipairs(new_text_lines) do
-        if i == 1 then
-          text = prefix .. text
-        end
-        if i == #new_text_lines then
-          text = text .. suffix
-        end
-        table.insert(replacement, text)
-      end
-
-      -- Replace just these lines
-      pcall(vim.api.nvim_buf_set_lines, state.facade_buf, start_line, end_line + 1, false, replacement)
-    end
+  vim.api.nvim_buf_delete(scratch, { force = true })
+  if not ok then
+    vim.notify('Rename failed: ' .. err:gsub('^.-:%d+: ', ''), vim.log.levels.WARN)
+    return
   end
-  vim.bo[state.facade_buf].modifiable = false
-
-  -- Sync cell sources from facade
-  cells_mod.sync_cells_from_facade(state)
-  shadow.refresh_shadow(state)
-  diagnostics.refresh_facade_diagnostics(state)
-
-  -- Update edit buffer if we're in one
-  if is_edit_buf and state.edit_state and state.edit_state.buf then
-    local edit_buf = state.edit_state.buf
-    if vim.api.nvim_buf_is_valid(edit_buf) then
-      local cell_idx = state.edit_state.cell_idx
-      local content_start, content_end = cells_mod.get_content_range(state, cell_idx)
-      if content_start and content_end then
-        local new_lines = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
-        vim.api.nvim_buf_set_lines(edit_buf, 0, -1, false, new_lines)
-        state.edit_state.end_line = content_start + #new_lines - 1
-      end
-    end
+  for state, cell_updates in pairs(updates) do
+    require('ipynb.lsp.cell_edits').apply(state, cell_updates)
   end
 
-  vim.notify(string.format('Renamed %d occurrence%s', count, count == 1 and '' or 's'), vim.log.levels.INFO)
+  local message = string.format('Renamed %d occurrence%s', count, count == 1 and '' or 's')
+  -- Closed notebooks, and open ones that belong to another client.
+  local missed = {}
+  for path, state in pairs(saved) do
+    if not notebooks[state] then table.insert(missed, vim.fn.fnamemodify(path, ':~:.')) end
+  end
+  if #missed > 0 then
+    table.sort(missed)
+    message = message .. ', but not in ' .. table.concat(missed, ', ')
+  end
+  vim.notify(message, #missed > 0 and vim.log.levels.WARN or vim.log.levels.INFO)
 end
 
 ---Install the rename interceptor

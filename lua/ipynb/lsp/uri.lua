@@ -136,7 +136,7 @@ function M.rewrite_result_uris(result, state, method)
     return notebook_references(result)
   end
 
-  if method == 'textDocument/codeAction' or method == 'codeAction/resolve' then
+  if method == 'textDocument/codeAction' or method == 'codeAction/resolve' or method == 'textDocument/rename' then
     -- Keep workspace edit targets and opaque server data intact.
     return result
   end

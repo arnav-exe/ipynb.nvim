@@ -64,9 +64,15 @@ local function is_cell_completion(ctx, method)
   return ctx.is_edit_buf and (method == 'textDocument/completion' or method == 'completionItem/resolve')
 end
 
+local client_context_methods = {
+  ['textDocument/references'] = true,
+  ['textDocument/prepareRename'] = true,
+  ['textDocument/rename'] = true,
+}
+
 local function needs_client_context(ctx, method)
   return is_cell_completion(ctx, method)
-    or (method == 'textDocument/references' and ctx.state and not ctx.is_shadow_buf)
+    or (client_context_methods[method] and ctx.state and not ctx.is_shadow_buf)
 end
 
 -- The shadow buffer can be hidden for its entire lifetime, so Neovim may
@@ -205,6 +211,14 @@ local function wrap_client(client, shadow_buf)
             result = require('ipynb.lsp.workspace').code_actions(self.name, result, tick)
           else
             result = uri_mod.rewrite_result_uris(result, state, method)
+          end
+          if ctx.is_edit_buf and method == 'textDocument/prepareRename' and result then
+            -- The caller reads the symbol from the cell buffer.
+            local range = result.range or result
+            if range.start then
+              range.start.line = range.start.line - ctx.line_offset
+              range['end'].line = range['end'].line - ctx.line_offset
+            end
           end
           if hctx and not preserve_shadow_handler_context(method) then
             hctx = vim.deepcopy(hctx)

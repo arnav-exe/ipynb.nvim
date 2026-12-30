@@ -846,12 +846,12 @@ Rename (`textDocument/rename`) is fully supported:
 ```lua
 function handle_rename(ctx, method, params, handler, client, req_bufnr)
   -- Intercept rename request from facade/edit buffer
-  -- Proxy to shadow buffer, then apply edits line-by-line
+  -- Proxy to shadow buffer, then apply the edits ourselves
 
   handler = function(err, result, ctx_arg, config)
     if result then
       vim.schedule(function()
-        M.apply_workspace_edit(state, result, ctx.is_edit_buf)
+        M.apply_workspace_edit(result, client)
       end)
     end
   end
@@ -859,31 +859,25 @@ function handle_rename(ctx, method, params, handler, client, req_bufnr)
   return true, orig_request(client, method, params, handler, state.shadow_buf)
 end
 
-function M.apply_workspace_edit(state, workspace_edit, is_edit_buf)
-  -- Extract edits from WorkspaceEdit (changes or documentChanges)
-  -- Sort bottom-to-top to avoid offset issues
-  -- Apply each edit individually to preserve extmarks on unaffected lines
-
-  vim.bo[state.facade_buf].modifiable = true
-  for _, edit in ipairs(edits) do
-    -- Get affected lines, apply edit, replace just those lines
-    pcall(vim.api.nvim_buf_set_lines, state.facade_buf, start_line, end_line + 1, false, replacement)
-  end
-  vim.bo[state.facade_buf].modifiable = false
-
-  -- Sync cell sources and shadow buffer
-  cells_mod.sync_cells_from_facade(state)
-  shadow.refresh_shadow(state)
+function M.apply_workspace_edit(workspace_edit, client)
+  -- Sort the document changes by owner:
+  --   shadow document of an open notebook -> that notebook
+  --   cells of a saved .ipynb file        -> skipped, and the message names the file, unless
+  --                                          that notebook got edits for its shadow document
+  --   everything else                     -> vim.lsp.util.apply_workspace_edit
+  -- Stage the notebook edits with action_edits.stage, then apply them with cell_edits.apply
 end
 ```
 
 **Key design decisions:**
 
-1. **Line-by-line edits**: Apply each edit individually rather than replacing the entire buffer. This preserves extmarks (outputs, images) on unaffected lines.
+1. **Each edit goes to the document it names**: A symbol can be used in several open notebooks and in ordinary files. Rows of one document mean nothing in another.
 
-2. **Sort bottom-to-top**: Process edits from bottom to top to avoid offset issues as earlier lines change.
+2. **Stage first**: All notebook edits are checked before anything changes. If one of them is outside the code cells, the rename is refused with a message.
 
-3. **Update edit buffer**: If rename was triggered from edit float, sync the edit buffer content after applying edits.
+3. **Same path as code actions**: `cell_edits.apply` makes one undo step per notebook and updates markers, open cell editor, shadow buffer, borders and diagnostics. Staging converts columns from the encoding of the client.
+
+4. **Cell editor**: `textDocument/prepareRename` answers with a range in the shadow document. The request proxy moves it to the rows of the cell, because the caller reads the symbol from there.
 
 **Notebook code actions**
 
