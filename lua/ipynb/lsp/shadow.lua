@@ -16,6 +16,16 @@ local function get_shadow_debounce_ms()
   return math.floor(delay)
 end
 
+---Write lines to the shadow file. writefile() rejects strings that contain a NUL,
+---and writes a newline inside an item as a NUL.
+---@param lines string[]
+---@param path string
+local function write_shadow_file(lines, path)
+  vim.fn.writefile(vim.tbl_map(function(line)
+    return (line:gsub('%z', '\n'))
+  end, lines), path)
+end
+
 ---Write current shadow buffer content to disk
 ---@param state NotebookState
 ---@return boolean
@@ -30,7 +40,7 @@ local function write_shadow_to_disk(state)
   end
 
   local lines = vim.api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
-  local ok = pcall(vim.fn.writefile, lines, state.shadow_path)
+  local ok = pcall(write_shadow_file, lines, state.shadow_path)
   state._shadow_write_pending = false
   if ok then
     vim.bo[state.shadow_buf].modified = false
@@ -158,7 +168,7 @@ function M.create_shadow(state)
   vim.api.nvim_buf_set_lines(shadow_buf, 0, -1, false, shadow_lines)
 
   -- Write to disk for LSP
-  vim.fn.writefile(shadow_lines, shadow_path)
+  write_shadow_file(shadow_lines, shadow_path)
   state._shadow_write_pending = false
 
   -- Configure for LSP (don't set buftype - need it to be normal for LSP to attach)
@@ -263,7 +273,7 @@ function M.refresh_shadow(state)
   stop_shadow_write_timer(state)
 
   -- Update temp file for LSP
-  vim.fn.writefile(shadow_lines, state.shadow_path)
+  write_shadow_file(shadow_lines, state.shadow_path)
   state._shadow_write_pending = false
 
   -- Clear modified to prevent save warnings
