@@ -31,15 +31,19 @@ local function wait_for(what, code)
   end, 20), 'Expected ' .. what)
 end
 
----Open tests/fixtures/three_cells.ipynb in a new Neovim, with a running kernel
+local notebook
+
+---Open a copy of tests/fixtures/three_cells.ipynb in a new Neovim, with a running kernel
 local function start()
+  notebook = vim.fn.tempname() .. '.ipynb'
+  vim.fn.writefile(vim.fn.readfile('tests/fixtures/three_cells.ipynb'), notebook)
   child = vim.fn.jobstart({
     vim.v.progpath, '--clean', '--embed', '--headless', '-n', '--cmd', 'set rtp^=' .. vim.fn.fnameescape(root),
   }, { rpc = true, cwd = root })
   lua([[
     vim.notify = function() end
     require('ipynb').setup({})
-    vim.cmd.edit('tests/fixtures/three_cells.ipynb')
+    vim.cmd.edit(...)
     _G.state = require('ipynb.state').get()
 
     _G.sent = {} -- "action" or "action value" of each command to the bridge
@@ -47,9 +51,25 @@ local function start()
       _G.receive = function(msg) opts.on_stdout(1, { vim.json.encode(msg), '' }) end
       return 1
     end
+    _G.asks = {} -- { password, milliseconds }: what a running cell asks, and how long after the previous step
+    local cell_id
     vim.fn.chansend = function(_, json)
       local cmd = vim.json.decode(json)
       table.insert(sent, cmd.action .. (cmd.value and ' ' .. cmd.value or ''))
+      cell_id = cmd.cell_id or cell_id
+      if cmd.action == 'execute' then
+        receive({ type = 'status', state = 'busy', cell_id = cell_id })
+      elseif cmd.action ~= 'input_reply' or not cell_id then
+        return
+      end
+      local ask = table.remove(asks, 1) or { nil, 5 }
+      vim.defer_fn(function()
+        if ask[1] == nil then
+          receive({ type = 'status', state = 'idle', cell_id = cell_id })
+        else
+          receive({ type = 'input_request', request_id = 'x', prompt = '? ', password = ask[1], cell_id = cell_id })
+        end
+      end, ask[2])
     end
     require('ipynb.kernel').start_bridge(state, vim.v.progpath)
     receive({ type = 'kernel_started', kernel_name = 'python3' })
@@ -66,7 +86,7 @@ local function start()
         end
       end
     end
-  ]])
+  ]], notebook)
 end
 
 local requests = 0
@@ -101,7 +121,7 @@ test('prompt_does_not_take_text_typed_in_another_cell', function()
   keys('<Esc>ofour<CR>five<Esc>')
   h.assert_eq(lua('return state.cells[2].source'), 'one\ntwo\nthree\nfour\nfive')
   h.assert_eq(lua('return #sent'), 0)
-  h.assert_eq(notice, 'A cell is waiting for input(): go to Normal mode to answer')
+  h.assert_eq(notice, 'A cell is waiting for input(): pause in Normal mode to answer')
 
   wait_for('the prompt after a pause', 'prompt_is_open()')
   h.assert_true(lua('return notice() == nil'), 'The notice should go away')
@@ -149,6 +169,73 @@ for _, password in ipairs({ false, true }) do
 end
 
 --------------------------------------------------------------------------------
+-- Test: An answer typed straight after running a cell reaches the program
+--------------------------------------------------------------------------------
+---Type like a person: one key after the other, without looking
+local function type_slowly(text, delay)
+  for _, key in ipairs(vim.fn.split(text, [[\%(<[^>]*>\|.\)\zs]])) do
+    vim.rpcrequest(child, 'nvim_input', key)
+    vim.wait(delay)
+  end
+end
+
+---Run the first cell, which asks as given, and answer at once
+local function answer_at_once(asks, delay, from_insert, answers)
+  lua('asks = ...', asks)
+  if from_insert then
+    keys('gg<CR>')
+    wait_for('the cell editor', 'state.edit_state ~= nil')
+    keys('i')
+  end
+  local before = lua('return state.cells[1].source')
+  type_slowly('<C-CR>' .. table.concat(answers, '<CR>') .. '<CR>', delay)
+  wait_for('the cell to end', 'state.kernel.execution_state == "idle"')
+
+  h.assert_eq(lua('return table.concat(sent, ", ")'), 'execute, input_reply ' .. table.concat(answers, ', input_reply '))
+  h.assert_eq(lua('return vim.api.nvim_get_mode().mode'), from_insert and 'i' or 'n', 'Should be in the mode from before')
+  h.assert_eq(lua('return state.cells[1].source'), before)
+  keys(from_insert and '<Esc><Esc>:w<CR>' or ':w<CR>')
+  wait_for('the notebook to be saved', 'not vim.bo[state.facade_buf].modified')
+  local saved = table.concat(vim.fn.readfile(notebook), '\n')
+  for _, answer in ipairs(answers) do
+    h.assert_true(not saved:find(answer:sub(-4), 1, true), 'The saved notebook should not contain the answer')
+  end
+end
+
+for _, password in ipairs({ false, true }) do
+  local kind = password and 'password' or 'input'
+  for _, delay in ipairs({ 20, 120, 300 }) do
+    for _, mode in ipairs({ 'notebook', 'insert' }) do
+      test(('%s_answered_right_after_running_from_%s_mode_%d_ms'):format(kind, mode, delay), function()
+        answer_at_once({ { password, 5 } }, delay, mode == 'insert', { 'paris2024' })
+      end)
+    end
+  end
+
+  -- The second time, the first keys come before the prompt.
+  for _, pause in ipairs({ 5, 250 }) do
+    test(('%s_and_password_typed_ahead_%d_ms'):format(kind, pause), function()
+      answer_at_once({ { password, 5 }, { true, pause } }, 60, false, { 'iris7391', 'paris2024' })
+    end)
+  end
+end
+
+test('password_prompt_does_not_wait_for_a_pause_in_notebook_mode', function()
+  lua('asks = ...', { { true, 200 } })
+  type_slowly('<C-CR>jjjjjjjjparis2024<CR>', 60)
+  wait_for('the cell to end', 'state.kernel.execution_state == "idle"')
+  h.assert_eq(lua('return state.cells[1].source .. state.cells[2].source'), '# Cell 1\na = 1# Cell 2\nb = 2')
+  h.assert_true(lua('return sent[2]'):find('paris2024$') ~= nil, 'The password should reach the program')
+end)
+
+test('notice_shows_while_keys_keep_coming_in_notebook_mode', function()
+  lua('asks = ...', { { false, 100 } })
+  type_slowly('<C-CR>jkjkjkjk', 60)
+  h.assert_eq(lua('return notice()'), 'A cell is waiting for input(): pause in Normal mode to answer')
+  wait_for('the prompt after a pause', 'prompt_is_open()')
+end)
+
+--------------------------------------------------------------------------------
 -- Test: Cancelling interrupts the kernel, also for a password
 --------------------------------------------------------------------------------
 for _, password in ipairs({ false, true }) do
@@ -164,21 +251,14 @@ for _, password in ipairs({ false, true }) do
   end)
 end
 
-test('password_is_not_recorded_in_a_register', function()
-  keys('qa')
-  ask(true)
-  vim.wait(600) -- longer than the pause after which a prompt opens
-  if lua('return prompt_is_open()') then
-    keys('hunter2<CR>q')
-    h.assert_eq(lua('return vim.fn.getreg("a")'), '')
-  end
-  h.assert_eq(lua('return notice()'), 'A cell is waiting for input(): stop recording to answer')
-  keys('q')
-  wait_for('the prompt after recording', 'prompt_is_open()')
-  keys('hunter2<CR>')
-  h.assert_eq(lua('return table.concat(sent, ", ")'), 'input_reply hunter2')
-  h.assert_eq(lua('return vim.fn.getreg("a")'), '')
-end)
+for _, mode in ipairs({ 'notebook', 'insert' }) do
+  test('password_is_not_recorded_in_a_register_from_' .. mode .. '_mode', function()
+    keys('qa')
+    answer_at_once({ { true, 5 } }, 60, mode == 'insert', { 'paris2024' })
+    h.assert_eq(lua('return vim.fn.reg_recording()'), '')
+    h.assert_eq(lua('return vim.fn.getreg("a")'):find('2024'), nil)
+  end)
+end
 
 --------------------------------------------------------------------------------
 -- Test: Interrupting or restarting takes the prompt away
