@@ -61,6 +61,22 @@ function M.get_buffer_context(bufnr, state_mod)
   return ctx
 end
 
+---Detach the clients from a notebook or cell buffer that goes away. They were only marked as
+---attached (see LspAttach in shadow.lua and edit.lua), so Neovim does not do it.
+---@param bufnr number
+function M.detach_clients(bufnr)
+  for _, client in ipairs(vim.lsp.get_clients()) do
+    if client.attached_buffers[bufnr] then
+      vim.api.nvim_exec_autocmds('LspDetach', {
+        buffer = bufnr,
+        modeline = false,
+        data = { client_id = client.id },
+      })
+      client.attached_buffers[bufnr] = nil
+    end
+  end
+end
+
 ---Apply line offset translation to params (position and range)
 ---@param params table LSP params (modified in place, should be a copy)
 ---@param line_offset number Offset to add to line numbers

@@ -82,7 +82,7 @@ This eliminates position translation for facade requests. Edit buffers are cell-
 ### Notes on LSP UX
 
 - **nb:// URI scheme**: LSP results are rewritten to `nb://` for picker previews so users see the facade view instead of raw JSON. If a picker tries to open an `nb://` buffer in a normal window, it is redirected to the actual facade buffer.
-- **Facade/Edit LspAttach**: The facade and edit buffers fire `LspAttach` so user LSP keymaps (gd/gr/K/etc.) are available on the notebook view and inside the edit float even though the LSP client is attached to the shadow buffer. Edit buffers are also marked in `client.attached_buffers` and change-tracking is suppressed to avoid `_changetracking` errors.
+- **Facade/Edit LspAttach**: The facade and edit buffers fire `LspAttach` so user LSP keymaps (gd/gr/K/etc.) are available on the notebook view and inside the edit float even though the LSP client is attached to the shadow buffer. Both are also marked in `client.attached_buffers` until they are closed (facade) or wiped out (edit), because Neovim does not clean up after buffers that never really attached. Change-tracking is suppressed for edit buffers to avoid `_changetracking` errors.
 - **Shadow location**: Shadow buffers can live in temp or under the workspace (opt-in) to satisfy servers that require project layout. See `config.lua` for `shadow.location` and `shadow.dir`.
 
 ---

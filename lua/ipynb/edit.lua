@@ -384,6 +384,13 @@ local function get_or_create_edit_buf(cell, lines)
     end,
   })
 
+  vim.api.nvim_create_autocmd('BufWipeout', {
+    buffer = buf,
+    callback = function(args)
+      require('ipynb.lsp.util').detach_clients(args.buf)
+    end,
+  })
+
   -- Enable undo in edit buffers for natural undo behavior while typing
   -- Facade undo syncs at natural break points (InsertLeave, etc.)
   replace_buf_lines(buf, lines)
