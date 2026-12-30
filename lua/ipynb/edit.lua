@@ -801,8 +801,15 @@ function M.setup_edit_keymaps(state)
     M.global_redo(state)
   end, vim.tbl_extend('force', opts, { desc = 'Global redo' }))
 
+  -- Keys that run cells also work in Insert mode, except those that type text there: with
+  -- a <leader> key, every space would wait for the rest of the mapping
+  local function execute_modes(key)
+    key = key:lower()
+    return (key:match('^<%w%-') or key:match('^<f%d')) and { 'n', 'i' } or 'n'
+  end
+
   -- Execute cell and stay in edit mode
-  vim.keymap.set({ 'n', 'i' }, '<C-CR>', function()
+  vim.keymap.set(execute_modes(km.execute_cell), km.execute_cell, function()
     local edit = state.edit_state
     if not edit then return end
     local cell = state.cells[edit.cell_idx]
@@ -835,8 +842,24 @@ function M.setup_edit_keymaps(state)
     end
   end
 
-  vim.keymap.set({ 'n', 'i' }, '<S-CR>', execute_and_next,
+  vim.keymap.set(execute_modes(km.execute_and_next), km.execute_and_next, execute_and_next,
     vim.tbl_extend('force', opts, { desc = 'Execute cell, move next' }))
+
+  -- Execute cell and edit a new one below it
+  vim.keymap.set(execute_modes(km.execute_and_insert), km.execute_and_insert, function()
+    if state.edit_state then
+      require('ipynb.keymaps').execute_and_insert(state)
+    end
+  end, vim.tbl_extend('force', opts, { desc = 'Execute + insert below' }))
+
+  -- Execute all below (only if configured)
+  if km.execute_all_below and km.execute_all_below ~= '' then
+    vim.keymap.set(execute_modes(km.execute_all_below), km.execute_all_below, function()
+      if state.edit_state then
+        require('ipynb.keymaps').execute_all_below(state)
+      end
+    end, vim.tbl_extend('force', opts, { desc = 'Execute all below' }))
+  end
 
   -- Fallback for terminals without <S-CR> support
   vim.keymap.set('n', km.menu_execute_and_next, execute_and_next,
@@ -901,6 +924,11 @@ function M.setup_edit_keymaps(state)
   end, vim.tbl_extend('force', opts, { desc = 'Output clear all' }))
 
   -- Kernel operations
+  -- Not in Insert mode, where <C-c> only leaves it: that must never stop a running cell
+  vim.keymap.set('n', km.interrupt_kernel, function()
+    require('ipynb.kernel').interrupt(state)
+  end, vim.tbl_extend('force', opts, { desc = 'Kernel interrupt' }))
+
   vim.keymap.set('n', km.kernel_interrupt, function()
     require('ipynb.kernel').interrupt(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel interrupt' }))
