@@ -285,7 +285,7 @@ function M.show_cell_variables(state)
 							sections[key] = nil
 						end
 					end
-					local type_str = sections.type or "?"
+					local type_str = (sections.type_name or "?"):match("^[^\n]*")
 					local value_str = sections.string_form
 					if type(value_str) ~= "string" then
 						value_str = nil
@@ -324,7 +324,7 @@ function M.show_inspect_float(name, sections, lang)
 			sections[key] = nil
 		end
 	end
-	local var_type = sections.type
+	local var_type = sections.type_name
 
 	local available = {}
 
@@ -728,7 +728,7 @@ function M.show_hover_silent(state)
 			for _, line in ipairs(lines) do
 				max_width = math.max(max_width, vim.fn.strdisplaywidth(line))
 			end
-			local title = sections.type and string.format(" %s: %s ", identifier, sections.type)
+			local title = sections.type_name and string.format(" %s: %s ", identifier, sections.type_name)
 				or string.format(" %s ", identifier)
 			local width = math.min(math.max(max_width + 2, #title + 2, 20), 80)
 			local height = math.min(#lines, 20)
