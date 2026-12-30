@@ -515,6 +515,37 @@ h.run_test("deleted_cells_are_forgotten_when_undo_cannot_reach_them", function()
 	h.assert_eq(snapshot(), before)
 end)
 
+-- A failed reload keeps the notebook that is on screen, but Neovim has forgotten its undo steps too
+h.run_test("undo_works_as_usual_after_a_reload_that_succeeds_or_fails", function()
+	for _, breaks in ipairs({ false, true }) do
+		local state, path = open_cells()
+		local original = snapshot()
+		goto_cell(2)
+		h.feedkeys("dd")
+		local cut = snapshot()
+		if breaks then
+			vim.fn.writefile({ "{" }, path)
+		end
+		h.feedkeys(":edit!<CR>")
+		local reloaded = breaks and cut or original
+		h.assert_eq(snapshot(), reloaded)
+		h.assert_eq(vim.bo[state.facade_buf].modified, breaks)
+		h.undo()
+		h.assert_eq(snapshot(), reloaded, "Nothing to undo right after the reload")
+
+		for _, idx in ipairs({ 2, 4 }) do
+			goto_cell(idx)
+			h.feedkeys("dd")
+			local cut_again = snapshot()
+			h.undo()
+			h.assert_eq(snapshot(), reloaded)
+			h.redo()
+			h.assert_eq(snapshot(), cut_again)
+			h.undo()
+		end
+	end
+end)
+
 h.run_test("typed_cell_marker_leaves_the_other_cells_alone", function()
 	open_cells()
 	local original = vim.split(snapshot(), "\n")

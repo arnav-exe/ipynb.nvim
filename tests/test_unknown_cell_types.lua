@@ -138,4 +138,27 @@ h.run_test('cell of an unknown type can be converted', function()
   h.assert_eq(cell.connection, nil)
 end)
 
+h.run_test('cell of an unknown type comes back whole when undo restores it', function()
+  local small = vim.json.encode({
+    cells = {
+      { cell_type = 'sql-cell', id = 'c1', metadata = vim.empty_dict(), source = { 'select 1' } },
+      { cell_type = 'code', execution_count = vim.NIL, id = 'c2', metadata = vim.empty_dict(), outputs = {}, source = { 'x=1' } },
+    },
+    metadata = vim.empty_dict(), nbformat = 4, nbformat_minor = 5,
+  })
+  for _, text in ipairs({ small, foreign }) do
+    for _, keys in ipairs({ 'dd', 'ddp', '\\km' }) do
+      h.close_all_notebooks()
+      local path = vim.fn.tempname() .. '.ipynb'
+      vim.fn.writefile(vim.split(text, '\n'), path, 'b')
+      h.open_notebook_path(path)
+      vim.api.nvim_win_set_cursor(0, { 2, 0 })
+      h.feedkeys(keys)
+      h.feedkeys(keys == 'ddp' and 'uu' or 'u')
+      vim.cmd.write()
+      h.assert_eq(vim.inspect(vim.json.decode(read(path)).cells), vim.inspect(vim.json.decode(text).cells), keys .. ' and undo')
+    end
+  end
+end)
+
 vim.cmd(h.summary() and 'qa!' or 'cquit 1')
