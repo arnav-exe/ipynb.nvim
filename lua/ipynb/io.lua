@@ -94,6 +94,7 @@ function M.read_ipynb(path, json_str)
       metadata = nb_cell.metadata or {},
       outputs = nb_cell.outputs,
       execution_count = nb_cell.execution_count,
+      attachments = nb_cell.attachments,
     }
     table.insert(cells, cell)
   end
@@ -174,6 +175,9 @@ function M.write_ipynb(path, cells, metadata)
     if cell.type == 'code' then
       nb_cell.outputs = cell.outputs or {}
       nb_cell.execution_count = cell.execution_count
+    else
+      -- nbformat does not allow attachments on code cells
+      nb_cell.attachments = cell.attachments
     end
 
     table.insert(nb_cells, nb_cell)

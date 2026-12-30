@@ -319,6 +319,8 @@ function M.cut_cell(state)
       source = cell.source,
       outputs = cell.outputs and vim.deepcopy(cell.outputs) or nil,
       execution_count = cell.execution_count,
+      metadata = vim.deepcopy(cell.metadata),
+      attachments = vim.deepcopy(cell.attachments),
     }
 
     facade_mod.delete_cell(state, cell_idx)
@@ -350,6 +352,9 @@ function M.paste_cell(state, position)
   -- Copy content from register
   local new_cell = state.cells[new_idx]
   new_cell.source = cell_register.source
+  new_cell.execution_count = cell_register.execution_count
+  new_cell.metadata = vim.deepcopy(cell_register.metadata)
+  new_cell.attachments = vim.deepcopy(cell_register.attachments)
   if cell_register.outputs then
     new_cell.outputs = vim.deepcopy(cell_register.outputs)
   end
