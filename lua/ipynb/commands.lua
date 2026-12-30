@@ -80,7 +80,6 @@ function M.setup_buffer(state, buf)
   local folding = require('ipynb.folding')
   local picker = require('ipynb.picker')
   local lsp = require('ipynb.lsp')
-  local io_mod = require('ipynb.io')
   local edit = require('ipynb.edit')
 
   local function create_command(name, callback, opts)
@@ -98,8 +97,7 @@ function M.setup_buffer(state, buf)
 
   -- Save
   create_command('NotebookSave', function()
-    io_mod.save_notebook(state.facade_buf, nil)
-    vim.bo[buf].modified = false
+    vim.cmd.write()
   end, { desc = 'Save notebook' })
 
   -- Cell insertion

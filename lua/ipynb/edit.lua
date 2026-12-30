@@ -260,6 +260,34 @@ local function set_edit_buffer_identity(buf, source_path, cell_id)
   vim.b[buf].ipynb_edit_cell_id = cell_id
 end
 
+---Name an edit buffer [notebook.ipynb:cell_id] (required for :w to work with acwrite)
+---@param buf number
+---@param source_path string|nil
+---@param cell_id string|nil
+local function set_edit_buffer_name(buf, source_path, cell_id)
+  local notebook_name = source_path and vim.fn.fnamemodify(source_path, ':t') or 'notebook'
+  local buffer_name = string.format('[%s:%s]', notebook_name, cell_id or 'cell')
+  local ok_named = pcall(vim.api.nvim_buf_set_name, buf, buffer_name)
+  if not ok_named then
+    -- Last-resort suffix avoids hard failure if another buffer races this name.
+    vim.api.nvim_buf_set_name(buf, string.format('%s#%d', buffer_name, buf))
+  end
+  vim.b[buf].ipynb_edit_name = vim.api.nvim_buf_get_name(buf)
+end
+
+---Move the edit buffers of a notebook along when it gets another file name.
+---@param old_path string
+---@param new_path string
+function M.rename_notebook(old_path, new_path)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.b[buf].ipynb_edit_source_path == old_path then
+      local cell_id = vim.b[buf].ipynb_edit_cell_id
+      set_edit_buffer_name(buf, new_path, cell_id)
+      set_edit_buffer_identity(buf, new_path, cell_id)
+    end
+  end
+end
+
 ---@param source_path string|nil
 ---@param cell_id string|nil
 ---@return number|nil
@@ -292,7 +320,7 @@ local function get_or_create_edit_buf(cell, lines)
     return cell.edit_buf
   end
 
-  -- Resolve language and intended buffer name before creating a new buffer.
+  -- Resolve language before creating a new buffer.
   local state = require('ipynb.state').get()
   local lang = 'python' -- default
   if cell.type == 'code' then
@@ -302,8 +330,6 @@ local function get_or_create_edit_buf(cell, lines)
   else
     lang = 'markdown'
   end
-  local notebook_name = state and state.source_path and vim.fn.fnamemodify(state.source_path, ':t') or 'notebook'
-  local buffer_name = string.format('[%s:%s]', notebook_name, cell.id or 'cell')
 
   -- Reuse the hidden edit buffer from the same notebook/cell after reload/reopen.
   local existing = find_reusable_edit_buf(state and state.source_path, cell.id)
@@ -320,6 +346,11 @@ local function get_or_create_edit_buf(cell, lines)
       replace_buf_lines(existing, lines)
     end
     set_edit_buffer_identity(existing, state and state.source_path, cell.id)
+    -- The sync, keys and LSP keys (see M.open) act on the notebook state they were set up for. After
+    -- :bdelete and reopening that is another one, although the notebook's buffer number is the same.
+    vim.b[existing].notebook_sync_attached = nil
+    vim.b[existing].notebook_keymaps_set = nil
+    vim.b[existing].notebook_lsp_attach_fired = nil
     cell.edit_buf = existing
     return existing
   end
@@ -330,12 +361,7 @@ local function get_or_create_edit_buf(cell, lines)
   -- Register as edit buffer to suppress change tracking errors
   M.register_edit_buffer(buf)
 
-  -- Give buffer a name (required for :w to work with acwrite)
-  local ok_named = pcall(vim.api.nvim_buf_set_name, buf, buffer_name)
-  if not ok_named then
-    -- Last-resort suffix avoids hard failure if another buffer races this name.
-    vim.api.nvim_buf_set_name(buf, string.format('%s#%d', buffer_name, buf))
-  end
+  set_edit_buffer_name(buf, state and state.source_path, cell.id)
 
   vim.bo[buf].bufhidden = 'hide' -- Keep buffer when window closes
   -- Use 'acwrite' so :w triggers BufWriteCmd instead of E382 error
@@ -355,17 +381,43 @@ local function get_or_create_edit_buf(cell, lines)
   vim.b[buf].ipynb_edit_lang = lang
   set_edit_buffer_identity(buf, state and state.source_path, cell.id)
 
-  -- Setup BufWriteCmd to save the notebook when :w is used in edit buffer
+  -- Repeat a write command given in the edit buffer in the notebook buffer. Neovim then handles file
+  -- names as in notebook mode, and knows that the notebook was written and not changed by others.
   vim.api.nvim_create_autocmd('BufWriteCmd', {
     buffer = buf,
+    -- Without nested, the write below would skip the notebook's own BufWriteCmd and put the raw text
+    -- of the notebook buffer into the .ipynb file.
+    nested = true,
     callback = function(args)
       -- Use get_from_edit_buf since we're in the edit buffer, not facade
       local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
-      if current_state then
-        require('ipynb.io').save_notebook(current_state.facade_buf)
-        -- Clear modified flag on the edit buffer too
-        vim.bo[args.buf].modified = false
+      if not current_state then return end
+
+      -- In `:s/a/b/ | w` the change has not reached the notebook yet: TextChanged fires after the whole line
+      M.sync_edit(current_state, vim.fn.mode():match('^[iR]') ~= nil)
+
+      -- Compare with bufname(), not the full path: :cd does not update the short name of this buffer.
+      local to_other_file = args.file ~= vim.fn.bufname(args.buf)
+      local name = vim.api.nvim_buf_get_name(args.buf)
+      local cmd = { cmd = 'write', bang = vim.v.cmdbang == 1 }
+      if to_other_file then
+        cmd.args = { vim.fn.fnameescape(args.file) }
+      elseif name ~= vim.b[args.buf].ipynb_edit_name then
+        -- :saveas (or :file) gave the new name to this buffer, but it belongs to the notebook.
+        -- Neovim has checked for an existing file after :saveas, but not after :file.
+        if not cmd.bang and not vim.o.writeany and vim.fn.filereadable(name) == 1 then
+          error('E13: File exists (add ! to override)')
+        end
+        vim.api.nvim_buf_set_name(args.buf, vim.b[args.buf].ipynb_edit_name)
+        cmd = { cmd = 'saveas', bang = true, args = { vim.fn.fnameescape(name) } }
       end
+      local ok, err
+      vim.api.nvim_buf_call(current_state.facade_buf, function() ok, err = pcall(vim.cmd, cmd) end)
+      -- Without the traces of the nested calls the message still fits on the screen
+      if not ok then error(err:gsub('\nstack traceback.*', ''), 0) end
+
+      -- Clear modified flag on the edit buffer too
+      if not to_other_file then vim.bo[args.buf].modified = false end
     end,
   })
 

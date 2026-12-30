@@ -14,6 +14,7 @@ local M = {}
 ---@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
+---@field waiting_stream table|nil Last message with stream text, until it is added to its cell
 
 ---Create a new kernel state for a notebook
 ---@return KernelState
@@ -248,6 +249,38 @@ local function start_error(python, err)
   return ("Kernel error: %s (Python: %s)"):format(err, python)
 end
 
+---Add an output to its cell and draw it. Text that arrives faster than that can be done is
+---collected first, because adding it takes longer the more text the cell already has.
+---@param state NotebookState
+---@param msg table Parsed JSON message
+local function receive_output(state, msg)
+  local kernel, output = state.kernel, msg.output
+  local is_stream = output.output_type == "stream"
+  if is_stream then
+    local waiting = kernel.waiting_stream
+    if waiting and waiting.cell_id == msg.cell_id and waiting.output.name == output.name then
+      table.insert(waiting.output.text, output.text)
+      return
+    end
+    output.text = { output.text }
+  end
+  kernel.waiting_stream = is_stream and msg or nil
+
+  vim.schedule(function()
+    if kernel.waiting_stream == msg then
+      kernel.waiting_stream = nil
+    end
+    -- Not sooner, because the cell may have been moved since the message arrived
+    local _, cell = resolve_message_cell(state, msg)
+    if cell then
+      local output_mod = require("ipynb.output")
+      output_mod.append_output(cell, output)
+      require("ipynb.state").mark_if_unsaved(state)
+      output_mod.render_new_output(state, cell.id)
+    end
+  end)
+end
+
 ---Handle a message from the Python bridge
 ---@param state NotebookState
 ---@param msg table Parsed JSON message
@@ -340,17 +373,8 @@ local function handle_message(state, msg)
     end
 
   elseif msg_type == "output" then
-    local target_idx, target_cell = resolve_message_cell(state, msg)
-    if target_idx and target_cell and msg.output then
-      vim.schedule(function()
-        local current_cell = state.cells and state.cells[target_idx] or nil
-        if current_cell and target_cell.id == current_cell.id then
-          local output_mod = require("ipynb.output")
-          output_mod.append_output(current_cell, msg.output)
-          require("ipynb.state").mark_if_unsaved(state)
-          output_mod.render_outputs(state, target_idx)
-        end
-      end)
+    if msg.output then
+      receive_output(state, msg)
     end
 
   elseif msg_type == "interrupted" then

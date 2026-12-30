@@ -305,7 +305,7 @@ end
 
 local figure = { output_type = 'display_data', data = { ['image/svg+xml'] = '<svg/>' } }
 
----Handle a kernel output message as kernel.lua does
+---Add an output to a cell and draw it at once
 local function receive(state, cell_idx, message)
   output.append_output(state.cells[cell_idx], message)
   output.render_outputs(state, cell_idx)
@@ -339,6 +339,234 @@ h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
     h.feedkeys('\\kc')
     receive(state, 1, stream('stdout', 'next run'))
     h.assert_eq(drawn(state), 'next run')
+  end)
+end)
+
+---Start a stand-in for the kernel bridge
+---@return fun(cell_id: string, message: table) deliver Passes on an output message, which is handled when the event loop runs
+local function connect(state)
+  local jobstart, deliver = vim.fn.jobstart, nil
+  vim.fn.jobstart = function(_, opts)
+    local job = jobstart({ 'cat' }) -- ends when the notebook is closed
+    deliver = function(cell_id, message)
+      opts.on_stdout(job, { vim.json.encode({ type = 'output', cell_id = cell_id, output = message }), '' })
+    end
+    return job
+  end
+  local ok, started = pcall(require('ipynb.kernel').start_bridge, state, vim.v.progpath)
+  vim.fn.jobstart = jobstart
+  assert(ok and started, 'The bridge should start')
+  return deliver
+end
+
+---Wait for output to be drawn, without pressing a key
+local function wait_until_drawn(state, expected, message)
+  vim.wait(5000, function() return drawn(state) == expected end, 5)
+  h.assert_eq(drawn(state), expected, message)
+end
+
+h.run_test('output_in_many_pieces_is_drawn_a_few_times', function()
+  for _, ending in ipairs({ '\n', ' ' }) do
+    local state = open_with_outputs({ 'A', 'B' })
+    local deliver = connect(state)
+    h.feedkeys('\\kc')
+
+    local set_extmark, ns, draws = vim.api.nvim_buf_set_extmark, vim.api.nvim_create_namespace('notebook_outputs'), 0
+    vim.api.nvim_buf_set_extmark = function(buf, namespace, ...)
+      draws = draws + (namespace == ns and 1 or 0)
+      return set_extmark(buf, namespace, ...)
+    end
+    local start, text = vim.uv.hrtime(), {}
+    for i = 1, 1000 do
+      text[i] = 'piece ' .. i .. ending
+      deliver('cell-1', stream('stdout', text[i]))
+      vim.wait(0) -- handle it before the next one comes
+    end
+    -- At most one in 50 ms is expected, however many pieces come. Twice that allows for timers that are early.
+    local allowed = (vim.uv.hrtime() - start) / 1e6 / 25 + 1
+    vim.api.nvim_buf_set_extmark = set_extmark
+
+    h.assert_true(draws >= 1 and draws <= allowed, ('Drawn %d times, %.1f allowed'):format(draws, allowed))
+    h.assert_eq(state.cells[1].outputs[1].text, table.concat(text))
+    wait_until_drawn(state, table.concat(text):gsub('\n$', ''):gsub('\n', '/') .. ', B', 'The last piece should appear')
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('adding_a_piece_does_not_process_all_earlier_output', function()
+  for name, line in pairs({ ['many lines'] = ('x'):rep(35) .. '\n', ['one long line'] = ('x'):rep(36) }) do
+    local cell, printed = {}, line:rep(3000)
+    output.append_output(cell, stream('stdout', printed))
+
+    -- Memory use is a measure of the work that does not depend on the speed of the machine.
+    -- The new text itself needs one copy, and a list of its characters takes at least eight.
+    collectgarbage()
+    collectgarbage('stop')
+    local before = collectgarbage('count')
+    for _ = 1, 10 do
+      output.append_output(cell, stream('stdout', line))
+    end
+    local copies = (collectgarbage('count') - before) * 1024 / 10 / #printed
+    collectgarbage('restart')
+
+    h.assert_true(copies < 4, ('%s: each piece needed the memory of %.1f copies'):format(name, copies))
+    h.assert_eq(cell.outputs[1].text, printed .. line:rep(10))
+  end
+end)
+
+h.run_test('text_does_not_depend_on_how_it_is_split_into_pieces', function()
+  ---The same rules, applied to one character at a time
+  local function expected_text(chars)
+    local done, line, cursor = {}, {}, 0
+    for _, char in ipairs(chars) do
+      if char == '\n' then
+        table.insert(done, table.concat(line) .. char)
+        line, cursor = {}, 0
+      elseif char == '\r' then
+        cursor = 0
+      elseif char == '\b' then
+        if cursor > 0 then
+          table.remove(line, cursor)
+          cursor = cursor - 1
+        end
+      elseif char ~= '\0' then
+        cursor = cursor + 1
+        line[cursor] = char
+      end
+    end
+    return table.concat(done) .. table.concat(line)
+  end
+
+  local alphabet = { 'a', 'b', ' ', '\t', 'é', '█', '日', '👩', '\226\128\141', '\204\129', '\r', '\r', '\b', '\n', '\0' }
+  for seed = 1, 2000 do
+    math.randomseed(seed)
+    local cell, chars, piece = {}, {}, ''
+    for i = 1, 40 do
+      chars[i] = alphabet[math.random(#alphabet)]
+      piece = piece .. chars[i]
+      if i == 40 or math.random(4) == 1 then
+        output.append_output(cell, stream('stdout', piece))
+        piece = ''
+      end
+    end
+    h.assert_eq(cell.outputs[1].text, expected_text(chars), vim.inspect(chars))
+  end
+end)
+
+h.run_test('pieces_continue_text_that_was_not_streamed', function()
+  local cell = { outputs = { stream('stdout', { 'saved\n', 'line' }) } }
+  output.append_output(cell, stream('stdout', '\bk\rL'))
+  h.assert_eq(cell.outputs[1].text, 'saved\nLink')
+
+  cell.outputs = { stream('stdout', 'x') } -- the cursor is not where it was in the text above
+  output.append_output(cell, stream('stdout', '\by'))
+  h.assert_eq(cell.outputs[1].text, 'y')
+end)
+
+h.run_test('nul_in_printed_text_does_nothing', function()
+  local state = open_with_outputs({ 'A', 'B' })
+  local deliver = connect(state)
+  h.feedkeys('\\kc')
+  deliver('cell-1', stream('stdout', 'before\0after\n'))
+  wait_until_drawn(state, 'beforeafter, B')
+  deliver('cell-1', stream('stdout', 'next\0\n'))
+  wait_until_drawn(state, 'beforeafter/next, B')
+end)
+
+h.run_test('output_goes_to_its_cell_when_cells_change_meanwhile', function()
+  local state = open_with_outputs({ 'A', 'B', 'C' })
+  local deliver = connect(state)
+  h.feedkeys(']]')
+  deliver('cell-2', stream('stdout', '1'))
+  h.feedkeys('<M-j>')
+  wait_until_drawn(state, 'A, C, B1', 'Moved before the output was added')
+
+  deliver('cell-2', stream('stdout', '2'))
+  vim.wait(0)
+  h.feedkeys('<M-k>')
+  wait_until_drawn(state, 'A, B12, C', 'Moved after the output was added')
+
+  deliver('cell-2', stream('stdout', '3'))
+  vim.wait(0)
+  h.feedkeys('\\kc')
+  vim.wait(150)
+  h.assert_eq(drawn(state), 'A, , C', 'Cleared output should not come back')
+  deliver('cell-2', stream('stdout', '4'))
+  wait_until_drawn(state, 'A, 4, C')
+
+  deliver('cell-2', stream('stdout', '5'))
+  vim.wait(0)
+  deliver('cell-2', stream('stdout', '6'))
+  h.feedkeys('dd')
+  vim.wait(150)
+  h.assert_eq(drawn(state), 'A, C')
+end)
+
+h.run_test('pieces_that_arrive_together_are_added_together', function()
+  local state = open_with_outputs({ 'A', 'B' })
+  local deliver = connect(state)
+  h.feedkeys('\\kC')
+
+  local append_output, added = output.append_output, 0
+  output.append_output = function(...)
+    added = added + 1
+    return append_output(...)
+  end
+  for _, piece in ipairs({
+    { 1, 'stdout', 'a' }, { 1, 'stdout', 'b' }, { 1, 'stderr', 'c' }, { 1, 'stdout', 'd' }, { 2, 'stdout', 'e' }, { 1, 'stdout', 'f\n' },
+  }) do
+    deliver('cell-' .. piece[1], stream(piece[2], piece[3]))
+  end
+  deliver('cell-1', { output_type = 'execute_result', data = { ['text/plain'] = '42' } })
+  deliver('cell-1', stream('stdout', 'g'))
+  vim.wait(200)
+  output.append_output = append_output
+
+  h.assert_eq(drawn(state), 'ab/c/df/Out: 42/g, e', 'Other output in between keeps pieces apart')
+  h.assert_eq(added, 7, 'Only "a" and "b" can be added together')
+end)
+
+h.run_test('slow_drawings_are_further_apart', function()
+  local state = open_with_outputs({ 'A' })
+  local deliver = connect(state)
+  local clock, defer_fn, cpu_time, delay = os.clock, vim.defer_fn, 0, nil
+  os.clock = function()
+    cpu_time = cpu_time + 0.1 -- a drawing seems to take 100 ms
+    return cpu_time
+  end
+  vim.defer_fn = function(fn, ms)
+    delay = ms
+    return defer_fn(fn, 0)
+  end
+  deliver('cell-1', stream('stdout', '1'))
+  vim.wait(1000, function() return delay end)
+  os.clock, vim.defer_fn = clock, defer_fn
+  h.assert_true(delay and delay > 300, 'Neovim should be free most of the time, but the delay was ' .. tostring(delay))
+end)
+
+h.run_test('output_window_shows_output_that_is_not_drawn_yet', function()
+  local state = open_with_outputs({ 'A' })
+  local deliver = connect(state)
+  deliver('cell-1', stream('stdout', '\n1'))
+  vim.wait(0)
+  deliver('cell-1', stream('stdout', '\n2'))
+  vim.wait(0)
+  h.feedkeys('\\ko')
+  h.assert_eq(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '/'), 'A/1/2')
+end)
+
+h.run_test('figure_followed_by_thousands_of_pieces', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A', 'B' })
+    local deliver = connect(state)
+    h.feedkeys('\\kc')
+    deliver('cell-1', figure)
+    local rows = { 'FIGURE' }
+    for i = 1, 3000 do
+      deliver('cell-1', stream('stdout', 'piece ' .. i .. '\n'))
+      rows[i + 1] = 'piece ' .. i
+    end
+    wait_until_drawn(state, table.concat(rows, '/') .. ', B')
   end)
 end)
 

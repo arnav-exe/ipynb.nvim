@@ -29,7 +29,7 @@ local M = {}
 ---@field top_border_extmark number|nil Top border underline extmark
 ---@field output_extmark number|nil Output virtual lines extmark
 ---@field edit_buf number|nil Persistent edit buffer for this cell
----@field _stream_state { output_index: number, cursor: number }|nil Transient stream cursor state
+---@field _stream_state { text: string, line_start: number, cursor: number }|nil Transient stream cursor state, and the text it belongs to
 ---@field _rendering boolean|nil Whether render_outputs is drawing this cell
 ---@field outputs_unsaved boolean|nil Outputs or execution count changed since the notebook was last saved
 
@@ -49,13 +49,13 @@ local M = {}
 ---@field cell_ids table<string, boolean> Set of cell IDs for collision avoidance
 ---@field facade_buf number
 ---@field facade_win number|nil
----@field facade_path string Original .ipynb file path (same as source_path)
+---@field facade_path string Current .ipynb file path (same as source_path)
 ---@field shadow_buf number|nil Hidden buffer for LSP (code cells only)
 ---@field shadow_path string|nil Temp .py file path for shadow buffer
 ---@field _shadow_write_timer uv_timer_t|nil Debounce timer for shadow file writes
 ---@field _shadow_write_pending boolean|nil Whether a debounced shadow write is pending
 ---@field _input_state table|nil Active kernel stdin prompt state
----@field source_path string Original .ipynb path
+---@field source_path string Current .ipynb path (follows :saveas and :file)
 ---@field namespace number Extmark namespace
 ---@field edit_state EditState|nil
 ---@field reference_origin {edit: EditState}|nil Lookup that originated in a cell editor
@@ -63,6 +63,7 @@ local M = {}
 ---@field metadata table Notebook-level metadata
 ---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
 ---@field images table|nil Image objects indexed by cell.id (string)
+---@field output_draws table<string, "drawn"|"waiting">|nil Cells whose output was just drawn, by cell.id, and whether newer output waits
 ---@field skip_sync boolean|nil Temporarily skip sync during undo/redo
 
 -- Store all notebook states, keyed by facade buffer
