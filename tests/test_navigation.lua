@@ -26,6 +26,14 @@ local function open(cells)
   return h.open_notebook_path(path)
 end
 
+local function open_cells(count)
+  local cells = {}
+  for i = 1, count do
+    cells[i] = {}
+  end
+  return open(cells)
+end
+
 ---Press keys and check the cell and the line in it (1 is the first line of text) of the cursor
 local function assert_keys(keys, cell_idx, line)
   h.feedkeys(keys)
@@ -80,6 +88,77 @@ h.run_test('notebook_info_on_a_cell_that_was_never_run', function()
   h.assert_false(info:find('Execution count', 1, true), info)
   info = notifications(function() h.feedkeys(']]:NotebookInfo<CR>') end)
   h.assert_true(info:find('Execution count: 7', 1, true), info)
+end)
+
+h.run_test('cell_motions_take_a_count', function()
+  open_cells(12)
+  assert_keys('gg5]]', 6, 1)
+  assert_keys(']]', 7, 1)
+  assert_keys('3[[', 4, 1)
+  assert_keys('99]]', 12, 1)
+  assert_keys('99[[', 1, 1)
+end)
+
+h.run_test('cell_motions_are_jumps', function()
+  open_cells(12)
+  h.feedkeys('5]]j:clearjumps<CR>')
+  assert_keys(']]', 7, 1)
+  assert_keys('2]]', 9, 1)
+  assert_keys('[[', 8, 1)
+  assert_keys('<C-o>', 9, 1)
+  assert_keys('<C-o>', 7, 1)
+  assert_keys('<C-o>', 6, 2)
+  assert_keys('2<C-i>', 9, 1)
+  assert_keys("G''", 9, 1)
+
+  -- A motion that cannot move is not a jump
+  h.feedkeys('G:clearjumps<CR>]]')
+  h.assert_eq(#vim.fn.getjumplist()[1], 0, 'Jumps after ]] in the last cell')
+end)
+
+h.run_test('cell_picker_is_a_jump', function()
+  open_cells(12)
+  h.feedkeys('5]]j:clearjumps<CR>')
+  assert_keys('<Leader>kj9<CR>', 9, 1)
+  assert_keys('<Leader>kj2<CR>', 2, 1)
+  assert_keys('<Leader>kj<CR>', 2, 1) -- cancelled
+  assert_keys('<C-o>', 9, 1)
+  assert_keys('<C-o>', 6, 2)
+  assert_keys('2<C-i>', 2, 1)
+end)
+
+h.run_test('cell_mode_motions_take_a_count_and_are_jumps', function()
+  local state = open_cells(12)
+  h.feedkeys('5]]j:clearjumps<CR>')
+  assert_keys('<CR>', 6, 2)
+  assert_keys('3<C-j>', 9, 1)
+  assert_keys('99<C-j>', 12, 1)
+  assert_keys('2<C-k>', 10, 1)
+  assert_keys('99<C-k>', 1, 1)
+  assert_keys('<C-k>', 1, 1)
+
+  -- Back in the notebook, <C-o> goes through the cells in the notebook buffer
+  h.feedkeys('<Esc>')
+  h.assert_true(state.edit_state == nil, '<Esc> should leave the cell')
+  for _, jump in ipairs(vim.fn.getjumplist()[1]) do
+    h.assert_eq(jump.bufnr, state.facade_buf, 'Buffer in the jump list')
+  end
+  assert_keys('<C-o>', 10, 1)
+  assert_keys('<C-o>', 12, 1)
+  assert_keys('<C-o>', 9, 1)
+  assert_keys('<C-o>', 6, 2)
+  h.assert_eq(vim.api.nvim_get_current_buf(), state.facade_buf, 'Buffer after <C-o>')
+end)
+
+h.run_test('execute_and_next_moves_one_cell_whatever_the_count', function()
+  local cells = {}
+  for i = 1, 6 do
+    cells[i] = { cell_type = 'markdown' }
+  end
+  open(cells)
+  assert_keys('3<S-CR>', 2, 1)
+  h.enter_cell(2)
+  assert_keys('3<S-CR>', 3, 1)
 end)
 
 os.exit(h.summary() and 0 or 1)
