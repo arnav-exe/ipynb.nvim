@@ -272,10 +272,21 @@ end)
 local function with_slow_images(callback)
   local images, snacks = package.loaded['ipynb.images'], package.loaded.snacks
   local terminal, placed = nil, {}
+  local callbacks = {}
+  -- Needs a callback, as in snacks v2.24 to v2.29
+  local function detect(callback)
+    if terminal and terminal.placeholders then return callback() end
+    table.insert(callbacks, assert(callback))
+    if terminal then return end
+    terminal = {}
+    vim.defer_fn(function()
+      terminal.placeholders = true
+      for _, answered in ipairs(callbacks) do answered() end
+    end, 30)
+  end
   local function env()
     if not terminal then
-      terminal = {}
-      vim.defer_fn(function() terminal.placeholders = true end, 30)
+      detect(function() end)
       vim.wait(1000, function() return terminal.placeholders end, 5)
     end
     return terminal
@@ -286,6 +297,7 @@ local function with_slow_images(callback)
     supports_terminal = function() return env().placeholders end,
     terminal = {
       env = env,
+      detect = detect,
       size = function() end,
       request = function(request) placed[request.p] = request.a == 'p' or nil end,
     },
@@ -327,6 +339,96 @@ h.run_test('output_that_arrives_while_a_figure_loads_is_drawn_once', function()
     h.feedkeys('\\kc')
     h.assert_eq(drawn(state), 'A, , C2', 'Clearing the cell should leave nothing')
     h.assert_eq(next(placed), nil, 'The terminal should have been told to drop the figure')
+  end)
+end)
+
+h.run_test('figures_of_other_cells_wait_for_the_answer_of_the_terminal', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A', 'B', 'C', 'D' })
+    local before_the_answer
+    vim.defer_fn(function()
+      receive(state, 2, figure)
+      receive(state, 3, figure)
+      receive(state, 3, stream('stdout', 'after the figure'))
+      receive(state, 4, stream('stdout', '2'))
+      before_the_answer = drawn(state)
+    end, 10)
+    receive(state, 1, figure)
+    h.assert_eq(before_the_answer, ', B, C, D2', 'Only text can be drawn before the answer')
+    vim.wait(1000, function() return drawn(state):match('after') ~= nil end, 5)
+    vim.wait(200)
+    h.assert_eq(drawn(state), 'A/FIGURE, B/FIGURE, C/FIGURE/after the figure, D2')
+  end)
+end)
+
+h.run_test('figures_wait_for_the_answer_to_a_question_that_snacks_asked', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A', 'B' })
+    package.loaded.snacks.image.terminal.detect(function() end)
+    receive(state, 1, figure)
+    receive(state, 2, figure)
+    h.assert_eq(drawn(state), 'A/FIGURE, B/FIGURE')
+  end)
+end)
+
+h.run_test('figures_are_not_lost_when_asking_the_terminal_fails', function()
+  local notify_once = vim.notify_once
+  local text = '[Image output - install snacks.nvim to view]'
+  for name, case in pairs({
+    ['detect raises an error'] = { detect = function() error('broken') end, expected = 'FIGURE', warnings = 1 },
+    ['supports_terminal raises an error'] = { supports = function() error('broken') end, expected = text, warnings = 1 },
+    ['the terminal never answers'] = { detect = function() end, supports = function() return false end,
+      expected = text, warnings = 0 },
+  }) do
+    local warnings = {}
+    vim.notify_once = function(message) warnings[message] = true end
+    local ok, err = pcall(with_slow_images, function()
+      local image = package.loaded.snacks.image
+      local supports = image.supports_terminal
+      image.terminal.detect = case.detect or image.terminal.detect
+      image.supports_terminal = case.supports or supports
+      local state = open_with_outputs({ 'A', 'B' })
+      vim.defer_fn(function() receive(state, 2, figure) end, 10)
+      local start = vim.uv.now()
+      receive(state, 1, figure)
+      vim.wait(3000, function() return drawn(state):match('B/') ~= nil end, 5)
+      h.assert_eq(drawn(state), ('A/%s, B/%s'):format(case.expected, case.expected), name)
+      h.assert_eq(vim.tbl_count(warnings), case.warnings, 'Warnings when ' .. name)
+      vim.uv.update_time()
+      h.assert_true(vim.uv.now() - start < 3000, 'It should not wait again for each figure when ' .. name)
+
+      image.supports_terminal = supports
+      receive(state, 1, figure)
+      h.assert_eq(drawn(state):match('^A/.-, '), 'A/FIGURE/FIGURE, ', 'Figures should work again after ' .. name)
+      h.close_all_notebooks()
+    end)
+    vim.notify_once = notify_once
+    assert(ok, err)
+  end
+end)
+
+h.run_test('a_figure_that_raises_an_error_does_not_stop_the_ones_after_it', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ 'A', 'B', 'C' })
+    local new, notify, errors = package.loaded.snacks.image.image.new, vim.notify, {}
+    local loads = 0
+    package.loaded.snacks.image.image.new = function(...)
+      loads = loads + 1
+      if loads == 2 then error('no space left on device') end
+      return new(...)
+    end
+    vim.notify = function(message) table.insert(errors, message) end
+    vim.defer_fn(function()
+      receive(state, 2, figure)
+      receive(state, 3, figure)
+    end, 10)
+    local ok, err = pcall(receive, state, 1, figure)
+    vim.wait(1000, function() return drawn(state):match('C/') ~= nil and #errors > 0 end, 5)
+    vim.notify = notify
+    assert(ok, err)
+    h.assert_eq(drawn(state), 'A/FIGURE, , C/FIGURE')
+    h.assert_eq(#errors, 1)
+    h.assert_true(errors[1]:match('no space left') ~= nil, errors[1])
   end)
 end)
 

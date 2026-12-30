@@ -57,6 +57,10 @@ local placement_id_counter = 100
 ---@type table<number, number[]>
 local free_placement_ids = {}
 
+-- The size each ID was last placed at
+---@type table<number, { width: number, height: number }>
+local placed_sizes = {}
+
 ---Generate a unique placement ID
 ---@param img_id number The snacks Image ID
 ---@return number
@@ -153,6 +157,13 @@ local TEXT_MIME_TYPES = {
 
 -- Cache for snacks.nvim availability check
 local snacks_available = nil
+
+-- Drawings to do when the terminal has said what it supports (nil = no call is waiting for that)
+---@type function[]|nil
+local postponed = nil
+
+-- Whether snacks was told to ask the terminal what it supports
+local asked = false
 
 ---Convert pixel dimensions to terminal cells
 ---@param width_px number|nil Width in pixels
@@ -267,6 +278,22 @@ end
 -- Public API
 --------------------------------------------------------------------------------
 
+---Wait until the terminal has said what it supports, also if snacks asked it before for something else
+local function wait_for_terminal(Snacks)
+	if asked or not Snacks.image.terminal.detect then
+		return
+	end
+	asked = true
+	local answered = false
+	-- With a callback, because snacks v2.24 to v2.29 can't wait without one
+	Snacks.image.terminal.detect(function()
+		answered = true
+	end)
+	vim.wait(1500, function()
+		return answered
+	end, 10)
+end
+
 ---Check if snacks.nvim image module is available
 ---@return boolean
 function M.is_available()
@@ -288,11 +315,48 @@ function M.is_available()
 		return false
 	end
 
-	if Snacks.image.supports_terminal and not Snacks.image.supports_terminal() then
-		return false
+	if Snacks.image.supports_terminal then
+		-- Asking the terminal runs the event loop. Until it has answered, snacks says that nothing is supported.
+		if postponed then
+			return false
+		end
+		postponed = {}
+		-- An error must not leave `postponed` set, because then no figure would be drawn any more
+		local waited, err = pcall(wait_for_terminal, Snacks)
+		local known, supported = pcall(Snacks.image.supports_terminal)
+		local draws = postponed
+		postponed = nil
+		vim.schedule(function()
+			-- One after another, because loading an image runs the event loop
+			for _, draw in ipairs(draws) do
+				local drawn, draw_err = pcall(draw)
+				if not drawn then
+					vim.notify(tostring(draw_err), vim.log.levels.ERROR)
+				end
+			end
+		end)
+		if not waited or not known then
+			vim.notify_once("snacks.nvim could not ask the terminal about images: "
+				.. tostring(known and err or supported), vim.log.levels.WARN)
+		end
+		if not known or not supported then
+			return false
+		end
 	end
 
 	snacks_available = true
+	return true
+end
+
+---Put off drawing a cell if it has images and another call is waiting for the terminal's answer
+---@param cell Cell
+---@param draw function Called when the terminal has answered
+---@return boolean postponed
+function M.postpone(cell, draw)
+	if not postponed or not vim.iter(cell.outputs or {}):any(M.get_image_data) then
+		return false
+	end
+	table.insert(postponed, draw)
 	return true
 end
 
@@ -357,7 +421,9 @@ local function get_max_size(state)
 		if vim.api.nvim_win_get_buf(win) == state.facade_buf then
 			local wininfo = vim.fn.getwininfo(win)[1]
 			local win_columns = vim.api.nvim_win_get_width(win) - (wininfo and wininfo.textoff or 0) - WIDTH_PADDING
-			local win_rows = vim.api.nvim_win_get_height(win) - vim.wo[win].scrolloff - HEIGHT_PADDING
+			local height = vim.api.nvim_win_get_height(win)
+			-- Half a window is the most that 'scrolloff' can keep below the cursor, which is then in the middle
+			local win_rows = height - math.min(vim.wo[win].scrolloff, math.floor(height / 2)) - HEIGHT_PADDING
 			local win_usable = win_columns >= MIN_COLUMNS and win_rows >= MIN_ROWS
 			if usable and win_usable then
 				columns, rows = math.min(columns, win_columns), math.min(rows, win_rows)
@@ -410,6 +476,7 @@ end
 ---@return string hl_group
 local function place_image(entry, width, height)
 	entry.width, entry.height = width, height
+	placed_sizes[entry.placement_id] = { width = width, height = height }
 
 	-- Send placement command to terminal
 	require("snacks").image.terminal.request({
@@ -431,6 +498,18 @@ local function place_image(entry, width, height)
 		table.insert(virt_line_entries, { { line, hl_group } })
 	end
 	return virt_line_entries, hl_group
+end
+
+---Check if an output window is open. It shows images by the same IDs as the notebook, at the
+---size they had when it was opened.
+---@return boolean
+local function output_window_open()
+	for _, win in ipairs(vim.api.nvim_list_wins()) do
+		if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "notebook_output" then
+			return true
+		end
+	end
+	return false
 end
 
 ---Generate virt_lines entries for an image output
@@ -476,7 +555,13 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 	if not img then return nil, 0 end
 
 	local entry = { img = img, placement_id = next_placement_id(img.id), path = path }
-	local virt_line_entries = place_image(entry, fit_image(img, get_max_size(state)))
+	local width, height = fit_image(img, get_max_size(state))
+	local size = placed_sizes[entry.placement_id]
+	-- The output window may show the image by this ID. Keep the size until it is closed, as refit_images does.
+	if size and output_window_open() then
+		width, height = size.width, size.height
+	end
+	local virt_line_entries = place_image(entry, width, height)
 
 	-- Track for cleanup
 	state.images = state.images or {}
@@ -484,18 +569,6 @@ function M.get_image_virt_lines(state, cell, output, image_index)
 	table.insert(state.images[cell_id], entry)
 
 	return virt_line_entries, entry.height
-end
-
----Check if an output window is open. It shows images by the same IDs as the notebook, at the
----size they had when it was opened.
----@return boolean
-local function output_window_open()
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "notebook_output" then
-			return true
-		end
-	end
-	return false
 end
 
 ---Fit a cell's images to the windows again. They stay loaded and keep their ids.
@@ -511,8 +584,9 @@ function M.refit_images(state, cell_id)
 		local width, height = fit_image(entry.img, columns, rows)
 		-- Images that are a little too wide are still whole, thanks to the padding. Keep them, because
 		-- the text gets narrower right after a notebook was opened, when the sign column appears.
+		-- They may not be wider than the output window can get, which is the screen without a border.
 		local fits = entry.height <= math.max(1, rows) and math.abs(width - entry.width) <= WIDTH_PADDING
-			and math.abs(height - entry.height) <= 1
+			and math.abs(height - entry.height) <= 1 and entry.width <= vim.o.columns - WIDTH_PADDING
 		if not fits and not output_window_open() then
 			local virt_line_entries, hl_group = place_image(entry, width, height)
 			resized[hl_group] = virt_line_entries

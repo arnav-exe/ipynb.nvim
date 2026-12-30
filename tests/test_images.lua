@@ -235,6 +235,26 @@ h.run_test('figures_follow_the_size_of_the_windows', function()
   h.assert_eq(loads, 0, 'The images should not be loaded again')
 end)
 
+h.run_test('scrolloff_takes_at_most_half_the_window_from_figures', function()
+  h.assert_eq(vim.api.nvim_win_get_height(0), 22)
+  local ok, err = pcall(function()
+    for scrolloff, expected in pairs({ [0] = '30x8, 21x21', [8] = '30x8, 13x13', [10] = '30x8, 11x11',
+      [11] = '30x8, 10x10', [22] = '30x8, 10x10', [999] = '30x8, 10x10' }) do
+      vim.o.scrolloff = scrolloff
+      local state = open_with_outputs({ { figure(30, 8) }, { figure(50, 50) } })
+      h.assert_eq(drawn(state), expected, 'scrolloff=' .. scrolloff)
+      h.close_all_notebooks()
+    end
+    vim.o.scrolloff = 999
+    local state = open_with_outputs({ { figure(50, 50) } })
+    change_windows(':split | enew<CR><C-w>p:resize 11<CR>')
+    h.assert_eq(vim.api.nvim_win_get_height(0), 11)
+    h.assert_eq(drawn(state), '5x5', 'A window with an odd number of lines')
+  end)
+  vim.cmd('set scrolloff&')
+  assert(ok, err)
+end)
+
 h.run_test('figures_are_fitted_once_after_a_window_edge_was_dragged', function()
   local state = open_with_outputs({ { figure(100, 20) }, { figure(10, 5) } })
   change_windows(':vsplit | enew<CR><C-w>p')
@@ -276,6 +296,61 @@ h.run_test('figures_wait_until_the_output_window_is_closed', function()
   h.assert_eq(drawn(state), '35x7', 'The output window shows the figure at this size')
   change_windows('q')
   h.assert_eq(drawn(state), '76x15')
+end)
+
+---The width of the figure in the output window, and how many columns the window has for it
+local function in_output_window()
+  h.assert_eq(vim.bo.filetype, 'notebook_output')
+  local win = vim.api.nvim_get_current_win()
+  return vim.fn.strdisplaywidth(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]),
+    vim.api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff
+end
+
+h.run_test('the_output_window_shows_the_whole_width_of_a_figure', function()
+  for _, case in ipairs({ { 200, 78, false }, { 75, 75, false }, { 74, 74, true }, { 20, 20, true } }) do
+    open_with_outputs({ { figure(case[1], 5) } })
+    h.feedkeys('\\ko')
+    local width, room = in_output_window()
+    h.assert_eq(width, case[2], 'The figure should be as wide as in the notebook')
+    h.assert_true(width <= room, ('The window shows %d of %d columns'):format(room, width))
+    h.assert_eq(vim.wo.number, case[3], ('Line numbers beside a figure of %d columns'):format(width))
+    h.feedkeys('q')
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('the_output_window_shows_the_whole_figure_after_the_terminal_got_a_little_narrower', function()
+  open_with_outputs({ { figure(200, 20) } })
+  vim.o.columns = 78
+  local ok, err = pcall(function()
+    change_windows('')
+    h.feedkeys('\\ko')
+    local width, room = in_output_window()
+    h.assert_true(width <= room, ('The window shows %d of %d columns'):format(room, width))
+    h.feedkeys('q')
+  end)
+  vim.o.columns = 80
+  assert(ok, err)
+end)
+
+h.run_test('a_figure_drawn_again_keeps_its_size_in_an_open_output_window', function()
+  local state = open_with_outputs({ { figure(100, 20) } })
+  local output = require('ipynb.output')
+  h.feedkeys('\\ko')
+  local width = in_output_window()
+  h.assert_eq(width, 78)
+  h.feedkeys('<C-w>p')
+  change_windows(':vsplit<CR>')
+  requests = {}
+  -- What running the cell does
+  output.clear_outputs(state, 1)
+  output.append_output(state.cells[1], figure(100, 20))
+  output.render_outputs(state, 1)
+  local request = requests[#requests]
+  h.assert_eq(request.a .. ' ' .. request.c, 'p 78', 'The window shows the same placement, 78 columns wide')
+  vim.cmd('fclose')
+  change_windows('')
+  h.assert_eq(drawn(state), '35x7', 'It should fit the windows when the output window is closed')
 end)
 
 h.run_test('a_cell_whose_output_mark_is_gone_is_left_alone', function()

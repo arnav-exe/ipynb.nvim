@@ -96,7 +96,7 @@ local M = {}
 ---@field enabled boolean Enable image rendering (requires snacks.nvim)
 ---@field cache_dir string Directory to cache decoded images
 ---@field max_width number|nil Maximum image width in terminal columns (nil = window width minus sign/number columns)
----@field max_height number|nil Maximum image height in terminal rows (nil = window height minus scrolloff minus 1)
+---@field max_height number|nil Maximum image height in terminal rows (nil = window height minus scrolloff (at most half the window) minus 1)
 
 ---@class InspectorConfig
 ---@field close string|string[] Keys to close inspector window (default: {'q', '<Esc>'})
@@ -183,7 +183,7 @@ M.defaults = {
 		enabled = true,
 		cache_dir = vim.fn.stdpath("cache") .. "/ipynb.nvim",
 		max_width = nil, -- nil = window width minus sign/number columns
-		max_height = nil, -- nil = window height minus scrolloff minus 1
+		max_height = nil, -- nil = window height minus scrolloff (at most half the window) minus 1
 	},
 	inspector = {
 		close = { "q", "<Esc>" }, -- Keys to close inspector window

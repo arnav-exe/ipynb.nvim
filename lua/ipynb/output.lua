@@ -483,6 +483,8 @@ function M.render_outputs(state, cell_idx, skip_image_render)
   -- Detecting the terminal and loading an image run the event loop, where more output of
   -- this cell can arrive. The call that is waiting there goes on to draw that as well.
   if cell._rendering then return end
+  -- A call that waits for the terminal's answer also draws the figures of the other cells afterwards
+  if require('ipynb.images').postpone(cell, function() M.render_new_output(state, cell.id) end) then return end
   cell._rendering = true
   local ok, err = pcall(draw_outputs, state, cell_idx)
   cell._rendering = nil
@@ -653,10 +655,10 @@ end
 ---Write output rows into a buffer, one line per row, keeping their highlights
 ---@param buf number
 ---@param rows table[] Rows from get_output_rows
----@return boolean has_images Whether any row is an image placeholder
+---@return number image_width Width of the widest image (0 = no images)
 local function set_rows(buf, rows)
   local lines, marks = { '' }, {}
-  local has_images = false
+  local image_width = 0
   for row, chunks in ipairs(rows) do
     if row > 1 then lines[#lines + 1] = '' end
     for _, chunk in ipairs(chunks) do
@@ -667,7 +669,9 @@ local function set_rows(buf, rows)
         lines[#lines] = lines[#lines] .. text
         for _, group in ipairs(groups) do
           marks[#marks + 1] = { #lines - 1, col, col + #text, group }
-          if group:match('^IpynbImage') then has_images = true end
+          if group:match('^IpynbImage') then
+            image_width = math.max(image_width, vim.fn.strdisplaywidth(text))
+          end
         end
       end
     end
@@ -676,7 +680,7 @@ local function set_rows(buf, rows)
   for _, mark in ipairs(marks) do
     vim.api.nvim_buf_set_extmark(buf, output_ns, mark[1], mark[2], { end_col = mark[3], hl_group = mark[4] })
   end
-  return has_images
+  return image_width
 end
 
 ---Open cell output in a floating buffer for copying/inspection
@@ -724,12 +728,13 @@ function M.open_output_float(state, cell_idx)
 
   -- Create buffer for output
   local buf = vim.api.nvim_create_buf(false, true)
-  local has_images = false
+  local image_width = 0
   if #rows > 0 then
-    has_images = set_rows(buf, rows)
+    image_width = set_rows(buf, rows)
   else
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   end
+  local has_images = image_width > 0
   local shown = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 
   -- Buffer settings
@@ -748,7 +753,7 @@ function M.open_output_float(state, cell_idx)
   for _, line in ipairs(shown) do
     max_line_width = math.max(max_line_width, vim.fn.strdisplaywidth(line))
   end
-  width = math.min(math.max(width, max_line_width + 4), vim.o.columns - 4)
+  width = math.min(math.max(width, max_line_width + 4), vim.o.columns - (has_images and 2 or 4))
 
   -- Center the float
   local row = math.floor((vim.o.lines - height) / 2)
@@ -772,6 +777,10 @@ function M.open_output_float(state, cell_idx)
   vim.wo[win].wrap = not has_images
   vim.wo[win].cursorline = true
   vim.wo[win].number = true
+  -- A figure can need the whole width
+  if image_width > width - vim.fn.getwininfo(win)[1].textoff then
+    vim.wo[win].number = false
+  end
 
   -- Keymaps for the output float
   local close = function()
