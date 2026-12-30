@@ -93,6 +93,7 @@ function M.run(state, client, kind, mode, title, offered_tick)
     else
       lines = api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
     end
+    if doc.cell then lines = require('ipynb.lsp.magics').mask(state, lines) end
     api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
     local last = #lines - 1
     local range = { start = { line = 0, character = 0 }, ['end'] = {

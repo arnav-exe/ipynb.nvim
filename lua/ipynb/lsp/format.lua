@@ -5,6 +5,9 @@
 local M = {}
 
 local util = require('ipynb.lsp.util')
+local magics = require('ipynb.lsp.magics')
+
+local MAGIC_CHANGED = 'Not formatted: this would change a magic command'
 
 -- Answers of the server only fit the text that they were made for. Applying one after the user has
 -- typed something would overwrite it.
@@ -193,8 +196,14 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
         -- Apply edits to lines table, then set buffer
         -- (avoids apply_text_edits registering buffer with current window)
         if vim.api.nvim_buf_is_valid(edit_buf) and #translated > 0 then
-          local lines = vim.api.nvim_buf_get_lines(edit_buf, 0, -1, false)
-          M.apply_edits_to_lines(lines, translated)
+          -- The edits are for the text that the server has
+          local old_lines = vim.api.nvim_buf_get_lines(edit_buf, 0, -1, false)
+          local lines = magics.unmask(state, old_lines, M.apply_edits_to_lines(magics.mask(state, old_lines), translated))
+          if not lines then
+            vim.notify(MAGIC_CHANGED, vim.log.levels.WARN)
+            if orig_handler then orig_handler(nil, {}) end
+            return
+          end
 
           -- Check if edit session is still active (user might have closed float during format)
           -- If not active, skip sync since facade is non-modifiable
@@ -270,19 +279,16 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
         if orig_handler then orig_handler(nil, {}) end
         return
       end
-      local folding = require('ipynb.folding')
-      folding.remember(state)
-      vim.bo[state.facade_buf].modifiable = true
-      pcall(vim.lsp.util.apply_text_edits, result, state.facade_buf, 'utf-16')
-      vim.bo[state.facade_buf].modifiable = false
-
-      -- Sync changes
-      cells_mod.sync_cells_from_facade(state)
-      require('ipynb.lsp.shadow').refresh_shadow(state)
-      cells_mod.place_markers(state)
-      folding.restore(state)
-      require('ipynb.visuals').render_all(state)
-      require('ipynb.lsp.diagnostics').refresh_facade_diagnostics(state)
+      local uri, updates = rewritten_params.textDocument.uri, {}
+      local scratch = vim.api.nvim_create_buf(false, true)
+      local ok, reason = pcall(require('ipynb.lsp.action_edits').stage, state, { uri = uri },
+        { changes = { [uri] = result } }, client, scratch, updates)
+      vim.api.nvim_buf_delete(scratch, { force = true })
+      if ok then
+        require('ipynb.lsp.cell_edits').apply(state, updates)
+      else
+        vim.notify('Not formatted: ' .. reason:gsub('^.-:%d+: ', ''), vim.log.levels.WARN)
+      end
 
       if orig_handler then orig_handler(nil, {}) end -- Empty result, we applied
     end)
@@ -402,7 +408,7 @@ function M.format_cell(state, cell_idx, callback, join_tick)
       if #translated > 0 then
         -- Get current cell content and apply edits
         local old_lines = vim.api.nvim_buf_get_lines(state.facade_buf, current_start, current_end + 1, false)
-        local new_lines = vim.deepcopy(old_lines)
+        local new_lines = magics.mask(state, old_lines) -- the edits are for the text that the server has
         M.apply_edits_to_lines(new_lines, translated)
 
         -- Trim trailing blank lines (formatters often add these, not useful in notebooks)
@@ -420,6 +426,13 @@ function M.format_cell(state, cell_idx, callback, join_tick)
           if #new_lines > 1 then
             table.remove(new_lines)
           end
+        end
+
+        new_lines = magics.unmask(state, old_lines, new_lines)
+        if not new_lines then
+          vim.notify(MAGIC_CHANGED, vim.log.levels.WARN)
+          if callback then callback() end
+          return
         end
 
         -- ruff also sends an edit when the cell is already formatted

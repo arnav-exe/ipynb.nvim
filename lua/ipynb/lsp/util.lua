@@ -115,6 +115,19 @@ function M.apply_line_offset(params, line_offset)
   end
 end
 
+---Move a request about a magic into the comment that servers get instead, where there is nothing to find
+---@param params table LSP params (modified in place, should be a copy)
+---@param state NotebookState
+local function leave_magic(params, state)
+  local pos = params.position
+  local masked = pos and vim.api.nvim_buf_get_lines(state.shadow_buf, pos.line, pos.line + 1, false)[1]
+  if not masked then return end
+  local line = vim.api.nvim_buf_get_lines(state.facade_buf, pos.line, pos.line + 1, false)[1] or ''
+  if require('ipynb.lsp.magics').is_hidden(masked, vim.str_byteindex(line, 'utf-16', pos.character, false)) then
+    pos.character = #masked
+  end
+end
+
 ---Rewrite params to point to shadow buffer (handles both table and function params)
 ---@param params table|function Original params
 ---@param state NotebookState
@@ -138,6 +151,7 @@ function M.rewrite_params(params, state, is_edit_buf, line_offset)
     if is_edit_buf then
       M.apply_line_offset(params, line_offset)
     end
+    leave_magic(params, state)
     return params
   elseif type(params) == 'function' then
     local orig_params = params
@@ -159,6 +173,7 @@ function M.rewrite_params(params, state, is_edit_buf, line_offset)
         if is_edit_buf then
           M.apply_line_offset(p, line_offset)
         end
+        leave_magic(p, state)
       end
       return p
     end

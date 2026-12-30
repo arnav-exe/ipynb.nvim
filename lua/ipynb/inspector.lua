@@ -43,7 +43,18 @@ local function apply_raw_or_clean(buf, sections)
 	end
 end
 
----Get the identifier at cursor using treesitter on shadow buffer
+---Parse a cell. The shadow buffer will not do, because it does not have the cell's magics.
+---@param state NotebookState
+---@param cell Cell
+---@return TSNode|nil root
+local function parse_cell(state, cell)
+	local ok, root = pcall(function()
+		return vim.treesitter.get_string_parser(cell.source, state.shadow_lang or "python"):parse()[1]:root()
+	end)
+	return ok and root or nil
+end
+
+---Get the identifier at cursor using treesitter
 ---@param state NotebookState
 ---@return string|nil identifier, number|nil cell_idx
 function M.get_identifier_at_cursor(state)
@@ -59,43 +70,29 @@ function M.get_identifier_at_cursor(state)
 	local cell_idx
 	local cell
 
-	-- Check if we're in an edit float - need to translate coordinates
+	-- Check if we're in an edit float, whose rows are those of the cell
 	if state.edit_state and vim.api.nvim_get_current_buf() == state.edit_state.buf then
-		-- In edit float: translate edit buffer position to facade/shadow position
-		-- edit buffer line 1 = facade line (start_line + 1) in 1-indexed
-		-- so edit buffer line N (0-indexed: N-1) = facade line start_line + N - 1 (0-indexed)
-		row = state.edit_state.start_line + row
 		cell_idx = state.edit_state.cell_idx
 		cell = state.cells[cell_idx]
 	else
-		-- In facade buffer: use line directly
+		-- In facade buffer: translate the line to a row of the cell
 		local cells_mod = require("ipynb.cells")
 		cell_idx = cells_mod.get_cell_at_line(state, row)
 		if not cell_idx then
 			return nil, nil
 		end
 		cell = state.cells[cell_idx]
+		row = row - (cells_mod.get_content_range(state, cell_idx) or row)
 	end
 
 	if not cell or cell.type ~= "code" then
 		return nil, cell_idx
 	end
 
-	-- Use treesitter on shadow buffer (1:1 line mapping)
-	local lang = state.shadow_lang or "python"
-	local parser = vim.treesitter.get_parser(state.shadow_buf, lang)
-	if not parser then
+	local root = parse_cell(state, cell)
+	if not root then
 		return nil, cell_idx
 	end
-
-	local ok, tree = pcall(function()
-		return parser:parse()[1]
-	end)
-	if not ok or not tree then
-		return nil, cell_idx
-	end
-
-	local root = tree:root()
 
 	-- Get the node at cursor position
 	local node = root:named_descendant_for_range(row, col, row, col)
@@ -115,16 +112,16 @@ function M.get_identifier_at_cursor(state)
 				local attr_node = parent:field("attribute")[1]
 				if attr_node and attr_node:id() == node:id() then
 					-- Cursor is on the attribute part (e.g., "show" in "plt.show")
-					local text = vim.treesitter.get_node_text(parent, state.shadow_buf)
+					local text = vim.treesitter.get_node_text(parent, cell.source)
 					return text, cell_idx
 				end
 			end
 			-- Cursor is on a standalone identifier or the object part of an attribute
-			local text = vim.treesitter.get_node_text(node, state.shadow_buf)
+			local text = vim.treesitter.get_node_text(node, cell.source)
 			return text, cell_idx
 		elseif node_type == "attribute" then
 			-- Cursor directly on attribute node (e.g., on the dot)
-			local text = vim.treesitter.get_node_text(node, state.shadow_buf)
+			local text = vim.treesitter.get_node_text(node, cell.source)
 			return text, cell_idx
 		end
 		node = node:parent()
@@ -147,28 +144,13 @@ function M.get_cell_identifiers(state, cell_idx)
 		return {}
 	end
 
-	-- Get cell line range
-	local cells_mod = require("ipynb.cells")
-	local content_start, content_end = cells_mod.get_content_range(state, cell_idx)
-	if not content_start or not content_end then
-		return {}
-	end
-
-	local lang = state.shadow_lang or "python"
-	local parser = vim.treesitter.get_parser(state.shadow_buf, lang)
-	if not parser then
-		return {}
-	end
-
-	local ok, tree = pcall(function()
-		return parser:parse()[1]
-	end)
-	if not ok or not tree then
+	local root = parse_cell(state, cell)
+	if not root then
 		return {}
 	end
 
 	-- Query for all identifiers
-	local query_ok, query = pcall(vim.treesitter.query.parse, lang, "(identifier) @id")
+	local query_ok, query = pcall(vim.treesitter.query.parse, state.shadow_lang or "python", "(identifier) @id")
 	if not query_ok or not query then
 		return {}
 	end
@@ -176,9 +158,8 @@ function M.get_cell_identifiers(state, cell_idx)
 	local seen = {}
 	local identifiers = {}
 
-	-- Iterate through captures in cell range
-	for _, node in query:iter_captures(tree:root(), state.shadow_buf, content_start, content_end + 1) do
-		local text = vim.treesitter.get_node_text(node, state.shadow_buf)
+	for _, node in query:iter_captures(root, cell.source) do
+		local text = vim.treesitter.get_node_text(node, cell.source)
 		if text and type(text) == "string" and not seen[text] then
 			seen[text] = true
 			table.insert(identifiers, text)

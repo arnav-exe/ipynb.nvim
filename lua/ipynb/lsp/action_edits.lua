@@ -2,13 +2,14 @@
 local M = {}
 local api = vim.api
 local cells = require('ipynb.cells')
+local magics = require('ipynb.lsp.magics')
 
 function M.stage(state, doc, workspace, client, scratch, updates)
   local staged = {}
   if doc.cell then
     local source = state.cells[doc.cell].source
     if doc.synthetic_eol then source = source .. '\n' end
-    staged[doc.cell] = vim.split(source, '\n', { plain = true })
+    staged[doc.cell] = magics.mask(state, vim.split(source, '\n', { plain = true }))
   end
 
   local function apply_batch(uri, edits)
@@ -51,7 +52,7 @@ function M.stage(state, doc, workspace, client, scratch, updates)
     end
 
     for i, batch in pairs(grouped) do
-      local lines = staged[i] or vim.split(state.cells[i].source, '\n', { plain = true })
+      local lines = staged[i] or magics.mask(state, vim.split(state.cells[i].source, '\n', { plain = true }))
       local boundary = '# ipynb cell boundary'
       if not doc.cell then table.insert(lines, boundary) end
       api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
@@ -73,6 +74,8 @@ function M.stage(state, doc, workspace, client, scratch, updates)
   end
   for i, lines in pairs(staged) do
     if doc.synthetic_eol and lines[#lines] == '' then table.remove(lines) end
+    lines = magics.unmask(state, vim.split(state.cells[i].source, '\n', { plain = true }), lines)
+    assert(lines, 'Edit would change a magic command')
     if #lines == 0 then lines = { '' } end
     if table.concat(lines, '\n') ~= state.cells[i].source then updates[i] = lines end
   end

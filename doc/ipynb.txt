@@ -470,6 +470,13 @@ LSP: ~
     - Rename (`vim.lsp.buf.rename()`)
     - Formatting (`vim.lsp.buf.format()`)
 
+    In a Python notebook, language servers do not see magics, shell
+    commands (`!ls`), help requests (`print?`) and cells in another language
+    (`%%bash`). These are not checked, renamed or formatted. The code after
+    `%time` and `%timeit` is checked. Reports about `await` outside a
+    function and about the value on the last line of a cell are not shown,
+    because both are right in a notebook.
+
     Notebook code actions are enabled per language server. Ruff Organize
     Imports operates on all Python cells. Fix All is disabled by default.
     To opt in to other text edits, set codeActions in setup(), e.g. >

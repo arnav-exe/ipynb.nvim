@@ -28,8 +28,15 @@ function M.install()
           if opts and opts.bufname == path then
             opts = vim.tbl_extend('force', opts, { bufname = state.shadow_path })
           end
-          require('ipynb.lsp.shadow').flush_shadow_write(state)
+          local shadow = require('ipynb.lsp.shadow')
+          shadow.flush_shadow_write(state)
           path = state.shadow_path
+          -- The file has no magics. Show them.
+          local callback = opts and opts.callback
+          opts = vim.tbl_extend('force', opts or {}, { callback = function(bufnr)
+            vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, shadow.generate_shadow_lines(state, true))
+            if callback then callback(bufnr) end
+          end })
         end
         return maker(path, buf, opts)
       end

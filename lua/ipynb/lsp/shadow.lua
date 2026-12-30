@@ -1,8 +1,10 @@
 -- ipynb/lsp/shadow.lua - Shadow buffer creation and management
--- Shadow buffer contains code cells only (markdown cells → blank lines)
+-- Shadow buffer contains code cells only (markdown cells → blank lines), without magics (see magics.lua)
 -- LSP attaches to shadow buffer, positions are 1:1 with facade
 
 local M = {}
+
+local magics = require('ipynb.lsp.magics')
 
 ---Get configured shadow-write debounce delay in ms
 ---@return number
@@ -92,8 +94,9 @@ end
 ---Code cells: actual content, Markdown/raw cells: blank lines
 ---Maintains exact 1:1 line mapping with facade buffer
 ---@param state NotebookState
+---@param with_magics boolean|nil Keep the lines that language servers do not get
 ---@return string[]
-function M.generate_shadow_lines(state)
+function M.generate_shadow_lines(state, with_magics)
   local shadow_lines = {}
 
   -- Mirror the facade structure exactly:
@@ -109,6 +112,9 @@ function M.generate_shadow_lines(state)
 
     -- Content lines
     local source_lines = vim.split(cell.source, '\n', { plain = true })
+    if cell.type == 'code' and not with_magics then
+      source_lines = magics.mask(state, source_lines)
+    end
     for _, src_line in ipairs(source_lines) do
       if cell.type == 'code' then
         -- Code cell: keep the actual code
@@ -138,6 +144,7 @@ function M.create_shadow(state)
 
   -- Get language from notebook metadata
   local lang, ext = get_language_info(state)
+  state.shadow_lang = lang -- Track language for later use
 
   -- Create shadow file path for LSP to read (with appropriate extension)
   local shadow_path
@@ -188,7 +195,6 @@ function M.create_shadow(state)
   -- /var -> /private/var), and requests must use the same URI didOpen sent or
   -- servers like ty reject them ("Document ... is not open in the session").
   state.shadow_path = vim.api.nvim_buf_get_name(shadow_buf)
-  state.shadow_lang = lang -- Track language for later use
 
   -- Attach LSP to shadow buffer
   M.attach_lsp(state)
@@ -369,7 +375,7 @@ function M.sync_shadow_region(state, start_line, old_end_line, new_lines, cell_t
   local shadow_lines
   if cell_type == 'code' then
     -- Code cell: copy actual content
-    shadow_lines = new_lines
+    shadow_lines = magics.mask(state, new_lines)
   else
     -- Markdown/raw cell: use blank lines to preserve line count
     shadow_lines = {}
