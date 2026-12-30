@@ -428,6 +428,14 @@ class KernelBridge:
                     self.iopub_thread.join()
                 try:
                     self._launch_kernel(self.kernel_manager.restart_kernel)
+                    # Drop what the old kernel sent. wait_for_ready would take an
+                    # old reply for a sign that the new kernel is ready.
+                    for receive in (self.kernel_client.get_shell_msg, self.kernel_client.get_iopub_msg):
+                        try:
+                            while True:
+                                receive(timeout=0.1)
+                        except queue.Empty:
+                            pass
                     self._wait_for_launched_kernel()
                 finally:
                     self.pause_iopub.clear()

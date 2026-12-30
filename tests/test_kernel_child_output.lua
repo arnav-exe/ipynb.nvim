@@ -130,7 +130,8 @@ h.run_test('child_stderr_is_shown_under_the_cell_only', function()
 end)
 
 -- A kernel that writes a warning to stderr and starts, unless the file `broken` exists.
-local function install_flaky_kernel()
+---@param startup_seconds number|nil
+local function install_flaky_kernel(startup_seconds)
   local dir = vim.fn.tempname()
   local broken = dir .. '/broken'
   vim.fn.mkdir(dir .. '/kernels/flaky', 'p')
@@ -138,11 +139,12 @@ local function install_flaky_kernel()
     display_name = 'flaky',
     language = 'python',
     argv = { procs.python, '-c', table.concat({
-      'import os, sys',
+      'import os, sys, time',
       'print("careful", file=sys.stderr)',
       ('if os.path.exists(%q):'):format(broken),
       '    for i in range(100): print("line", i, file=sys.stderr)',
       '    raise ImportError("no engine")',
+      ('time.sleep(%s)'):format(startup_seconds or 0),
       'from ipykernel import kernelapp',
       'kernelapp.launch_new_instance()',
     }, '\n'), '-f', '{connection_file}' },
@@ -173,12 +175,16 @@ h.run_test('a_kernel_that_cannot_start_says_why', function()
 end)
 
 h.run_test('a_kernel_that_cannot_restart_says_why', function()
-  local broken = install_flaky_kernel()
+  -- So slow that the bridge asks more than once whether it is ready. The answers that are left must
+  -- not count for the next kernel.
+  local broken = install_flaky_kernel(2.5)
   local state = open_and_start({ 'print(1)' }, 'flaky')
   wait_connected(state)
   vim.fn.writefile({}, broken)
   vim.cmd('NotebookKernelRestart')
   assert_explained('Failed to restart')
+  h.assert_eq(find_message('Kernel restarted'), nil)
+  h.assert_false(state.kernel.connected, 'The kernel should be shown as disconnected')
 end)
 
 h.close_all_notebooks()
