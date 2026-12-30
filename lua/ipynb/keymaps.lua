@@ -13,9 +13,26 @@ local CONTENT_LINE_OFFSET = 2
 ---@return number|nil cell_idx
 ---@return table|nil cell
 local function get_cell_at_cursor(state)
-  local cells_mod = require('ipynb.cells')
-  local cursor_line = vim.api.nvim_win_get_cursor(0)[1] - 1
-  return cells_mod.get_cell_at_line(state, cursor_line)
+  return require('ipynb.cells').get_current_cell(state)
+end
+
+---In Cell mode, return to Notebook mode with the cursor on the same line. For actions
+---that remove or move cells, or that need the notebook's window.
+---@param state NotebookState
+function M.leave_cell(state)
+  local edit = state.edit_state
+  if not edit or vim.api.nvim_get_current_buf() ~= edit.buf then
+    return
+  end
+
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local edit_mod = require('ipynb.edit')
+  -- Ends the undo step too, so that undoing the action does not undo the typing before it
+  edit_mod.sync_edit(state)
+  edit_mod.close(state)
+  vim.cmd('stopinsert')
+  vim.api.nvim_set_current_win(edit.parent_win)
+  vim.api.nvim_win_set_cursor(0, { edit.start_line + cursor[1], cursor[2] })
 end
 
 ---Move cursor to the content area of a cell
@@ -306,6 +323,7 @@ function M.cut_cell(state)
     vim.notify('Cannot cut the only cell', vim.log.levels.WARN)
     return
   end
+  M.leave_cell(state)
 
   local cells_mod = require('ipynb.cells')
   local facade_mod = require('ipynb.facade')
@@ -342,6 +360,7 @@ function M.paste_cell(state, position)
     vim.notify('No cell in register', vim.log.levels.WARN)
     return
   end
+  M.leave_cell(state)
 
   local facade_mod = require('ipynb.facade')
   local io_mod = require('ipynb.io')
@@ -371,6 +390,7 @@ end
 ---Add a new cell above current
 ---@param state NotebookState
 function M.add_cell_above(state)
+  M.leave_cell(state)
   local facade_mod = require('ipynb.facade')
 
   local cell_idx = get_cell_at_cursor(state) or 1
@@ -388,6 +408,7 @@ end
 ---Add a new cell below current
 ---@param state NotebookState
 function M.add_cell_below(state)
+  M.leave_cell(state)
   local facade_mod = require('ipynb.facade')
 
   local cell_idx = get_cell_at_cursor(state) or #state.cells
@@ -419,6 +440,7 @@ end
 ---@param state NotebookState
 ---@param direction number 1 for down, -1 for up
 function M.move_cell(state, direction)
+  M.leave_cell(state)
   local facade_mod = require('ipynb.facade')
 
   local cell_idx = get_cell_at_cursor(state)
@@ -446,6 +468,7 @@ end
 ---Execute current cell and move to next
 ---@param state NotebookState
 function M.execute_and_next(state)
+  M.leave_cell(state)
   local cells_mod = require('ipynb.cells')
   local kernel = require('ipynb.kernel')
 
@@ -468,6 +491,7 @@ end
 ---Execute current cell and insert new cell below
 ---@param state NotebookState
 function M.execute_and_insert(state)
+  M.leave_cell(state)
   local kernel = require('ipynb.kernel')
 
   local cell_idx, cell = get_cell_at_cursor(state)
