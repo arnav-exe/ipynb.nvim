@@ -81,7 +81,7 @@ local function shown(state)
     local text = vim.tbl_map(function(output)
       return output.ename or output.text
     end, cell.outputs or {})
-    return (cell.execution_state or 'new') .. ': ' .. vim.trim((table.concat(text):gsub('\n', ' ')))
+    return (cell.execution_state or 'new') .. ': ' .. vim.trim((table.concat(text):gsub('\n', ' '):gsub('%d+ s%.', 'N s.')))
   end, state.cells), ', ')
 end
 
@@ -93,7 +93,7 @@ end
 
 ---The kernel is gone: one message says so, nothing runs or waits, and `command` gives a kernel that works.
 local function assert_recovers(state, message, command)
-  wait_for('the death to be reported', 20, function()
+  wait_for('the death to be reported', 10, function()
     return count_messages(message) > 0
   end)
   h.assert_false(require('ipynb.kernel').is_connected(state), 'The kernel should be shown as disconnected')
@@ -224,33 +224,53 @@ local function with_connected_kernel(sources, fn)
   assert(passed, err)
 end
 
+-- The line in the output of a cell that ran while the connection was broken, see shown().
+local MISSING = '[No connection to the kernel for N s. Anything printed meanwhile is missing.]'
+
 h.run_test('a_connected_kernel_outlives_a_pause_and_a_broken_connection', function()
   local go = vim.fn.tempname()
   with_connected_kernel({
     ('import os, time\nx = 1\nwhile not os.path.exists(%q): time.sleep(0.1)\nprint("done")'):format(go),
-    'print(x, "last")',
+    'print(x)',
+    'print("last")',
   }, function(state, owner, proxy)
-    local function break_connection()
+    local function break_connection(seconds, meanwhile)
       proxy.kill('sigkill')
-      vim.wait(1500)
+      vim.wait(seconds * 1000)
+      if meanwhile then meanwhile() end
       proxy.start()
-      vim.wait(1500)
     end
 
     -- It misses heartbeats, as in a suspended machine or a kernel that answers them only between cells.
     owner.kill('sigstop')
-    vim.wait(3000)
+    vim.wait(2500)
     owner.kill('sigcont')
-    break_connection()
+    break_connection(1)
+    vim.wait(1500)
+    run(state, 3)
+    wait_shown(state, 10, 'new: , new: , idle: last')
+    h.assert_eq(count_messages('onnect'), 1, 'Nothing should be said about it: ' .. vim.inspect(messages))
 
     vim.cmd('NotebookExecuteAll')
-    wait_shown(state, 10, 'busy: , queued: ')
-    break_connection()
-    h.assert_eq(shown(state), 'busy: , queued: ')
-    h.assert_true(require('ipynb.kernel').is_busy(state), 'The kernel should be shown as busy')
+    wait_shown(state, 10, 'busy: , queued: , queued: ')
+    break_connection(11, function()
+      h.assert_eq(count_messages('Lost the connection to the kernel'), 1)
+    end)
+    wait_shown(state, 10, 'busy: ' .. MISSING .. ', queued: , queued: ')
+    h.assert_eq(count_messages('Connected to the kernel again'), 1)
     vim.fn.writefile({}, go)
-    wait_shown(state, 10, 'idle: done, idle: 1 last')
-    h.assert_eq(count_messages('Lost') + count_messages('restarted'), 0, vim.inspect(messages))
+    wait_shown(state, 10, 'idle: ' .. MISSING .. ' done, idle: 1, idle: last')
+
+    -- Two cells end while nobody can hear it.
+    vim.fn.delete(go)
+    vim.cmd('NotebookExecuteAll')
+    wait_shown(state, 10, 'busy: , queued: , queued: ')
+    break_connection(1, function()
+      vim.fn.writefile({}, go)
+      vim.wait(1000)
+    end)
+    wait_shown(state, 10, ('idle: %s, idle: %s, idle: %s'):format(MISSING, MISSING, MISSING))
+    h.assert_false(require('ipynb.kernel').is_busy(state), 'The kernel should be shown as idle')
   end)
 end)
 
@@ -261,14 +281,27 @@ h.run_test('a_connected_kernel_that_ends_is_reported', function()
     owner.kill('sigkill')
     owner.start()
     wait_for('the restart to be reported', 20, function() return count_messages('Kernel restarted') == 1 end)
-    h.assert_eq(shown(state), 'idle: , idle: ')
+    h.assert_eq(shown(state), 'idle: ' .. MISSING .. ', idle: ')
     run(state, 2)
-    wait_shown(state, 10, 'idle: , idle: last')
+    wait_shown(state, 10, 'idle: ' .. MISSING .. ', idle: last')
 
+    -- An owner removes the file of a kernel that ended.
     vim.cmd('NotebookExecuteAll')
     wait_shown(state, 10, 'busy: , queued: ')
     owner.kill('sigkill')
-    assert_recovers(state, 'Lost the connection to the kernel', 'NotebookKernelRestart')
+    vim.fn.delete(vim.fs.dirname(owner.cmd[#owner.cmd]) .. '/proxy.json')
+    assert_recovers(state, 'The kernel has ended', 'NotebookKernelRestart')
+  end)
+end)
+
+h.run_test('a_kernel_can_be_started_while_a_connected_one_is_out_of_reach', function()
+  with_connected_kernel({ 'print("last")' }, function(state, owner)
+    owner.kill('sigkill')
+    wait_for('the loss to be reported', 20, function() return count_messages('Lost the connection to the kernel') == 1 end)
+    vim.cmd('NotebookKernelStart ' .. procs.python)
+    wait_for('a new kernel', 30, function() return count_messages('Kernel started') == 1 end)
+    run(state, 1)
+    wait_shown(state, 10, 'idle: last')
   end)
 end)
 

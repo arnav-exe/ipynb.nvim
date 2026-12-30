@@ -15,6 +15,7 @@ local M = {}
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
 ---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
+---@field lost boolean|nil Whether the connection to a kernel that somebody else started is broken
 ---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
 
 ---Create a new kernel state for a notebook
@@ -409,6 +410,24 @@ local function handle_message(state, msg)
     reset_execution(state)
     close_input_prompt(state)
 
+  elseif msg_type == "connection_lost" then
+    kernel.lost = true
+    vim.schedule(function()
+      vim.notify("Lost the connection to the kernel, still trying. If it has ended, use :NotebookKernelStart", vim.log.levels.WARN)
+    end)
+
+  elseif msg_type == "connection_back" then
+    kernel.lost = nil
+    send_command(state, { action = "settle" })
+    if msg.said_lost then
+      vim.schedule(function()
+        vim.notify("Connected to the kernel again", vim.log.levels.INFO)
+      end)
+    end
+
+  elseif msg_type == "settle" then
+    send_command(state, { action = "settle" }) -- the bridge may send requests only between two commands
+
   elseif msg_type == "kernel_died" then
     -- Stop the bridge too: the next start may be given another Python.
     M.shutdown(state)
@@ -620,6 +639,7 @@ function M.start_bridge(state, python_path)
   state.kernel.job_id = job_id
   state.kernel.python_path = python
   state.kernel.restarting = nil
+  state.kernel.lost = nil
   return true
 end
 
@@ -690,6 +710,10 @@ end
 ---@return boolean success
 function M.connect(state, opts)
   opts = opts or {}
+
+  if state.kernel and state.kernel.lost then
+    M.shutdown(state)
+  end
 
   if state.kernel and state.kernel.connected then
     vim.notify('Kernel already running. Use :NotebookKernelRestart to restart.', vim.log.levels.WARN)
@@ -845,9 +869,9 @@ function M.restart(state, clear_outputs)
       require("ipynb.state").mark_if_unsaved(state)
       require("ipynb.visuals").render_all(state)
     end
-    if state.kernel.job_id then
+    if state.kernel.job_id and not state.kernel.lost then
       send_command(state, { action = "restart" })
-    else -- it died or was shut down
+    else -- it died, was shut down or is out of reach
       M.connect(state, { python_path = state.kernel.python_path })
     end
   end

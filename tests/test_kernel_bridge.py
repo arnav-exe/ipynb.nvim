@@ -212,6 +212,41 @@ def test_failed_restart_says_which_command_failed():
         assert [msg.get("action") for msg in messages] == ["restart"], messages
 
 
+def test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it():
+    """ipykernel 6 reads the old and the new connection of a client in turn, version 7 does not."""
+    bridge = new_bridge()
+    messages = []
+    bridge.send_message = messages.append
+    bridge.kernel_client = Mock()
+    bridge.seconds_lost = 5
+    for cell in ("ended", "waiting"):  # sent before the break
+        bridge.pending_executions[cell] = {"cell_id": cell, "in_break": True, "output_missing": True}
+
+    def receive(msg_id, msg_type, **content):
+        bridge._handle_iopub_message({
+            "msg_type": msg_type, "content": content, "parent_header": {"msg_id": msg_id}, "header": {"session": "kernel"},
+        })
+
+    def settle(msg_id):
+        bridge.kernel_client.kernel_info.return_value = msg_id
+        bridge.settle_executions()
+        messages.clear()
+        receive(msg_id, "status", execution_state="busy")
+        receive(msg_id, "status", execution_state="idle")
+        return [(m["type"], m.get("cell_id")) for m in messages if m["type"] != "status" or m["cell_id"]]
+
+    assert settle("first") == [("settle", None)], messages
+    receive("waiting", "status", execution_state="busy")
+    receive("waiting", "stream", name="stdout", text="hello")
+    assert [m["output"]["text"] for m in messages if m["type"] == "output"] == ["hello"], messages
+    assert ("status", "ended", "idle") in [(m["type"], m.get("cell_id"), m.get("state")) for m in messages], messages
+    receive("waiting", "status", execution_state="idle")
+
+    assert settle("second") == [("settle", None)], messages
+    assert settle("third") == [("output", "ended"), ("status", "ended")], messages
+    assert not bridge.pending_executions, bridge.pending_executions
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -665,6 +700,7 @@ def run_all_tests():
         test_shutdown_while_the_same_thread_is_sending,
         test_large_stderr_is_read_and_only_its_end_kept,
         test_failed_restart_says_which_command_failed,
+        test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

@@ -37,8 +37,8 @@ except ImportError:
 class KernelBridge:
     """Manages a Jupyter kernel connection and handles message passing."""
 
-    # How long a kernel that we only connected to may be out of reach.
-    MAX_SECONDS_LOST = 10
+    # Say so when a kernel that we only connected to is out of reach for longer.
+    MAX_SECONDS_SILENT = 10
 
     def __init__(self):
         self.kernel_manager: Optional[jupyter_client.KernelManager] = None
@@ -60,8 +60,11 @@ class KernelBridge:
         self.owns_kernel = False
         self.connection_events: Optional[zmq.Socket] = None
         self.lost_since: Optional[float] = None
+        self.seconds_lost = 0
+        self.said_lost = False
+        self.quiet_answers = 0
+        self.connection_file_existed = False
         self.kernel_session: Optional[str] = None
-        self.identity_request: Optional[str] = None
         self.kernel_stderr = bytearray()
         self.stderr_thread: Optional[threading.Thread] = None
         self.output_queue = queue.Queue()
@@ -151,15 +154,16 @@ class KernelBridge:
         try:
             self.kernel_manager = jupyter_client.KernelManager(connection_file=connection_file)
             self.kernel_manager.load_connection_file()
+            self.connection_file_existed = True
             self.kernel_client = self.kernel_manager.client()
             self.kernel_client.start_channels()
-            monitor = self.kernel_client.shell_channel.socket.get_monitor_socket(
+            monitor = self.kernel_client.iopub_channel.socket.get_monitor_socket(
                 zmq.EVENT_DISCONNECTED | zmq.EVENT_HANDSHAKE_SUCCEEDED
             )
             # jupyter_client 7 has asyncio sockets, whose poll() does not answer directly.
             self.connection_events = zmq.Socket.shadow(monitor.underlying)
             self.kernel_client.wait_for_ready(timeout=30)
-            self._ask_identity()
+            self.settle_executions()
 
             self._start_iopub_listener()
             self._start_stdin_listener()
@@ -186,10 +190,15 @@ class KernelBridge:
     def _cause_of_death(self) -> Optional[str]:
         """What to tell the user if the kernel is gone, or None if it is still there."""
         if not self.owns_kernel:
-            # Only the owner can see the process.
+            # Only the owner can see the process. A lost connection proves nothing,
+            # and neither does a missing heartbeat: some kernels answer it only
+            # between two cells. But an owner removes the file of a kernel that ended.
             self._follow_connection()
-            if self.lost_since and time.monotonic() - self.lost_since > self.MAX_SECONDS_LOST:
-                return "Lost the connection to the kernel. If it still runs, use :NotebookKernelConnect again."
+            exists = os.path.exists(self.kernel_manager.connection_file)
+            if not self.lost_since:
+                self.connection_file_existed = exists
+            elif self.connection_file_existed and not exists:
+                return "The kernel has ended. Use :NotebookKernelStart"
             return None
         if self.kernel_manager.is_alive():
             return None
@@ -202,43 +211,103 @@ class KernelBridge:
             cause = f"exit code {code}"
         return f"Kernel died ({cause}). Use :NotebookKernelStart"
 
-    def _ask_identity(self):
-        """Ask which kernel answers. The control channel answers during a cell too."""
-        msg = self.kernel_client.session.msg("kernel_info_request")
-        self.identity_request = msg["header"]["msg_id"]
-        self.kernel_client.control_channel.send(msg)
-
     def _follow_connection(self):
         """Notice when the connection to a kernel that is not ours breaks and returns.
 
-        ZMQ restores it by itself. A missing heartbeat would prove nothing,
-        because some kernels answer it only between two cells.
+        ZMQ restores it by itself, but what the kernel sent meanwhile is lost.
         """
         while self.connection_events.poll(0):
             if recv_monitor_message(self.connection_events)["event"] == zmq.EVENT_DISCONNECTED:
                 self.lost_since = self.lost_since or time.monotonic()
-                # Their end may never be reported, if it comes before the connection is back.
+                self.quiet_answers = 0
                 with self.executions_lock:
                     for info in self.pending_executions.values():
-                        info["sent_before_loss"] = True
+                        info["in_break"] = info["output_missing"] = True
             elif self.lost_since:
+                self.seconds_lost = max(1, round(time.monotonic() - self.lost_since))
                 self.lost_since = None
-                self._ask_identity()
+                with self.executions_lock:
+                    running = [info for info in self.pending_executions.values() if "started_at" in info]
+                for info in running:
+                    self._say_output_is_missing(info)
+                self.send_message({"type": "connection_back", "said_lost": self.said_lost})
+                self.said_lost = False
 
-        try:
-            session = self.kernel_client.get_control_msg(timeout=0)["header"]["session"]
-        except queue.Empty:
-            return
-        if self.kernel_session not in (None, session):
-            # Restarted by its owner. The cells that it was given before are gone.
-            with self.executions_lock:
-                self.pending_executions = {
-                    msg_id: info for msg_id, info in self.pending_executions.items()
-                    if not info.get("sent_before_loss")
+        if self.lost_since and not self.said_lost and time.monotonic() - self.lost_since > self.MAX_SECONDS_SILENT:
+            self.said_lost = True
+            self.send_message({"type": "connection_lost"})
+
+    def _say_output_is_missing(self, info: Dict[str, Any]):
+        """Say once, among the outputs of a cell that ran during a break, that some may be missing."""
+        if info.pop("output_missing", False) and info["cell_id"]:
+            self.send_message({
+                "type": "output",
+                "cell_id": info["cell_id"],
+                "output": {
+                    "output_type": "stream",
+                    "name": "stderr",
+                    "text": f"[No connection to the kernel for {self.seconds_lost} s. Anything printed meanwhile is missing.]\n"
                 }
+            })
+
+    def settle_executions(self):
+        """Ask the kernel something, to learn from the answer what we missed in a break."""
+        with self.executions_lock:
+            msg_id = self.kernel_client.kernel_info()
+            self.pending_executions[msg_id] = {"cell_id": None, "settles": True}
+
+    def _catch_up(self, msg: Dict[str, Any], msg_id: str, exec_info: Dict[str, Any]):
+        """Work out from a message what we missed in a break."""
+        busy = msg["msg_type"] == "status" and msg["content"]["execution_state"] == "busy"
+        exec_info.pop("ended", None)
+        if exec_info.get("in_break") and not exec_info.get("settles"):
+            self.quiet_answers = 0
+            # The kernel runs them in order, so the earlier ones have ended. Keep
+            # them, in case that this one was sent just after the connection broke.
+            for info in self._executions_before(msg_id).values():
+                if "in_break" in info and not info.get("ended"):
+                    info["ended"] = True
+                    self.send_message({"type": "status", "state": "idle", "cell_id": info["cell_id"]})
+        if busy:
+            exec_info.pop("output_missing", None)
+        elif exec_info.get("settles"):
+            if msg["msg_type"] == "status" and "in_break" not in exec_info:
+                self._settle(msg_id, msg["header"].get("session"))
+        elif exec_info.get("output_missing"):
+            if "started_at" not in exec_info:  # It started during the break.
+                self.send_message({"type": "status", "state": "busy", "cell_id": exec_info["cell_id"]})
+            self._say_output_is_missing(exec_info)
+
+    def _executions_before(self, msg_id: str) -> Dict[str, Dict[str, Any]]:
+        with self.executions_lock:
+            requests = list(self.pending_executions.items())
+        return dict(requests[:[key for key, _ in requests].index(msg_id)])
+
+    def _settle(self, msg_id: str, session: Optional[str]):
+        """Handle the answer to settle_executions."""
+        restarted = self.kernel_session not in (None, session)
+        self.kernel_session = session
+        # What we sent before the break came over another connection, and
+        # ipykernel 6 reads both in turn. So this answer can overtake a cell, but
+        # not a second time: then the cell would have been heard in between.
+        self.quiet_answers += 1
+        over = {
+            key: info for key, info in self._executions_before(msg_id).items()
+            if "in_break" not in info or restarted or self.quiet_answers >= 2
+        }
+        with self.executions_lock:
+            for key in over:
+                del self.pending_executions[key]
+            waiting = any("in_break" in info for info in self.pending_executions.values())
+        if restarted:  # by its owner
             self.pending_input_requests.clear()
             self.send_message({"type": "restarted"})
-        self.kernel_session = session
+        for info in over.values():
+            if not (restarted and "in_break" in info):
+                self._say_output_is_missing(info)
+                self.send_message({"type": "status", "state": "idle", "cell_id": info["cell_id"]})
+        if waiting:
+            self.send_message({"type": "settle"})
 
     def _start_iopub_listener(self):
         """Start a thread to listen for iopub messages."""
@@ -246,6 +315,8 @@ class KernelBridge:
             while self.running and self.kernel_client and not self.pause_iopub.is_set():
                 try:
                     msg = self.kernel_client.get_iopub_msg(timeout=0.5)
+                    if not self.owns_kernel:
+                        self._follow_connection()
                     self._handle_iopub_message(msg)
                 except queue.Empty:
                     cause = self._cause_of_death()
@@ -298,13 +369,14 @@ class KernelBridge:
         content = msg.get("content", {})
         parent_header = msg.get("parent_header", {})
         msg_id = parent_header.get("msg_id", "")
-        if msg_id and msg_id == self.identity_request:
-            return  # Its "idle" says nothing about the cells.
 
         # Find the cell this message belongs to
         with self.executions_lock:
             exec_info = self.pending_executions.get(msg_id, {})
         cell_id = exec_info.get("cell_id")
+
+        if exec_info and not self.owns_kernel and not self.lost_since:
+            self._catch_up(msg, msg_id, exec_info)
 
         if msg_type == "status":
             execution_state = content.get("execution_state", "")
@@ -431,6 +503,8 @@ class KernelBridge:
                     "code": code,
                     "has_user_expressions": bool(user_expressions)
                 }
+                if self.lost_since:
+                    self.pending_executions[msg_id]["output_missing"] = True
             self.send_message({
                 "type": "execute_request",
                 "cell_id": cell_id,
@@ -641,10 +715,7 @@ class KernelBridge:
     def _is_running_a_cell(self) -> bool:
         """Whether the kernel has started a cell of ours and not finished it."""
         with self.executions_lock:
-            return any(
-                "started_at" in info and "sent_before_loss" not in info
-                for info in self.pending_executions.values()
-            )
+            return any("started_at" in info and "ended" not in info for info in self.pending_executions.values())
 
     def inspect(self, code: str, cursor_pos: int, detail_level: int = 0, request_id: Optional[str] = None):
         """Request variable/object inspection using Jupyter's inspect_request protocol."""
@@ -771,6 +842,9 @@ def main():
                     continue
                 user_expressions = cmd.get("user_expressions")
                 bridge.execute(code, cell_id, user_expressions)
+
+            elif action == "settle":
+                bridge.settle_executions()
 
             elif action == "interrupt":
                 bridge.interrupt()
