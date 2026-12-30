@@ -669,17 +669,18 @@ local function load_file(path, existing)
     end
     contents = table.concat(lines, '\n')
   end
-  if contents then
-    return vim.fn.sha256(contents), M.read_ipynb(path, contents)
+  local disk_hash = contents and vim.fn.sha256(contents)
+  if contents and contents:find('%S') then
+    return disk_hash, M.read_ipynb(path, contents)
   end
 
-  -- The file of an open notebook can be gone only for a moment, while another program writes it
-  if existing and existing.disk_hash then
-    error('it no longer exists', 0)
+  -- The file of an open notebook can be gone or empty only for a moment, while another program writes it
+  if existing and disk_hash ~= existing.disk_hash then
+    error(contents and 'it is empty' or 'it no longer exists', 0)
   end
   vim.notify('New notebook: ' .. vim.fn.fnamemodify(path, ':t'), vim.log.levels.INFO)
   local cells, metadata, cell_ids = M.create_empty_notebook()
-  return nil, cells, metadata, cell_ids, vim.deepcopy(cell_ids)
+  return disk_hash, cells, metadata, cell_ids, vim.deepcopy(cell_ids)
 end
 
 ---Open a notebook file (or create new if doesn't exist)

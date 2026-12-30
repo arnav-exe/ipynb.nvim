@@ -89,6 +89,7 @@ local breakages = {
   { name = 'conflict_markers', reason = 'it has Git conflict markers',
     text = '{\n "cells": [\n<<<<<<< HEAD\n ],\n=======\n  1\n ],\n>>>>>>> other\n "nbformat": 4\n}\n' },
   { name = 'truncated', reason = 'it is not valid JSON at character', text = good:sub(1, 100) },
+  { name = 'empty', reason = 'it is empty', text = '' },
   { name = 'old_format', reason = 'it has notebook format 3', text = '{"nbformat": 3, "worksheets": []}' },
   { name = 'damaged_metadata', reason = 'its metadata is damaged',
     text = encode({ code_cell('c1', 'a = 1') }, { metadata = { language_info = vim.NIL } }) },
@@ -321,6 +322,30 @@ h.run_test('notebook in an old format is refused with the command that converts 
   local old = '{"nbformat": 3, "nbformat_minor": 0, "metadata": {}, "worksheets": [{"cells": []}]}'
   assert_refused('my old.ipynb', old, 'it has notebook format 3, and only 4 is supported. '
     .. "Convert it with: jupyter nbconvert --to notebook --nbformat 4 'my old.ipynb'")
+end)
+
+h.run_test('empty file opens as a new notebook', function()
+  for _, text in ipairs({ '', '\n', ' \n\n' }) do
+    local path = new_path('zero.ipynb')
+    put(path, text)
+    h.assert_eq(command('edit ' .. path), '')
+    local state = h.get_state()
+    h.assert_eq(sources(state), '')
+    -- As with a file that does not exist, :e! drops what was typed
+    for _ = 1, 2 do
+      h.enter_cell(1)
+      h.feedkeys('ihello<Esc>')
+      h.exit_cell()
+      h.assert_eq(command('edit!'), '')
+      h.assert_eq(sources(state), '')
+    end
+    h.enter_cell(1)
+    h.feedkeys('ihello<Esc>')
+    h.exit_cell()
+    h.assert_eq(command('w'), '')
+    h.assert_eq(table.concat(vim.json.decode(read(path)).cells[1].source), 'hello')
+    h.assert_false(vim.bo[state.facade_buf].modified)
+  end
 end)
 
 vim.cmd(h.summary() and 'qa!' or 'cquit 1')
