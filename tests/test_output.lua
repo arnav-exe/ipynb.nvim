@@ -1171,7 +1171,7 @@ h.run_test('what_the_bridge_dropped_is_counted_and_shown', function()
 
   vim.cmd('silent write')
   local saved = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).cells[1].outputs
-  h.assert_eq(saved[2].text, notice .. '\n')
+  h.assert_eq(saved[2].text[1], notice .. '\n')
   h.feedkeys('\\kc')
   output.append_output(cell, stream('stdout', 'next run'))
   output.render_outputs(state, 1)

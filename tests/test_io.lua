@@ -1252,6 +1252,127 @@ h.run_test('code_cells_never_run_are_saved_with_a_null_execution_count', functio
 ]==]):format(state.cells[1].id))
 end)
 
+-- Not as nbformat writes it, but valid: text as one string, and two outputs in a row from the same stream
+local ONE_STRING = [==[
+{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "one",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": "a\nb\n"
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": "c\nd\n"
+    },
+    {
+     "data": {
+      "text/html": "<b>\n</b>",
+      "text/plain": "e\nf"
+     },
+     "metadata": {},
+     "output_type": "display_data"
+    }
+   ],
+   "source": [
+    "x = 1"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "id": "two",
+   "metadata": {},
+   "outputs": [],
+   "source": []
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+]==]
+
+h.run_test('outputs_that_were_not_run_again_stay_as_they_are_in_the_file', function()
+  local path = open_text(ONE_STRING)
+  local state = h.get_state()
+  h.assert_eq(save(path), ONE_STRING)
+  require('ipynb.output').append_output(state.cells[2], { output_type = 'stream', name = 'stdout', text = 'x\ny' })
+  local saved = ONE_STRING:gsub('"outputs": %[%]', [==[
+"outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "x\n",
+      "y"
+     ]
+    }
+   ]]==])
+  h.assert_eq(save(path), saved)
+  h.feedkeys('ggddP')
+  h.assert_eq(save(path):gsub('"id": "[^"]+"', '"id": "one"', 1), saved, 'Cut and pasted')
+  h.undo()
+  h.undo()
+  h.assert_eq(save(path), saved, 'Restored by undo')
+
+  require('ipynb.output').append_output(state.cells[1], { output_type = 'stream', name = 'stdout', text = 'late\nr' })
+  h.assert_eq(save(path), (saved:gsub('"output_type": "display_data"\n    }', [==[%0,
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "late\n",
+      "r"
+     ]
+    }]==])))
+end)
+
+h.run_test('text_of_a_run_is_saved_as_a_list_of_lines', function()
+  local output_mod = require('ipynb.output')
+  local path = open_text(ONE_STRING)
+  local cell = h.get_state().cells[2]
+  local function append(name, text)
+    output_mod.append_output(cell, { output_type = 'stream', name = name, text = text })
+  end
+  local part = ('x'):rep(99) .. '\n'
+  append('stdout', part:rep(50000)) -- more than is kept in one output
+  append('stdout', 'a\u{2028}b')
+  append('stderr', 'c\fd\n')
+  h.assert_eq(#cell.outputs, 3)
+  output_mod.append_output(cell, { output_type = 'display_data', metadata = {}, data = {
+    ['text/plain'] = '', ['text/html'] = 'e\nf\n', ['image/svg+xml'] = 'g\nh', ['application/javascript'] = 'i\nj',
+    ['image/png'] = 'k\nl', ['application/json'] = { 'm\nn' },
+  } })
+  local outputs = vim.json.decode(save(path)).cells[2].outputs
+  h.assert_eq(#outputs, 3)
+  h.assert_eq(#outputs[1].text, 50002)
+  h.assert_eq(outputs[1].text[50000], part)
+  h.assert_eq(vim.inspect(vim.list_slice(outputs[1].text, 50001)), vim.inspect({ 'a\u{2028}', 'b' }))
+  h.assert_eq(vim.inspect(outputs[2].text), vim.inspect({ 'c\f', 'd\n' }))
+  h.assert_eq(vim.inspect(outputs[3].data), vim.inspect({
+    ['text/plain'] = {}, ['text/html'] = { 'e\n', 'f\n' }, ['image/svg+xml'] = { 'g\n', 'h' },
+    ['application/javascript'] = { 'i\n', 'j' }, ['image/png'] = 'k\nl', ['application/json'] = { 'm\nn' },
+  }))
+  h.assert_eq(#cell.outputs, 4, 'Saving should not change the outputs in memory')
+end)
+
 --------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------

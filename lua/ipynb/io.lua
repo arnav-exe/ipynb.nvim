@@ -22,6 +22,7 @@ local key_ranks = setmetatable({}, weak_keys) -- position of each key, if they a
 local number_texts = setmetatable({}, weak_keys) -- numbers as written, since Lua has only doubles
 local cell_ranks = setmetatable({}, weak_keys) -- by metadata of a cell: key_ranks of the cell itself
 local styles = setmetatable({}, weak_keys) -- by metadata of a notebook: JsonStyle
+local file_texts = setmetatable({}, weak_keys) -- by output: its text in the file, or true by data of an output from the file
 
 -- The cell types of the notebook format. A cell of any other type is shown as a raw cell.
 local cell_types = { code = true, markdown = true, raw = true }
@@ -123,8 +124,9 @@ end
 ---Record how a notebook is written: fills key_ranks and number_texts
 ---@param json_str string Valid JSON
 ---@param notebook table The same, decoded
+---@param numbers_only? boolean Leave key_ranks alone
 ---@return JsonStyle
-local function read_style(json_str, notebook)
+local function read_style(json_str, notebook, numbers_only)
   local newline, indent = json_str:match('^%s*{(\r?\n)([ \t]*)"')
   -- A file without line breaks gets the layout of nbformat
   local style = { newline = newline or '\n', indent = indent or ' ', strings = {} }
@@ -179,7 +181,7 @@ local function read_style(json_str, notebook)
         read_value(value, item)
       end
       pos = pos + 1
-      key_ranks[value] = not sorted and rank or nil
+      key_ranks[value] = not sorted and not numbers_only and rank or nil
     else
       local text = json_str:match('^[^%s,%]}]+', pos)
       pos = pos + #text
@@ -200,6 +202,30 @@ local function read_style(json_str, notebook)
   return style
 end
 
+---@param value any
+---@return boolean
+local function has_number(value)
+  if type(value) ~= 'table' then
+    return type(value) == 'number'
+  end
+  for _, item in pairs(value) do
+    if has_number(item) then
+      return true
+    end
+  end
+  return false
+end
+
+---Remember how the numbers in the data of an output are written, to save them like that
+---@param json_str string A message from the kernel
+---@param msg table The same, decoded
+function M.keep_numbers(json_str, msg)
+  local output = msg.output or msg
+  if has_number(output.data) or has_number(output.metadata) then
+    read_style(json_str, msg, true)
+  end
+end
+
 ---Keep what was recorded for a table when its contents move to another one
 ---@param from table|nil
 ---@param to table
@@ -208,6 +234,7 @@ local function copy_layout(from, to)
   number_texts[to] = number_texts[from]
   cell_ranks[to] = cell_ranks[from]
   foreign_cells[to] = foreign_cells[from]
+  file_texts[to] = file_texts[from]
 end
 
 ---vim.deepcopy() for outputs, metadata and attachments, which also keeps their layout
@@ -333,6 +360,12 @@ function M.read_ipynb(path, json_str)
       error(('cell %d is damaged'):format(i), 0)
     end
     table.insert(cells, cell)
+    for _, output in ipairs(cell.type == 'code' and cell.outputs or {}) do
+      file_texts[output] = type(output.text) == 'string' and output.text or nil
+      if output.data then
+        file_texts[output.data] = true
+      end
+    end
     cell_ranks[cell.metadata] = key_ranks[nb_cell]
     if is_foreign then
       -- Without the metadata, since a value that refers to its weak key is never freed
@@ -387,6 +420,48 @@ local source_lines = vim.lpeg.Ct(line ^ 0)
 ---@return string[]
 local function split_source(source)
   return source_lines:match(source)
+end
+
+---Check if an output has printed text that is not from the file
+---@param output Output|nil
+---@return boolean
+local function is_new_text(output)
+  return output ~= nil and output.output_type == 'stream' and type(output.text) == 'string'
+    and file_texts[output] ~= output.text
+end
+
+---Get outputs as nbformat writes them: text as a list of lines, and text that was kept in parts (see append_output
+---in output.lua) as one. What is still as it was in the file stays like that.
+---@param outputs Output[]
+---@return Output[]
+local function split_outputs(outputs)
+  if #outputs == 0 then
+    return outputs
+  end
+  local result, parts = {}, {}
+  for i, output in ipairs(outputs) do
+    local changes = {}
+    if is_new_text(output) then
+      table.insert(parts, output.text)
+      if not (is_new_text(outputs[i + 1]) and outputs[i + 1].name == output.name) then
+        changes.text = split_source(table.concat(parts))
+        parts = {}
+      end
+    elseif output.data and not file_texts[output.data] then
+      changes.data = vim.empty_dict()
+      for mime, value in pairs(output.data) do
+        local has_lines = mime:find('^text/') or mime == 'image/svg+xml' or mime == 'application/javascript'
+        changes.data[mime] = has_lines and type(value) == 'string' and split_source(value) or value
+      end
+      copy_layout(output.data, changes.data)
+    end
+    if #parts == 0 then
+      local saved = vim.tbl_extend('force', output, changes)
+      copy_layout(output, saved)
+      table.insert(result, saved)
+    end
+  end
+  return result
 end
 
 ---@param path string
@@ -565,7 +640,7 @@ function M.write_ipynb(path, cells, metadata)
     }
 
     if cell.type == 'code' then
-      nb_cell.outputs = cell.outputs or {}
+      nb_cell.outputs = split_outputs(cell.outputs or {})
       nb_cell.execution_count = cell.execution_count or vim.NIL -- required by nbformat, null if never run
     else
       -- nbformat does not allow attachments on code cells

@@ -873,6 +873,7 @@ function M.start_bridge(state, python_path)
         if line ~= "" then
           local ok, msg = pcall(vim.json.decode, line)
           if ok and msg then
+            require("ipynb.io").keep_numbers(line, msg)
             handle_message(state, msg)
           end
         end
