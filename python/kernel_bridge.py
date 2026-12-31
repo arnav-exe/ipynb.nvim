@@ -7,6 +7,7 @@ Uses jupyter_client to manage kernel connections.
 """
 
 import asyncio
+from collections import Counter, deque
 from datetime import datetime
 import json
 import os
@@ -40,6 +41,20 @@ class KernelBridge:
     # Say so when a kernel that we only connected to is out of reach for longer.
     MAX_SECONDS_SILENT = 10
 
+    # These are sent in this order, so they wait behind output that Neovim is not ready for.
+    IN_ORDER = {"output", "status", "execute_input", "restarted", "kernel_died"}
+    # Printed text is sent in parts of at most this many characters.
+    MAX_TEXT = 1 << 16
+    # The sizes below are roughly the memory that messages can need, here and in Neovim: BASE_SIZE
+    # for each message, 4 bytes for each printed character, and 1 for each character of other data.
+    BASE_SIZE = 1000
+    # Output that is sent before Neovim says that it has received it
+    MAX_AHEAD = 1 << 22
+    # Output of one run that waits for Neovim. It is more than Neovim keeps, so what fits there is never dropped.
+    MAX_WAITING = 220 << 20
+    # What is left of it when there is more, or when Neovim already cuts the output of the run
+    END_WAITING = 1 << 18
+
     def __init__(self):
         self.kernel_manager: Optional[jupyter_client.KernelManager] = None
         self.kernel_client: Optional[jupyter_client.KernelClient] = None
@@ -72,9 +87,114 @@ class KernelBridge:
         self.kernel_stderr = bytearray()
         self.stderr_thread: Optional[threading.Thread] = None
         self.output_queue = queue.Queue()
+        self.waiting: deque = deque()
+        self.waiting_changed = threading.Condition()
+        self.waiting_size: Counter = Counter()  # by run
+        self.sent_ahead = 0
+        self.cut_runs: set = set()
+        threading.Thread(target=self._send_waiting, daemon=True).start()
 
     def send_message(self, msg: Dict[str, Any]):
-        """Send a JSON message to stdout."""
+        """Send a message to Neovim, after the output before it if it has to stay in order."""
+        if msg["type"] not in self.IN_ORDER:
+            self._write_message(msg)
+            return
+        with self.waiting_changed:
+            if msg["type"] == "output":
+                self._add_output(msg)
+            else:
+                self.waiting.append(msg)
+            self.waiting_changed.notify()
+
+    @staticmethod
+    def _run_of(msg: Dict[str, Any]) -> tuple:
+        """Which run an output belongs to. One cell can have two: one that prints, and one that waits."""
+        return msg.get("cell_id"), msg.get("run")
+
+    def _add_output(self, msg: Dict[str, Any]):
+        """Let an output wait for Neovim. The kernel cannot wait: ZMQ would drop its messages.
+
+        A cell can print faster than Neovim takes it, and without end. Then only
+        the end of what waits is kept, and the next message says what is missing.
+        """
+        run, output = self._run_of(msg), msg["output"]
+        if output["output_type"] == "stream":
+            text, last = output["text"], self.waiting[-1] if self.waiting else {}
+            if (all(last.get(key) == value for key, value in msg.items() if key != "output")
+                    and last["output"].get("name") == output["name"]
+                    and len(last["output"]["text"]) + len(text) <= self.MAX_TEXT):
+                last["output"]["text"] += text
+                last["size"] += 4 * len(text)
+                self.waiting_size[run] += 4 * len(text)
+            else:
+                for start in range(0, len(text), self.MAX_TEXT):
+                    part = text[start:start + self.MAX_TEXT]
+                    self._add_sized({**msg, "output": {**output, "text": part}}, 4 * len(part))
+        elif output["output_type"] == "error":
+            self.waiting.append(msg)  # without a size, it is never dropped
+        else:
+            self._add_sized(msg, sum(
+                len(value if isinstance(value, str) else json.dumps(value)) for value in output["data"].values()))
+        most = 2 * self.END_WAITING if run in self.cut_runs else self.MAX_WAITING
+        if self.waiting_size[run] > most:
+            self._drop_waiting(run)
+
+    def _add_sized(self, msg: Dict[str, Any], size: int):
+        msg["size"] = self.BASE_SIZE + size
+        self.waiting.append(msg)
+        self.waiting_size[self._run_of(msg)] += msg["size"]
+
+    def _drop_waiting(self, run: tuple):
+        """Drop the waiting output of a run, except the end."""
+        missing, kept, dropping = Counter(), deque(), True
+        for msg in self.waiting:
+            if dropping and msg.get("size") and self._run_of(msg) == run:
+                missing.update(msg.pop("missing", {}))
+                dropping = self.waiting_size[run] - msg["size"] >= self.END_WAITING
+                if dropping:
+                    self.waiting_size[run] -= msg["size"]
+                    text = msg["output"].get("text")
+                    missing.update({"outputs": 1} if text is None else {"lines": text.count("\n"), "text": len(text)})
+                    continue
+                if missing:
+                    msg["missing"] = dict(missing)
+            kept.append(msg)
+        self.waiting = kept
+
+    def _send_waiting(self):
+        """Send the messages that wait, but only as much output as Neovim is ready for."""
+        def is_ready():
+            if not self.waiting or not self.waiting[0].get("size"):
+                return bool(self.waiting)
+            # Most of what a cut run prints is thrown away, so do not keep Neovim busy with it.
+            cut = self._run_of(self.waiting[0]) in self.cut_runs
+            return self.sent_ahead < (self.END_WAITING if cut else self.MAX_AHEAD)
+
+        while True:
+            with self.waiting_changed:
+                self.waiting_changed.wait_for(is_ready)
+                msg = self.waiting.popleft()
+                if msg.get("size"):
+                    self.sent_ahead += msg["size"]
+                    self.waiting_size[self._run_of(msg)] -= msg["size"]
+            try:
+                self._write_message(msg)
+            except (OSError, ValueError):
+                return  # Neovim closed our stdout
+
+    def output_received(self, size: int, run: tuple, cut: bool):
+        """Neovim has received output of this size, and is cutting what this run prints or not."""
+        with self.waiting_changed:
+            self.sent_ahead -= size
+            if cut:
+                self.cut_runs.add(run)
+                self._drop_waiting(run)
+            else:
+                self.cut_runs.discard(run)
+            self.waiting_changed.notify()
+
+    def _write_message(self, msg: Dict[str, Any]):
+        """Write a JSON message to stdout."""
         # Unbuffered (PYTHONUNBUFFERED), print writes the text and the newline
         # separately, and another thread's message could get in between.
         with self.send_lock:
@@ -539,6 +659,7 @@ class KernelBridge:
             "type": "input_request",
             "request_id": request_id,
             "cell_id": cell_id,
+            "run": exec_info.get("run"),
             "prompt": content.get("prompt", ""),
             "password": bool(content.get("password", False)),
         })
@@ -922,6 +1043,9 @@ def main():
                 bridge.execute(
                     code, cell_id, user_expressions, cmd.get("run"), cmd.get("stop_on_error", True)
                 )
+
+            elif action == "output_received":
+                bridge.output_received(cmd["size"], bridge._run_of(cmd), cmd["cut"])
 
             elif action == "settle":
                 bridge.settle_executions()

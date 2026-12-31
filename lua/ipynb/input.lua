@@ -329,13 +329,14 @@ end
 
 ---Ask the user for kernel stdin input, without interrupting what they are typing.
 ---@param state NotebookState
----@param request table { request_id: string, prompt: string|nil, password: boolean|nil }
+---@param request table { request_id: string, cell_id: string|nil, run: number|nil, prompt: string|nil, password: boolean|nil }
 ---@param on_submit fun(value: string)
 ---@param on_cancel fun()|nil
 function M.request(state, request, on_submit, on_cancel)
   close_state_prompt(state)
 
-  local prompt_state = { request_id = request and request.request_id or nil }
+  request = request or {}
+  local prompt_state = { request_id = request.request_id, cell_id = request.cell_id, run = request.run }
   function prompt_state.start()
     open_when_free(state, prompt_state, request and request.password == true, function()
       open_prompt(state, prompt_state, request, on_submit, on_cancel)
