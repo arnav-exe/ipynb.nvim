@@ -1252,6 +1252,198 @@ h.run_test('code_cells_never_run_are_saved_with_a_null_execution_count', functio
 ]==]):format(state.cells[1].id))
 end)
 
+-- Not as nbformat writes it, but valid: text as one string, and two outputs in a row from the same stream
+local ONE_STRING = [==[
+{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "one",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": "a\nb\n"
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": "c\nd\n"
+    },
+    {
+     "data": {
+      "text/html": "<b>\n</b>",
+      "text/plain": "e\nf"
+     },
+     "metadata": {},
+     "output_type": "display_data"
+    }
+   ],
+   "source": [
+    "x = 1"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "id": "two",
+   "metadata": {},
+   "outputs": [],
+   "source": []
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
+]==]
+
+h.run_test('outputs_that_were_not_run_again_stay_as_they_are_in_the_file', function()
+  local path = open_text(ONE_STRING)
+  local state = h.get_state()
+  h.assert_eq(save(path), ONE_STRING)
+  require('ipynb.output').append_output(state.cells[2], { output_type = 'stream', name = 'stdout', text = 'x\ny' })
+  local saved = ONE_STRING:gsub('"outputs": %[%]', [==[
+"outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "x\n",
+      "y"
+     ]
+    }
+   ]]==])
+  h.assert_eq(save(path), saved)
+  h.feedkeys('ggddP')
+  h.assert_eq(save(path):gsub('"id": "[^"]+"', '"id": "one"', 1), saved, 'Cut and pasted')
+  h.undo()
+  h.undo()
+  h.assert_eq(save(path), saved, 'Restored by undo')
+
+  require('ipynb.output').append_output(state.cells[1], { output_type = 'stream', name = 'stdout', text = 'late\nr' })
+  h.assert_eq(save(path), (saved:gsub('"output_type": "display_data"\n    }', [==[%0,
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "late\n",
+      "r"
+     ]
+    }]==])))
+end)
+
+h.run_test('text_of_a_run_is_saved_as_a_list_of_lines', function()
+  local output_mod = require('ipynb.output')
+  local path = open_text(ONE_STRING)
+  local cell = h.get_state().cells[2]
+  local function append(name, text)
+    output_mod.append_output(cell, { output_type = 'stream', name = name, text = text })
+  end
+  local part = ('x'):rep(99) .. '\n'
+  append('stdout', part:rep(50000)) -- more than is kept in one output
+  append('stdout', 'a\u{2028}b')
+  append('stderr', 'c\fd\n')
+  h.assert_eq(#cell.outputs, 3)
+  output_mod.append_output(cell, { output_type = 'display_data', metadata = {}, data = {
+    ['text/plain'] = '', ['text/html'] = 'e\nf\n', ['image/svg+xml'] = 'g\nh', ['application/javascript'] = 'i\nj',
+    ['image/png'] = 'k\nl', ['application/json'] = { 'm\nn' },
+  } })
+  local outputs = vim.json.decode(save(path)).cells[2].outputs
+  h.assert_eq(#outputs, 3)
+  h.assert_eq(#outputs[1].text, 50002)
+  h.assert_eq(outputs[1].text[50000], part)
+  h.assert_eq(vim.inspect(vim.list_slice(outputs[1].text, 50001)), vim.inspect({ 'a\u{2028}', 'b' }))
+  h.assert_eq(vim.inspect(outputs[2].text), vim.inspect({ 'c\f', 'd\n' }))
+  h.assert_eq(vim.inspect(outputs[3].data), vim.inspect({
+    ['text/plain'] = {}, ['text/html'] = { 'e\n', 'f\n' }, ['image/svg+xml'] = { 'g\n', 'h' },
+    ['application/javascript'] = { 'i\n', 'j' }, ['image/png'] = 'k\nl', ['application/json'] = { 'm\nn' },
+  }))
+  h.assert_eq(#cell.outputs, 4, 'Saving should not change the outputs in memory')
+end)
+
+h.run_test('every_text_is_split_like_the_source_of_a_cell', function()
+  local pieces = { 'a', '"', '\\', '\n', '\r', '\r\n', '\t', '\1', '\v', '\f', '\28', '\30', '\u{85}', '\u{2028}', '\u{2029}', 'é', '\u{2030}', '日', '\u{84}' }
+  math.randomseed(1)
+  local cells, expected = {}, {}
+  for i = 1, 300 do
+    local text = {}
+    for j = 1, math.random(0, 12) do text[j] = pieces[math.random(#pieces)] end
+    text = table.concat(text)
+    cells[i] = { type = 'code', id = 'c' .. i, source = text, metadata = {}, outputs = { { output_type = 'stream', name = 'stdout', text = text } } }
+  end
+  -- What Python's splitlines() makes of it
+  local lines = { 'a\r\n', 'b\r', 'c\v', 'd\f', 'e\28', 'f\29', 'g\30', 'h\u{85}', 'i\u{2028}', 'j\u{2029}', 'k\n', '\n', '\r\n', 'l\t"' }
+  cells[1].source = table.concat(lines)
+  cells[1].outputs[1].text = cells[1].source
+  -- Long text is written in parts
+  local long = ('x'):rep(700000) .. '\r\n"' .. ('y'):rep(700000) .. '\n' .. ('z'):rep(1200000)
+  table.insert(cells, { type = 'code', id = 'long', source = long, metadata = {}, outputs = { { output_type = 'stream', name = 'stdout', text = long } } })
+  local path = vim.fn.tempname() .. '.ipynb'
+  io_mod.write_ipynb(path, cells)
+  for i, cell in ipairs(vim.json.decode(table.concat(vim.fn.readfile(path), '\n')).cells) do
+    h.assert_true(vim.deep_equal(cell.outputs[1].text, cell.source), 'Text ' .. i .. ': ' .. vim.inspect(cells[i].source):sub(1, 200))
+    h.assert_eq(table.concat(cell.source), cells[i].source)
+    if i == 1 then h.assert_eq(vim.inspect(cell.source), vim.inspect(lines)) end
+  end
+end)
+
+h.run_test('the_notice_about_missing_output_has_a_line_of_its_own', function()
+  local path = open_text(ONE_STRING)
+  local cell = h.get_state().cells[2]
+  local function append(text, missing)
+    require('ipynb.output').append_output(cell, { output_type = 'stream', name = 'stderr', text = text }, missing)
+  end
+  append(' 5%|#')
+  append('half a line\nend\n', { lines = 3, text = 30 })
+  local texts = vim.tbl_map(function(output) return output.text end, vim.json.decode(save(path)).cells[2].outputs)
+  h.assert_eq(vim.inspect(texts), vim.inspect({
+    { ' 5%|#' }, { '[Too much output. Missing here: 4 lines, 0.0 MB of text]\n', 'end\n' },
+  }))
+end)
+
+-- Otherwise Neovim can be killed by :w, and everything unsaved is lost.
+h.run_test('saving_long_output_needs_little_memory', function()
+  local function highest_memory()
+    for line in io.lines('/proc/self/status') do
+      local kilobytes = line:match('^VmHWM:%s*(%d+)')
+      if kilobytes then return kilobytes / 1000 end
+    end
+  end
+  local clear = io.open('/proc/self/clear_refs', 'w')
+  if not clear then return end -- only Linux can tell
+  local lines = {}
+  for i = 1, 900000 do lines[i] = ('%x'):format(i + 10000000) end
+  local text = table.concat(lines, '\n') .. '\n'
+  lines = nil
+  local cells = {}
+  for i = 1, 3 do
+    cells[i] = { type = 'code', id = 'c' .. i, source = '', metadata = {}, outputs = {
+      { output_type = 'stream', name = 'stdout', text = i .. text },
+    } }
+  end
+  collectgarbage()
+  collectgarbage()
+  clear:write('5') -- start measuring
+  clear:close()
+  local before, path = highest_memory(), vim.fn.tempname() .. '.ipynb'
+  io_mod.write_ipynb(path, cells)
+  local used, size = highest_memory() - before, vim.uv.fs_stat(path).size / 1e6
+  vim.fn.delete(path)
+  h.assert_true(used < 7 * size, ('%d MB for a file of %d MB'):format(used, size))
+end)
+
 --------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------

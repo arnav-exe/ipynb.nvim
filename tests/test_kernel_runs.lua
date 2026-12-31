@@ -70,11 +70,16 @@ local function press(state, idx, keys)
   h.feedkeys(keys)
 end
 
+---@return string
+local function text_of(output)
+  return type(output.text) == 'table' and table.concat(output.text) or output.text -- a list if it is from a file
+end
+
 ---What a cell shows as "state [count] outputs", for example "idle [2] start end"
 local function shown(cell)
   local text = {}
   for _, output in ipairs(cell.outputs or {}) do
-    text[#text + 1] = output.ename or output.text
+    text[#text + 1] = output.ename or text_of(output)
   end
   local count = type(cell.execution_count) == 'number' and cell.execution_count or ' '
   return vim.trim(('%s [%s] %s'):format(cell.execution_state or 'new', count, (table.concat(text, ' '):gsub('%s+', ' '))))
@@ -521,7 +526,7 @@ local function check_outputs(state, fail)
     local name, run, last = cell.source:match('^# (%a)'), nil, -1 -- edits only change the digits after it
     for _, output in ipairs(cell.outputs or {}) do
       if output.name == 'stdout' then -- the kernel itself can warn on stderr when a cell is interrupted
-        for line in output.text:gmatch('[^\n]+') do
+        for line in text_of(output):gmatch('[^\n]+') do
           local by, r, i = line:match('^(%a)(%d+ %d+) (%d+)$')
           if line == 'KeyboardInterrupt' then
             by, r, i = name, run or '', last + 1 -- IPython prints this if an interrupt comes just after the cell

@@ -7,7 +7,7 @@ Uses jupyter_client to manage kernel connections.
 """
 
 import asyncio
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime
 import json
 import os
@@ -44,7 +44,7 @@ class KernelBridge:
     MAX_SECONDS_TO_INTERRUPT = 2
 
     # These are sent in this order, so they wait behind output that Neovim is not ready for.
-    IN_ORDER = {"output", "status", "execute_input", "restarted", "kernel_died"}
+    IN_ORDER = {"output", "update_display", "status", "execute_input", "restarted", "kernel_died"}
     # Printed text is sent in parts of at most this many characters.
     MAX_TEXT = 1 << 16
     # The sizes below are roughly the memory that messages can need, here and in Neovim: BASE_SIZE
@@ -56,6 +56,8 @@ class KernelBridge:
     MAX_WAITING = 220 << 20
     # What is left of it when there is more, or when Neovim already cuts the output of the run
     END_WAITING = 1 << 18
+    # Display ids to remember, more than a cell in Neovim keeps
+    MAX_DISPLAYS = 20_000
 
     def __init__(self):
         self.kernel_manager: Optional[jupyter_client.KernelManager] = None
@@ -95,6 +97,11 @@ class KernelBridge:
         self.waiting: deque = deque()
         self.waiting_changed = threading.Condition()
         self.waiting_size: Counter = Counter()  # by run
+        # By display id: the update that waits, the last output that waits (and whether there are others), and
+        # for the ids used last, whether Neovim can have an output with it
+        self.waiting_updates: Dict[str, Dict[str, Any]] = {}
+        self.waiting_displays: Dict[str, tuple] = {}
+        self.known_displays: "OrderedDict[str, bool]" = OrderedDict()
         self.sent_ahead = 0
         self.cut_runs: set = set()
         threading.Thread(target=self._send_waiting, daemon=True).start()
@@ -133,6 +140,8 @@ class KernelBridge:
         with self.waiting_changed:
             if msg["type"] == "output":
                 self._add_output(msg)
+            elif msg["type"] == "update_display":
+                self._add_update(msg)
             else:
                 self.waiting.append(msg)
             self.waiting_changed.notify()
@@ -148,11 +157,15 @@ class KernelBridge:
         A cell can print faster than Neovim takes it, and without end. Then only
         the end of what waits is kept, and the next message says what is missing.
         """
-        run, output = self._run_of(msg), msg["output"]
-        if output["output_type"] == "stream":
+        run, output = self._run_of(msg), msg.get("output")
+        if msg.get("clear"):
+            self._drop_cleared(run)
+        if not output:
+            self._add_sized(msg, 0)
+        elif output["output_type"] == "stream":
             text, last = output["text"], self.waiting[-1] if self.waiting else {}
             if (all(last.get(key) == value for key, value in msg.items() if key != "output")
-                    and last["output"].get("name") == output["name"]
+                    and last.get("output", {}).get("name") == output["name"]
                     and len(last["output"]["text"]) + len(text) <= self.MAX_TEXT):
                 last["output"]["text"] += text
                 last["size"] += 4 * len(text)
@@ -161,14 +174,83 @@ class KernelBridge:
                 for start in range(0, len(text), self.MAX_TEXT):
                     part = text[start:start + self.MAX_TEXT]
                     self._add_sized({**msg, "output": {**output, "text": part}}, 4 * len(part))
+                    msg.pop("clear", None)
         elif output["output_type"] == "error":
             self.waiting.append(msg)  # without a size, it is never dropped
         else:
-            self._add_sized(msg, sum(
-                len(value if isinstance(value, str) else json.dumps(value)) for value in output["data"].values()))
+            self._add_sized(msg, self._size_of(output["data"]))
+            display_id = msg.get("display_id")
+            if display_id is not None:
+                others = display_id in self.waiting_displays or self.known_displays.get(display_id, False)
+                self.waiting_displays[display_id] = (msg, others)
+        self._limit_waiting(run)
+
+    def _limit_waiting(self, run: tuple):
         most = 2 * self.END_WAITING if run in self.cut_runs else self.MAX_WAITING
         if self.waiting_size[run] > most:
             self._drop_waiting(run)
+
+    @staticmethod
+    def _size_of(data: Dict[str, Any]) -> int:
+        return sum(len(value if isinstance(value, str) else json.dumps(value)) for value in data.values())
+
+    def _add_update(self, msg: Dict[str, Any]):
+        """Let an update of a display wait for Neovim.
+
+        It replaces what the last output with this id shows, if that still waits, and an earlier update. So
+        there is at most one for each display that Neovim has, and none for output that is dropped.
+        """
+        display_id = msg["display_id"]
+        display, others = self.waiting_displays.get(display_id, (None, self.known_displays.get(display_id, True)))
+        if display:
+            self._change_waiting(display, msg)
+            self._limit_waiting(self._run_of(display))
+        if display_id in self.waiting_updates:
+            self._change_waiting(self.waiting_updates[display_id], msg)
+        elif others:
+            msg["run"] = "updates"  # so that they have a limit of their own
+            self.waiting_updates[display_id] = msg
+            self._add_sized(msg, self._size_of(msg["data"]))
+        self._limit_waiting((None, "updates"))
+
+    def _change_waiting(self, msg: Dict[str, Any], new: Dict[str, Any]):
+        """Replace what a waiting output or update shows."""
+        self.waiting_size[self._run_of(msg)] -= msg["size"]
+        msg.get("output", msg).update(data=new["data"], metadata=new["metadata"])
+        msg["size"] = self.BASE_SIZE + self._size_of(new["data"])
+        self.waiting_size[self._run_of(msg)] += msg["size"]
+
+    def _end_waiting(self, msg: Dict[str, Any], sent: bool):
+        """Update what is known about the waiting messages after one was sent or dropped."""
+        self.waiting_size[self._run_of(msg)] -= msg.get("size", 0)
+        display_id = msg.get("display_id")
+        if self.waiting_updates.get(display_id) is msg:
+            del self.waiting_updates[display_id]
+        if "output" not in msg or display_id is None:
+            return
+        display, others = self.waiting_displays.get(display_id, (None, True))
+        self.known_displays[display_id] = sent or others
+        if len(self.known_displays) > self.MAX_DISPLAYS:
+            self.known_displays.popitem(last=False)
+        if display is msg:
+            del self.waiting_displays[display_id]
+            if not sent and others:
+                # The other outputs still have to show the same, also those that wait
+                if display_id in self.waiting_updates:
+                    update = self.waiting_updates[display_id]
+                    self.waiting.remove(update)
+                    self._end_waiting(update, sent=False)
+                self._add_update({"type": "update_display", "display_id": display_id,
+                                  "data": msg["output"]["data"], "metadata": msg["output"]["metadata"]})
+
+    def _drop_cleared(self, run: tuple):
+        """Drop all waiting output of a run, which clear_output() has removed."""
+        kept, dropped = deque(), []
+        for msg in self.waiting:
+            (dropped if msg["type"] == "output" and self._run_of(msg) == run else kept).append(msg)
+        self.waiting = kept
+        for msg in dropped:
+            self._end_waiting(msg, sent=False)
 
     def _add_sized(self, msg: Dict[str, Any], size: int):
         msg["size"] = self.BASE_SIZE + size
@@ -177,20 +259,28 @@ class KernelBridge:
 
     def _drop_waiting(self, run: tuple):
         """Drop the waiting output of a run, except the end."""
-        missing, kept, dropping = Counter(), deque(), True
+        missing, kept, dropped, dropping, clear = Counter(), deque(), [], True, False
+        size = self.waiting_size[run]
         for msg in self.waiting:
             if dropping and msg.get("size") and self._run_of(msg) == run:
                 missing.update(msg.pop("missing", {}))
-                dropping = self.waiting_size[run] - msg["size"] >= self.END_WAITING
+                clear = msg.pop("clear", clear)
+                size -= msg["size"]
+                dropping = size >= self.END_WAITING
                 if dropping:
-                    self.waiting_size[run] -= msg["size"]
-                    text = msg["output"].get("text")
-                    missing.update({"outputs": 1} if text is None else {"lines": text.count("\n"), "text": len(text)})
+                    dropped.append(msg)
+                    if "output" in msg:
+                        text = msg["output"].get("text")
+                        missing.update({"outputs": 1} if text is None else {"lines": text.count("\n"), "text": len(text)})
                     continue
                 if missing:
                     msg["missing"] = dict(missing)
+            if clear and msg["type"] == "output" and self._run_of(msg) == run:
+                msg["clear"], clear = True, False  # an error too, which has to stay
             kept.append(msg)
         self.waiting = kept
+        for msg in dropped:
+            self._end_waiting(msg, sent=False)
 
     def _send_waiting(self):
         """Send the messages that wait, but only as much output as Neovim is ready for."""
@@ -205,9 +295,8 @@ class KernelBridge:
             with self.waiting_changed:
                 self.waiting_changed.wait_for(is_ready)
                 msg = self.waiting.popleft()
-                if msg.get("size"):
-                    self.sent_ahead += msg["size"]
-                    self.waiting_size[self._run_of(msg)] -= msg["size"]
+                self.sent_ahead += msg.get("size", 0)
+                self._end_waiting(msg, sent=True)
             try:
                 self._write_message(msg)
             except (OSError, ValueError):
@@ -590,6 +679,14 @@ class KernelBridge:
         cell_id = exec_info.get("cell_id")
         run = exec_info.get("run")
 
+        extra = {}
+        display_id = (content.get("transient") or {}).get("display_id")
+        if isinstance(display_id, str):
+            extra["display_id"] = display_id
+        shows_something = msg_type in ("execute_result", "display_data", "error") or content.get("text")
+        if shows_something and exec_info.pop("clear_next", False):
+            extra["clear"] = True
+
         if msg_type == "status":
             execution_state = content.get("execution_state", "")
             status = {"type": "status", "state": execution_state, "cell_id": cell_id, "run": run}
@@ -613,6 +710,7 @@ class KernelBridge:
                 "type": "output",
                 "cell_id": cell_id,
                 "run": run,
+                **extra,
                 "output": {
                     "output_type": "stream",
                     "name": content.get("name", "stdout"),
@@ -625,6 +723,7 @@ class KernelBridge:
                 "type": "output",
                 "cell_id": cell_id,
                 "run": run,
+                **extra,
                 "output": {
                     "output_type": "execute_result",
                     "execution_count": content.get("execution_count"),
@@ -638,6 +737,7 @@ class KernelBridge:
                 "type": "output",
                 "cell_id": cell_id,
                 "run": run,
+                **extra,
                 "output": {
                     "output_type": "display_data",
                     "data": content.get("data", {}),
@@ -650,6 +750,7 @@ class KernelBridge:
                 "type": "output",
                 "cell_id": cell_id,
                 "run": run,
+                **extra,
                 "output": {
                     "output_type": "error",
                     "ename": content.get("ename", "Error"),
@@ -657,6 +758,20 @@ class KernelBridge:
                     "traceback": content.get("traceback", [])
                 }
             })
+
+        elif msg_type == "update_display_data" and extra:
+            self.send_message({
+                "type": "update_display",
+                **extra,
+                "data": content.get("data", {}),
+                "metadata": content.get("metadata", {})
+            })
+
+        elif msg_type == "clear_output":
+            if content.get("wait"):
+                exec_info["clear_next"] = True  # when the next output arrives, so that nothing flickers
+            else:
+                self.send_message({"type": "output", "cell_id": cell_id, "run": run, "clear": True})
 
         elif msg_type == "execute_input":
             # Execution started. A request that the kernel skips, because an earlier one

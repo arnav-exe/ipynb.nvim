@@ -70,7 +70,7 @@ end
 ---@param outputs Output[]
 ---@return string
 local function printed(outputs)
-  return table.concat(vim.tbl_map(function(output) return output.text or '' end, outputs))
+  return table.concat(vim.iter(outputs):map(function(output) return output.text or '' end):flatten():totable())
 end
 
 -- Python raises KeyboardInterrupt wherever it is, also while ipykernel sends output. In about 1 of 20

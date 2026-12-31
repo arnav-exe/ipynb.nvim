@@ -11,6 +11,7 @@ import time
 import json
 import os
 import queue
+import random
 import sys
 import threading
 from datetime import datetime
@@ -414,7 +415,7 @@ IDLE = {"type": "status", "state": "idle", "cell_id": "cell"}
 
 
 def text_of(messages, cell_id="cell"):
-    return "".join(m["output"].get("text", "") for m in messages if m["type"] == "output" and m["cell_id"] == cell_id)
+    return "".join(m.get("output", {}).get("text", "") for m in messages if m["type"] == "output" and m["cell_id"] == cell_id)
 
 
 def waiting_size(bridge):
@@ -531,6 +532,205 @@ def test_many_small_pieces_are_limited_too():
     assert len(bridge.waiting) < 5000, f"{len(bridge.waiting)} messages wait"
     sent = confirm(bridge, settle)
     assert sum(m.get("missing", {}).get("lines", 0) for m in sent) + text_of(sent).count("\n") == 40_000
+
+
+CLEAR = {"type": "output", "cell_id": "cell", "clear": True}
+
+
+def update(text, display_id="id"):
+    return {"type": "update_display", "display_id": display_id, "data": {"text/plain": text}, "metadata": {}}
+
+
+def test_clear_output_and_display_ids_are_passed_on():
+    bridge, messages = new_bridge(), []
+    bridge.send_message = messages.append
+    bridge.pending_executions = {"first": {"cell_id": "a", "run": 1}, "second": {"cell_id": "b", "run": 2}}
+
+    def receive(msg_id, msg_type, **content):
+        messages.clear()
+        bridge._handle_iopub_message({"msg_type": msg_type, "content": content, "parent_header": {"msg_id": msg_id}})
+        return messages
+
+    data = {"data": {"text/plain": "1"}, "metadata": {}}
+    assert receive("first", "clear_output", wait=False) == [{**CLEAR, "cell_id": "a", "run": 1}]
+
+    # With wait, the next output of the same cell clears it.
+    assert receive("first", "clear_output", wait=True) == []
+    assert "clear" not in receive("second", "stream", name="stdout", text="other cell")[0]
+    assert "clear" not in receive("first", "update_display_data", **data, transient={"display_id": "id"})[0]
+    assert "clear" not in receive("first", "stream", name="stdout", text="")[0], "This shows nothing"
+    assert receive("first", "stream", name="stdout", text="new")[0]["clear"] is True
+    assert "clear" not in receive("first", "stream", name="stdout", text="more")[0]
+    for msg_type, content in (("display_data", data), ("execute_result", data), ("error", {})):
+        receive("first", "clear_output", wait=True)
+        assert receive("first", msg_type, **content)[0]["clear"] is True, msg_type
+
+    for msg_type in ("display_data", "execute_result"):
+        assert receive("first", msg_type, **data, transient={"display_id": "id"})[0]["display_id"] == "id"
+        assert "display_id" not in receive("first", msg_type, **data, transient={})[0]
+        assert "display_id" not in receive("first", msg_type, **data)[0]
+    assert receive("first", "update_display_data", **data, transient={"display_id": "id"}) == [update("1")]
+    assert receive("first", "update_display_data", **data, transient={}) == []
+
+
+def test_cleared_output_does_not_wait_for_neovim():
+    bridge, settle = bridge_to_a_busy_neovim()
+    ahead = "x" * 900_000
+    bridge.send_message(printed(ahead))
+    settle()
+    for i in range(20_000):
+        bridge.send_message(printed(f"{i}\n"))
+        bridge.send_message(ERROR)
+        if i == 10_000:
+            bridge.send_message(printed("another cell", "other"))
+        bridge.send_message(CLEAR if i % 2 else {**printed("y" * 100_000), "clear": True})
+    assert len(bridge.waiting) < 50 and waiting_size(bridge) < 2_000_000, f"{len(bridge.waiting)} messages wait"
+    bridge.send_message(printed("end"))
+    sent = confirm(bridge, settle)
+    assert text_of(sent, "other") == "another cell"
+    last = max(i for i, msg in enumerate(sent) if msg.get("clear"))
+    assert text_of(sent[last:]) == "end"
+    assert text_of(sent[:last]).startswith(ahead) and len(sent) < 100, f"{len(sent)} messages"
+    assert not any("missing" in msg for msg in sent), "Output that was cleared is not missing"
+    assert not +bridge.waiting_size, f"Nothing waits, but {bridge.waiting_size}"
+
+
+def test_long_text_clears_the_cell_once():
+    bridge, settle = bridge_to_a_busy_neovim()
+    text = "x" * (3 * bridge.MAX_TEXT)
+    bridge.send_message({**printed(text), "clear": True})
+    sent = settle()
+    assert text_of(sent) == text
+    assert [msg.get("clear", False) for msg in sent] == [True, False, False]
+
+
+def test_a_cell_is_still_cleared_when_the_output_that_does_it_is_dropped():
+    bridge, settle = bridge_to_a_busy_neovim()
+    bridge.send_message(printed("before"))
+    confirm(bridge, settle, cut=True)
+    bridge.sent_ahead = bridge.MAX_AHEAD  # Neovim is busy
+    bridge.send_message({**printed("lost\n"), "clear": True})
+    for _ in range(20):
+        bridge.send_message(printed("x" * bridge.MAX_TEXT))
+    bridge.output_received(bridge.MAX_AHEAD, ("cell", None), True)
+    sent = confirm(bridge, settle, cut=True)[1:]
+    assert sent[0]["clear"] is True and sent[0]["missing"]["lines"] == 1, sent[0].keys()
+    assert not any("clear" in msg for msg in sent[1:])
+
+    # An error after it is never dropped, so it has to do that.
+    bridge.sent_ahead = bridge.MAX_AHEAD
+    bridge.send_message({**printed("lost\n"), "clear": True})
+    bridge.send_message({**ERROR})
+    for _ in range(20):
+        bridge.send_message(printed("x" * bridge.MAX_TEXT))
+    bridge.output_received(bridge.MAX_AHEAD, ("cell", None), True)
+    sent = confirm(bridge, settle, cut=True)[1 + len(sent):]
+    assert sent[0] == {**ERROR, "clear": True}, sent[0].keys()
+    assert not any("clear" in msg for msg in sent[1:])
+
+
+def shown_by(messages):
+    """What Neovim shows for the outputs with a display id: (cell, id, text)."""
+    outputs = []
+    for msg in messages:
+        if msg.get("clear"):
+            outputs = [output for output in outputs if output[0] != msg["cell_id"]]
+        if "display_id" not in msg:
+            continue
+        text = msg.get("output", msg)["data"]["text/plain"]
+        for output in outputs:
+            if output[1] == msg["display_id"]:
+                output[2] = text
+        if msg["type"] == "output":
+            outputs.append([msg["cell_id"], msg["display_id"], text])
+    return outputs
+
+
+def test_the_last_update_of_a_display_arrives_and_earlier_ones_do_not_wait():
+    bridge, settle = bridge_to_a_busy_neovim()
+    for display_id in "ab":
+        bridge.send_message({**displayed("old", display_id), "display_id": display_id})
+    confirm(bridge, settle)
+    bridge.sent_ahead = bridge.MAX_AHEAD  # Neovim is busy
+    for i in range(10_000):
+        bridge.send_message(update(f"a{i}", "a"))
+        bridge.send_message(update(f"b{i}", "b"))
+        bridge.send_message({**displayed("again", "a"), "display_id": "a", "clear": True})
+    bridge.send_message(update("last", "a"))
+    # Too much output does not drop them, also if it comes from no known cell.
+    for _ in range(300):
+        bridge.send_message(printed("x" * 1_000_000, None))
+    assert sum(msg["type"] == "update_display" for msg in bridge.waiting) == 2
+    bridge.output_received(bridge.MAX_AHEAD, (None, None), False)
+    sent = confirm(bridge, settle)
+    assert shown_by(sent) == [["b", "b", "b9999"], ["a", "a", "last"]], shown_by(sent)
+    assert any("missing" in msg for msg in sent)
+    assert not bridge.waiting_updates and not bridge.waiting_displays and not +bridge.waiting_size
+
+
+def test_updates_of_ever_new_displays_are_limited():
+    """Neovim can be busy for long. An update must not wait longer than the output that it changes."""
+    for cut, clear in ((False, False), (True, False), (False, True)):
+        bridge, settle = bridge_to_a_busy_neovim()
+        bridge.MAX_WAITING, bridge.MAX_DISPLAYS = 1 << 22, 100
+        if cut:
+            bridge.cut_runs.add(("cell", None))
+        bridge.sent_ahead = bridge.MAX_AHEAD
+        for i in range(2000):
+            bridge.send_message({**displayed("x" * 10_000), "display_id": f"new{i}", **({"clear": True} if clear else {})})
+            bridge.send_message(update("y" * 10_000, f"new{i}"))
+            bridge.send_message(update(f"late{i}", f"new{max(0, i - 50)}"))
+            waiting = waiting_size(bridge)
+            assert waiting <= bridge.MAX_WAITING, f"messages with a size of {waiting} wait"
+        kinds = {msg["type"] for msg in bridge.waiting}
+        assert kinds == {"output"}, f"Neovim has none of these displays, but {kinds} wait"
+        assert len(bridge.known_displays) <= bridge.MAX_DISPLAYS
+        bridge.output_received(bridge.MAX_AHEAD, ("cell", None), cut)
+        outputs = shown_by(confirm(bridge, settle, cut=cut))
+        assert outputs[-1] == ["cell", "new1999", "y" * 10_000]
+
+    # Small displays can get large with an update, those that wait and those that Neovim has.
+    for has_them in (False, True):
+        bridge, settle = bridge_to_a_busy_neovim()
+        bridge.MAX_WAITING = 1 << 22
+        bridge.sent_ahead = 0 if has_them else bridge.MAX_AHEAD
+        for i in range(2000):
+            bridge.send_message({**displayed("x"), "display_id": f"small{i}"})
+        if has_them:
+            confirm(bridge, settle)
+            bridge.sent_ahead = bridge.MAX_AHEAD
+        for i in range(2000):
+            bridge.send_message(update("y" * 10_000, f"small{i}"))
+            assert waiting_size(bridge) <= bridge.MAX_WAITING, f"Neovim has them: {has_them}"
+
+
+def test_every_order_of_displays_updates_and_clears_ends_in_the_same_state():
+    """However long messages wait and which of them are merged, Neovim shows the same in the end."""
+    for seed in range(300):
+        rnd = random.Random(seed)
+        bridge, sent, expected = new_bridge(), [], []
+        bridge._write_message = sent.append
+        bridge.sent_ahead = bridge.MAX_AHEAD
+        for i in range(40):
+            cell, display_id = rnd.choice("AB"), rnd.choice("xyz")
+            msg = rnd.choice([
+                {**displayed(str(i), cell), "display_id": display_id}, {**displayed(str(i), cell), "display_id": display_id},
+                update(str(i), display_id), update(str(i), display_id), update(str(i), display_id),
+                {**CLEAR, "cell_id": cell}, {**displayed(str(i), cell), "display_id": display_id, "clear": True},
+                printed("text", cell),
+            ])
+            expected.append(json.loads(json.dumps(msg)))
+            bridge.send_message(msg)
+            if rnd.random() < 0.1:  # Neovim takes some of them
+                with bridge.waiting_changed:
+                    count = rnd.randint(1, 5)
+                    for _ in range(min(count, len(bridge.waiting))):
+                        waiting = bridge.waiting.popleft()
+                        bridge._end_waiting(waiting, sent=True)
+                        sent.append(json.loads(json.dumps(waiting)))
+        with bridge.waiting_changed:
+            sent.extend(bridge.waiting)
+        assert shown_by(sent) == shown_by(expected), (seed, shown_by(sent), shown_by(expected))
 
 
 def test_bridge_ready():
@@ -1067,6 +1267,13 @@ def run_all_tests():
         test_each_run_of_a_cell_has_its_own_limits,
         test_output_that_neovim_never_takes_is_limited,
         test_many_small_pieces_are_limited_too,
+        test_clear_output_and_display_ids_are_passed_on,
+        test_cleared_output_does_not_wait_for_neovim,
+        test_long_text_clears_the_cell_once,
+        test_a_cell_is_still_cleared_when_the_output_that_does_it_is_dropped,
+        test_the_last_update_of_a_display_arrives_and_earlier_ones_do_not_wait,
+        test_updates_of_ever_new_displays_are_limited,
+        test_every_order_of_displays_updates_and_clears_ends_in_the_same_state,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,
