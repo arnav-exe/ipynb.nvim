@@ -290,6 +290,21 @@ function M.create(state, buf)
     end),
   })
 
+  -- If the notebook got shorter on disk, the cursors of other windows can be below its end. For autocommands Neovim puts
+  -- them on the last line, but takes those that nobody moved back afterwards. So move them to the end of the last cell.
+  vim.api.nvim_create_autocmd('FileChangedShellPost', {
+    group = group,
+    buffer = buf,
+    callback = function()
+      local last = vim.api.nvim_buf_line_count(buf)
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        if win ~= vim.api.nvim_get_current_win() and vim.api.nvim_win_get_cursor(win)[1] >= last then
+          vim.api.nvim_win_set_cursor(win, { math.max(last - 1, 1), 0 })
+        end
+      end
+    end,
+  })
+
   -- The plugin sets these diagnostics itself, so Neovim does not remove them with the buffer. They are
   -- shown again if the notebook is loaded again.
   vim.api.nvim_create_autocmd('BufUnload', {
