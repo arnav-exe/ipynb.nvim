@@ -204,6 +204,12 @@ function M.setup(opts)
     end,
   })
 
+  -- As soon as another tab page is shown, and before a window is closed
+  vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter', 'WinClosed' }, {
+    group = vim.api.nvim_create_augroup('NotebookFloats', { clear = true }),
+    callback = util.protect_floats,
+  })
+
   -- Setup user commands
   require('ipynb.commands').setup()
 end
