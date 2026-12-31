@@ -121,21 +121,24 @@ local window_methods = {
   ['textDocument/typeDefinition'] = true,
 }
 
----Whether a request is about a position in a Markdown or raw cell. The lines of such cells are empty for the
----server, which then answers with every name it knows, or for the next word in the code below.
+---Whether a request is about a position in a Markdown or raw cell, on the border of a cell or between two cells.
+---These lines are empty for the server, which then answers with every name it knows, or for the next word in the
+---code below.
 ---@param ctx BufferContext
 ---@param params table|nil
 ---@return boolean
 local function is_outside_code(ctx, params)
   if type(params) ~= 'table' or not params.position then return false end
-  local state, cell = ctx.state, nil
+  local state = ctx.state
   if ctx.is_edit_buf then
     -- What was just typed may not be in the notebook yet, so its lines cannot tell
-    cell = state.cells[state.edit_state.cell_idx]
-  else
-    cell = select(2, require('ipynb.cells').get_cell_at_line(state, params.position.line))
+    return state.cells[state.edit_state.cell_idx].type ~= 'code'
   end
-  return cell ~= nil and cell.type ~= 'code'
+  local cells, line = require('ipynb.cells'), params.position.line
+  local cell_idx, cell = cells.get_cell_at_line(state, line)
+  if not cell then return false end
+  local first, last = cells.get_content_range(state, cell_idx)
+  return cell.type ~= 'code' or line < first or line > last
 end
 
 -- Some pickers build params in the notebook window, then omit the request

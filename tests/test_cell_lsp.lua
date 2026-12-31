@@ -324,6 +324,43 @@ h.run_test('ctrl_space_shows_the_items_of_all_servers', function()
   h.assert_true(line == '"é🎉", value' or line == '"é🎉", valid', 'Got: ' .. line)
 end)
 
+h.run_test('ctrl_space_adds_the_import_of_an_item', function()
+  local only -- offer only this one
+  local state = open_with_items(function(range_of)
+    local row = range_of('va').start.line
+    local function item(module, line)
+      local range = { start = { line = line, character = 0 }, ['end'] = { line = line, character = 0 } }
+      return {
+        label = 'value', labelDetails = { description = module }, detail = 'Auto-import',
+        additionalTextEdits = { { range = range, newText = ('import %s\n\n'):format(module) } },
+      }
+    end
+    local items = { item('one', row - 1), item('two', row - 1), item('in_another_cell', 1) }
+    return only and { items[only] } or items
+  end)
+  local modules, listed
+  local function look()
+    modules = vim.tbl_map(function(item) return item.menu end, vim.fn.complete_info({ 'items' }).items)
+  end
+  _G.look = function() listed = vim.bo.buflisted end
+  h.assert_eq(complete('"🎉", va| + 1', '<C-y>x<Cmd>lua look()<CR>', look), '"🎉", valuex + 1')
+  h.assert_eq(table.concat(modules, ' '), 'one two', 'An item for each import that belongs to this cell')
+  assert_cell(state, 2, 'import one\n\nsecond = 2\n"🎉", valuex + 1')
+  h.assert_eq(listed, false, 'The cell should not get into the list of buffers')
+  h.undo()
+  assert_cell(state, 2, 'second = 2')
+  complete('va|', '<C-n><C-y>')
+  assert_cell(state, 2, 'import two\n\nsecond = 2\nvalue')
+  h.undo()
+  complete('va|', '<C-e>')
+  assert_cell(state, 2, 'second = 2\nva')
+  h.undo()
+
+  only = 2
+  h.assert_eq(complete('va|', 'x'), 'valuex', 'A single match, put in without a menu')
+  assert_cell(state, 2, 'import two\n\nsecond = 2\nvaluex')
+end)
+
 h.run_test('ctrl_space_ignores_a_reply_for_older_text', function()
   open_with_items(function() return { { label = 'value' }, { label = 'valid' } } end)
   _G.type_on = function() vim.api.nvim_put({ ' + x' }, 'c', false, true) end
@@ -535,6 +572,45 @@ h.run_test('late_completion_request_belongs_to_the_cell_it_was_made_in', functio
 end)
 
 --------------------------------------------------------------------------------
+-- Lines that are not in a code cell
+--------------------------------------------------------------------------------
+
+h.run_test('borders_and_the_lines_between_cells_get_no_answers', function()
+  local state = open({ 'first = 1', 'second = 2\n\nthird = 3' })
+  -- For an empty line, zuban answers with the next word below it
+  start_server(state, {
+    capabilities = { hoverProvider = true, renameProvider = true },
+    replies = {
+      ['textDocument/hover'] = function() return { contents = 'the next word' } end,
+      ['textDocument/rename'] = function(params)
+        local range = { start = { line = 1, character = 0 }, ['end'] = { line = 1, character = #'first' } }
+        return { changes = { [params.textDocument.uri] = { { range = range, newText = params.newName } } } }
+      end,
+    },
+  })
+  local client = vim.lsp.get_clients({ bufnr = 0 })[1]
+  local answered = {}
+  for row = 1, vim.api.nvim_buf_line_count(0) do
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    local done, result
+    client:request('textDocument/hover', vim.lsp.util.make_position_params(0, 'utf-16'), function(_, reply)
+      done, result = true, reply
+    end, 0)
+    h.assert_true(vim.wait(2000, function() return done end), 'Expected an answer in line ' .. row)
+    if result then table.insert(answered, row) end
+  end
+  h.assert_eq(table.concat(answered, ' '), '2 6 7 8', 'Lines of code')
+
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.lsp.buf.rename('renamed')
+  vim.wait(50)
+  assert_cell(state, 1, 'first = 1')
+  h.feedkeys('j')
+  vim.lsp.buf.rename('renamed')
+  h.assert_true(vim.wait(2000, function() return state.cells[1].source == 'renamed = 1' end), 'Rename in the cell')
+end)
+
+--------------------------------------------------------------------------------
 -- Formatting
 --------------------------------------------------------------------------------
 
@@ -555,7 +631,7 @@ local function open_with_formatter(sources)
       local source = table.concat(lines, '\n')
       if source:find('error') then return nil, { code = -32603, message = 'cannot format' } end
       if source:find('unknown') then return nil end
-      return { { range = params.range, newText = source:gsub('(%w)=(%w)', '%1 = %2'):gsub('; ', '\n') .. '\n\n' } }
+      return { { range = params.range, newText = source:gsub('(%w)=(%w)', '%1 = %2'):gsub('; ', '\n'):gsub(';$', '') .. '\n\n' } }
     end },
   })
   return state
@@ -622,6 +698,28 @@ h.run_test('format_keeps_folded_cells_folded', function()
   h.feedkeys('zc')
   format_range(3)
   assert_folded('After formatting a range below a folded cell', 2)
+end)
+
+h.run_test('format_uses_the_position_encoding_of_the_server', function()
+  for _, encoding in ipairs({ 'utf-8', 'utf-16', 'utf-32' }) do
+    local state = open({ 'a = 1', '"é🎉"  ..x' })
+    start_server(state, {
+      encoding = encoding,
+      capabilities = { documentRangeFormattingProvider = true },
+      replies = { ['textDocument/rangeFormatting'] = function(_, _, range_of)
+        return { { range = range_of('  ..'), newText = ' .. ' } }
+      end },
+    })
+    vim.api.nvim_win_set_cursor(0, { require('ipynb.cells').get_content_range(state, 2) + 1, 0 })
+    h.assert_eq(run('NotebookFormatCell'), 'Cell formatted', encoding)
+    assert_cell(state, 2, '"é🎉" .. x')
+  end
+end)
+
+h.run_test('format_keeps_a_semicolon_only_in_python', function()
+  local state = open_with_formatter({ 'a=1;' })
+  h.assert_eq(run('NotebookFormatAll'), 'Formatted 1 cell(s)')
+  assert_cell(state, 1, 'a = 1')
 end)
 
 h.run_test('format_cell_says_what_it_did', function()

@@ -4,13 +4,7 @@ return {
   -- Tests that fail because of a bug that is still open. `error` is the part of the message that
   -- identifies it: failing in another way is not tolerated. A test that passes again fails the run
   -- until its entry is deleted.
-  failures = {
-    notebook_action_allowlist_checks_provider_kind_and_input_granularity = {
-      error = 'whole_notebook Fix All should change cell 2',
-      reason = 'LSP-15, issue #96: ruff answers with one edit that spans both cells, and the plugin refuses '
-        .. 'edits that cross a cell boundary',
-    },
-  },
+  failures = {},
   -- Reasons that tests print after "SKIP:".
   skips = {
     ['selectionRange not supported by LSP'] = 'basedpyright does not offer it; test_lsp_go.lua covers it',

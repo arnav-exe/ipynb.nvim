@@ -112,6 +112,7 @@ local function open(name)
   vim.v.errmsg = ''
   local state = h.open_notebook_path(path)
   wait_for_server(state)
+  h.feedkeys('2G') -- from the border of the cell to its code
   return state
 end
 

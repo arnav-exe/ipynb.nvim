@@ -22,7 +22,6 @@ local FIRST_SEED = tonumber(vim.env.IPYNB_TEST_FIRST_SEED) or 1
 local CELLS = 24
 
 local config = require('ipynb.config').get()
-config.codeActions.ruff['source.fixAll'] = 'each_cell'
 
 local messages, refused = {}, 0
 vim.notify = function(msg) ---@diagnostic disable-line: duplicate-set-field
@@ -184,8 +183,11 @@ local function assert_in_sync(state)
     table.concat(require('ipynb.lsp').generate_shadow_lines(state), '\n'), 'Shadow buffer')
 end
 
-local function code_action(kind)
+local function code_action(state, kind, mode)
+  config.codeActions.ruff[kind] = mode
   vim.lsp.buf.code_action({ context = { only = { kind } }, apply = true })
+  local tick = vim.api.nvim_buf_get_changedtick(state.facade_buf)
+  vim.wait(20000, function() return vim.api.nvim_buf_get_changedtick(state.facade_buf) ~= tick or #messages > 0 end, 10)
 end
 
 local actions = {
@@ -204,14 +206,16 @@ local actions = {
     end
   end },
   organize_imports = { 'imports', function(state)
-    code_action('source.organizeImports')
-    local tick = vim.api.nvim_buf_get_changedtick(state.facade_buf)
-    vim.wait(20000, function() return vim.api.nvim_buf_get_changedtick(state.facade_buf) ~= tick or #messages > 0 end, 10)
+    code_action(state, 'source.organizeImports', 'each_cell')
+  end },
+  organize_imports_at_once = { 'imports', function(state)
+    code_action(state, 'source.organizeImports', 'whole_notebook')
   end },
   fix_all = { 'fix', function(state)
-    code_action('source.fixAll')
-    local tick = vim.api.nvim_buf_get_changedtick(state.facade_buf)
-    vim.wait(20000, function() return vim.api.nvim_buf_get_changedtick(state.facade_buf) ~= tick or #messages > 0 end, 10)
+    code_action(state, 'source.fixAll', 'each_cell')
+  end },
+  fix_all_at_once = { 'fix', function(state)
+    code_action(state, 'source.fixAll', 'whole_notebook')
   end },
   rename = { 'rename', function(state)
     local first = require('ipynb.cells').get_content_range(state, 1)
@@ -224,7 +228,9 @@ local actions = {
 --------------------------------------------------------------------------------
 -- Tests
 --------------------------------------------------------------------------------
-for _, name in ipairs({ 'format_all', 'format', 'organize_imports', 'fix_all', 'rename' }) do
+for _, name in ipairs({
+  'format_all', 'format', 'organize_imports', 'organize_imports_at_once', 'fix_all', 'fix_all_at_once', 'rename',
+}) do
   h.run_test(name .. '_keeps_what_ipython_runs', function()
     local kind, run = unpack(actions[name])
     local cases, changed = {}, 0
@@ -256,7 +262,7 @@ for _, name in ipairs({ 'format_all', 'format', 'organize_imports', 'fix_all', '
   end)
 end
 
--- Nothing may be refused here. The sorted imports are what ruff makes of these cells in an .ipynb file.
+-- Nothing may be refused here. The results are what ruff makes of these cells in an .ipynb file.
 local function assert_result(name, cells)
   local sources, expected = {}, {}
   for i, cell in ipairs(cells) do sources[i], expected[i] = cell[1], cell[2] end
@@ -266,6 +272,11 @@ local function assert_result(name, cells)
   for i, source in ipairs(sources_of(state)) do h.assert_eq(source, expected[i], 'Cell ' .. i) end
   h.assert_eq(refused, 0, 'Messages about a magic')
   assert_in_sync(state)
+  if name ~= 'format' then -- that is one step for each cell
+    h.undo()
+    for i, source in ipairs(sources_of(state)) do h.assert_eq(source, sources[i], 'After one undo, cell ' .. i) end
+    assert_in_sync(state)
+  end
 end
 
 h.run_test('format_all_with_magics_at_the_end_of_a_block', function()
@@ -290,6 +301,105 @@ h.run_test('organize_imports_stays_between_two_magics', function()
     { '%%time\nimport b, a', '%%time\nimport a\nimport b' },
     { '%%bash\necho  1', '%%bash\necho  1' },
   })
+end)
+
+h.run_test('organize_imports_and_fix_all_change_several_cells_at_once', function()
+  assert_result('organize_imports_at_once', {
+    { 'import sys\nimport os', 'import os\nimport sys' },
+    { 'import re\nimport abc', 'import abc\nimport re' }, -- not merged with the imports above
+    { '\n%matplotlib inline\nimport json\nimport ast\n!pip install x\nimport b\nimport a\n\n',
+      '\n%matplotlib inline\nimport ast\nimport json\n\n!pip install x\nimport a\nimport b\n\n' },
+    { '%%bash\necho  1\n', '%%bash\necho  1\n' },
+    { '%%time\nimport zlib, io\nprint(zlib)', '%%time\nimport io\nimport zlib\n\nprint(zlib)' },
+  })
+  assert_result('fix_all_at_once', {
+    { 'import os\nimport sys', 'import sys' },
+    { 'import json', '' },
+    { 'import re\nx = re', 'import re\n\nx = re' },
+    { 'print(sys.path)', 'print(sys.path)' }, -- the only use of sys
+  })
+end)
+
+-- A `;` at the end of a cell hides the value of its last statement
+h.run_test('format_keeps_the_semicolon_that_hides_a_value', function()
+  local cells = {
+    { 'plt.plot([1,2]);', 'plt.plot([1, 2]);' },
+    { 'x  = 1 ;  # comment;\n\n# below', 'x = 1;  # comment;\n\n# below' },
+    { 'a=1;b=2;', 'a = 1\nb = 2;' },
+    { 'a=1;b=2', 'a = 1\nb = 2' },
+    { 'f(1);', 'f(1);' },
+    { 'f( ";" )', 'f(";")' },
+    { 'f( "#;" );  # "', 'f("#;");  # "' },
+    { 'f( 1 )  # no;', 'f(1)  # no;' },
+    { 'f( """\n#;\n  """ );\n\n', 'f("""\n#;\n  """);' },
+    { 'if x:\n  f( 1 );', 'if x:\n    f(1)' },
+    { 'if x: f( 1 );', 'if x:\n    f(1)' },
+    { 'f( 1 );\n%matplotlib inline', 'f(1)\n%matplotlib inline' },
+    { 'f( 1 );\n!ls;', 'f(1)\n!ls;' },
+    { '%time f( 1 );', '%time f( 1 );' },
+    { '%%time\nf( 1 );', '%%time\nf(1);' },
+    { '%%bash\necho  1;\n', '%%bash\necho  1;\n' },
+  }
+  assert_result('format_all', cells)
+  assert_result('format', cells)
+end)
+
+h.run_test('format_cells_that_start_with_empty_lines', function()
+  local cells = {
+    { '\nx  = 1;  # comment', 'x = 1;  # comment' },
+    { '\n\ny  = 2', 'y = 2' },
+    { '\n# comment\n\ndef f( ): pass', '# comment\n\n\ndef f():\n    pass' },
+    { '', '' },
+    { '\n%who\nz  = 3', '%who\nz = 3' },
+    { '\n\n%%time\nz  = 3', '%%time\nz = 3' },
+    { '\n%%bash\necho  1', '\n%%bash\necho  1' },
+  }
+  assert_result('format_all', cells)
+  assert_result('format', cells)
+end)
+
+h.run_test('format_takes_nothing_from_another_cell', function()
+  -- ruff counts a comment with this indentation as a part of the function
+  local cells = { { 'def f( ):\n  pass', 'def f( ):\n  pass' }, { '  # comment', '  # comment' } }
+  assert_result('format_all', cells)
+  assert_result('format', cells)
+end)
+
+h.run_test('range_formatting_stays_in_the_cell', function()
+  local sources = { 'x=1', 'a=1\nb=2;', '\n\nc=3;\n%who', 'd=4;' }
+  local expected = {
+    all = { 'x = 1', 'a = 1\nb = 2;', '\n\nc = 3\n%who', 'd = 4;' },
+    last = { 'x = 1', 'a=1\nb = 2;', '\n\nc=3;\n%who', 'd = 4;' },
+  }
+  for _, in_cell in ipairs({ false, true }) do
+    for name, result in pairs(expected) do
+      local state = open(sources)
+      messages = {}
+      for i = #sources, 1, -1 do
+        local first, last = require('ipynb.cells').get_content_range(state, i)
+        vim.api.nvim_win_set_cursor(0, { first + 1, 0 })
+        if in_cell then
+          h.enter_cell(i)
+          first, last = 0, last - first
+        end
+        local params, answered = vim.lsp.util.make_formatting_params(), false
+        params.range = {
+          start = { line = name == 'all' and first or last, character = 0 }, ['end'] = { line = last + 1, character = 0 },
+        }
+        vim.lsp.get_clients({ bufnr = 0, name = 'ruff' })[1]:request('textDocument/rangeFormatting', params,
+          function() answered = true end, 0)
+        h.assert_true(vim.wait(5000, function() return answered end), 'Expected an answer')
+        h.exit_cell()
+      end
+      for i, source in ipairs(sources_of(state)) do
+        h.assert_eq(source, result[i], ('%s, %s, cell %d'):format(in_cell and 'In the cell' or 'In the notebook', name, i))
+      end
+      h.assert_eq(#messages, 0, vim.inspect(messages))
+      assert_in_sync(state)
+      vim.bo[state.facade_buf].modified = false
+      h.close_all_notebooks()
+    end
+  end
 end)
 
 local success = h.summary()
