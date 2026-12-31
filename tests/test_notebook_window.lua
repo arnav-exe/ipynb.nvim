@@ -33,12 +33,10 @@ local function press(...)
   end
 end
 
----Create a notebook and start a second Neovim
-local function start(args)
-  dir = vim.fn.tempname()
-  vim.fn.mkdir(dir)
+---@param sources string[]
+local function write_cells(sources)
   local cells = {}
-  for i, source in ipairs({ '# Some **bold** text', 'a = 1\na2 = 1', 's = "漢字 é 🎉"\nlong = "' .. ('word '):rep(40) .. '"', 'd = 4' }) do
+  for i, source in ipairs(sources) do
     cells[i] = { cell_type = i == 1 and 'markdown' or 'code', id = 'cell-' .. i, metadata = vim.empty_dict(), source = source }
     if i > 1 then
       cells[i].execution_count = i
@@ -48,6 +46,13 @@ local function start(args)
   vim.fn.writefile({ vim.json.encode({
     cells = cells, metadata = { language_info = { name = 'python' } }, nbformat = 4, nbformat_minor = 5,
   }) }, dir .. '/one.ipynb')
+end
+
+---Create a notebook and start a second Neovim
+local function start(args)
+  dir = vim.fn.tempname()
+  vim.fn.mkdir(dir)
+  write_cells({ '# Some **bold** text', 'a = 1\na2 = 1', 's = "漢字 é 🎉"\nlong = "' .. ('word '):rep(40) .. '"', 'd = 4' })
   vim.fn.writefile({ 'Some **bold** text', 'line 2', 'line 3' }, dir .. '/other.txt')
   child = vim.fn.jobstart({ vim.v.progpath, '--headless', '--embed', '-u', vim.fn.fnamemodify('tests/minimal_init.lua', ':p'),
     '--cmd', OWN_OPTIONS, unpack(args or {}) },
@@ -240,6 +245,57 @@ run_test('scrollbar_of_another_plugin_does_not_move_the_right_border', function(
   ]])
   h.assert_eq(corners, '─╮ ─╯ ─-')
 end)
+
+run_test('borders_stay_when_a_cell_is_added_while_the_status_column_gets_wider', function()
+  lua([[
+    vim.g.width = 3
+    vim.o.statuscolumn = '%{repeat(" ", g:width)}%s'
+  ]])
+  -- Of what is drawn again, the mark that the window's first line had belongs to another border, depending on this number
+  for lines = 1, 5 do
+    write_cells({ 'a', 'b', 'c', 'd' .. ('\n'):rep(lines - 1) })
+    press(':e! one.ipynb<CR>')
+    lua([[
+      local visuals, _, state = require('ipynb.visuals'), next(require('ipynb.state').notebooks)
+      visuals.render_visible(state) -- as after moving the cursor
+      vim.g.width = vim.g.width + 1
+      vim.cmd('redraw!')
+      require('ipynb.facade').insert_cell(state, 3, 'code')
+    ]])
+    press('') -- lets Neovim draw the first line again
+    assert_borders('last cell with ' .. lines .. ' lines')
+  end
+end)
+
+-- The columns to the left of the text get wider with the number of lines. With a 'statuscolumn', Neovim notices that while it
+-- draws the first line. Plugins such as snacks.nvim draw the screen for a notification, in the middle of a command.
+for name, setup in pairs({
+  ['no line numbers'] = 'set nonumber',
+  number = 'set number numberwidth=1',
+  statuscolumn = 'set number numberwidth=1 statuscolumn=%l\\ %s',
+  ['statuscolumn without line numbers'] = 'set nonumber statuscolumn=%{line(\'$\')}\\ %s',
+}) do
+  run_test('borders_stay_complete_when_the_number_of_lines_gets_longer: ' .. name, function()
+    press(':' .. setup .. '<CR>')
+    lua('vim.notify = function() vim.cmd.redraw() end')
+    for _, count in ipairs({ 20, 200 }) do -- 99 and 999 lines
+      local sources = vim.fn['repeat']({ 'a = 1\nb = 2' }, count)
+      sources[count] = 'c = 3'
+      write_cells(sources)
+      press(':e! one.ipynb<CR>')
+      h.assert_eq(lua([[return vim.fn.line('$')]]), 5 * count - 1)
+      for _, place in ipairs({ 'gg', 'G' }) do
+        press(place)
+        for _, keys in ipairs({ 'ddPP', 'u', '<C-r>', 'u', 'uu', '<Bslash>kb<Esc><Esc>', 'u', '<CR>yyp<Esc>', 'u', '<C-r>u', 'ddPPuuu' }) do
+          -- As a moment after moving the cursor
+          lua([[require('ipynb.visuals').render_visible(select(2, next(require('ipynb.state').notebooks)))]])
+          press(keys)
+          assert_borders(('%d cells, %s, %s'):format(count, place, keys))
+        end
+      end
+    end
+  end)
+end
 
 --------------------------------------------------------------------------------
 -- Window options

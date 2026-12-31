@@ -579,8 +579,10 @@ vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace('notebook_rig
           vim.schedule(function()
             local info = vim.fn.getwininfo(win)[1]
             if info and info.bufnr == buf and info.textoff ~= textoff then
-              local row = vim.api.nvim_buf_get_extmark_by_id(buf, visual_ns, mark[1], {})[1]
-              if row then set_right_part(buf, row, text, mark[1]) end
+              -- Not by the id: if all borders were drawn again since, it can name another mark
+              for _, new in ipairs(vim.api.nvim_buf_get_extmarks(buf, visual_ns, { line, 0 }, { line, -1 }, { details = true })) do
+                if new[4].virt_text_win_col == OUTSIDE then set_right_part(buf, line, new[4].virt_text, new[1]) end
+              end
             end
           end)
         end
