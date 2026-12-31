@@ -163,7 +163,7 @@ local NOTEBOOK = vim.json.encode({
 -- The first line of a code cell and of a Markdown cell
 local STARTS = { code = 10, markdown = 18 }
 
--- What to press in each mode. The last three need the language server.
+-- What to press in each mode. The last four need the language server.
 local ACTIONS = {
   { name = 'type', cell = 'Gotyped=1<Esc>' },
   { name = 'join lines', cell = 'ggJ' },
@@ -175,6 +175,7 @@ local ACTIONS = {
   { name = 'move', cell = ':NotebookMoveCellUp<CR>', notebook = '<M-k>' },
   { name = 'rename', cell = 'gg0<F2>', notebook = '<F2>', server = true },
   { name = 'format', cell = ':NotebookFormatCell<CR>', notebook = ':NotebookFormatAll<CR>', server = true },
+  { name = 'format line', cell = 'gg<F3>', notebook = '<F3>', server = true },
   { name = 'organize imports', cell = '<F4>', notebook = '<F4>', server = true },
 }
 
@@ -224,6 +225,7 @@ local function check(press, remote, start, steps, undo_in)
     go_to(step.mode)
     if step.action.server and not remote('return on_code()') then return false end
     local state = press(step.action[step.mode])
+    h.assert_eq(state:find('nvim[:code]*>> \\n'), nil, step.action.name .. ' added a space to a marker line')
     table.insert(names, ('%s (%s)'):format(step.action.name, step.mode))
     -- Converting a cell to the type that it has does nothing, so there is nothing to undo
     if state ~= states[#states] then table.insert(states, state) end

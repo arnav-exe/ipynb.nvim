@@ -66,6 +66,8 @@ for _, cell_type in ipairs({ 'code', 'markdown', 'raw' }) do
     -- Entering a cell must not change it either
     h.enter_cell(2)
     h.assert_eq(h.get_edit_buffer_content(), TEXT)
+    vim.cmd('edit!')
+    h.assert_eq(h.get_edit_buffer_content(), TEXT, 'after :e! in the cell')
     h.exit_cell()
     h.assert_false(vim.bo[state.facade_buf].modified, 'Nothing was changed')
     vim.cmd('edit!')
