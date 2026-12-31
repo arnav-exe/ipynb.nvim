@@ -579,7 +579,7 @@ local function setup_cell(state)
   -- Setup LSP completion and diagnostics for code cells
   local lsp_mod = require('ipynb.lsp')
   lsp_mod.setup_completion(state)
-  lsp_mod.setup_edit_diagnostics(state)
+  lsp_mod.refresh_facade_diagnostics(state)
 end
 
 ---Match the open editor to its cell after the type of the cell changed
@@ -800,7 +800,7 @@ function M.sync_edit(state, inserting)
   local old_end = edit.end_line
   local changed = sync_pending_edit(state, edit)
   if changed then
-    require('ipynb.lsp').refresh_facade_diagnostics(state)
+    require('ipynb.lsp').refresh_facade_diagnostics(state, inserting)
     refresh_edit_window(state)
     if edit.end_line ~= old_end then
       require('ipynb.cells').place_markers(state)
@@ -1307,6 +1307,7 @@ function M.refresh_after_undo(state)
   -- Update shadow buffer
   local lsp_mod = require('ipynb.lsp')
   lsp_mod.refresh_shadow(state)
+  lsp_mod.refresh_facade_diagnostics(state)
 
   -- Defer visual and output updates to avoid signcols race condition
   vim.schedule(function()
@@ -1345,6 +1346,7 @@ function M.discard(state)
   end
   state.edit_state = nil
   pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
+  require('ipynb.lsp.diagnostics').clear_cell(edit.buf)
   if vim.api.nvim_buf_is_valid(edit.buf) then
     vim.bo[edit.buf].modified = false
     vim.bo[edit.buf].modifiable = false
@@ -1382,6 +1384,7 @@ function M.close(state)
   -- Closing the float can itself fire WinEnter on the notebook.
   state.edit_state = nil
   pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
+  require('ipynb.lsp.diagnostics').clear_cell(edit.buf)
   if facade_valid then vim.bo[state.facade_buf].modifiable = false end
   if vim.api.nvim_win_is_valid(edit.win) then
     vim.api.nvim_win_close(edit.win, true)

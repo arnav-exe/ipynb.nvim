@@ -2,13 +2,13 @@
 local M = {}
 local api = vim.api
 local cells = require('ipynb.cells')
+local magics = require('ipynb.lsp.magics')
 
 function M.stage(state, doc, workspace, client, scratch, updates)
   local staged = {}
   if doc.cell then
-    local source = state.cells[doc.cell].source
-    if doc.synthetic_eol then source = source .. '\n' end
-    staged[doc.cell] = vim.split(source, '\n', { plain = true })
+    staged[doc.cell] = magics.mask(state, vim.split(state.cells[doc.cell].source, '\n', { plain = true }))
+    if doc.synthetic_eol then table.insert(staged[doc.cell], '') end
   end
 
   local function apply_batch(uri, edits)
@@ -51,7 +51,7 @@ function M.stage(state, doc, workspace, client, scratch, updates)
     end
 
     for i, batch in pairs(grouped) do
-      local lines = staged[i] or vim.split(state.cells[i].source, '\n', { plain = true })
+      local lines = staged[i] or magics.mask(state, vim.split(state.cells[i].source, '\n', { plain = true }))
       local boundary = '# ipynb cell boundary'
       if not doc.cell then table.insert(lines, boundary) end
       api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
@@ -71,11 +71,23 @@ function M.stage(state, doc, workspace, client, scratch, updates)
     assert(not version or version == vim.NIL or version == doc.version, 'Notebook document version changed')
     apply_batch(change.textDocument.uri, change.edits)
   end
-  for i, lines in pairs(staged) do
-    if doc.synthetic_eol and lines[#lines] == '' then table.remove(lines) end
-    if #lines == 0 then lines = { '' } end
-    if table.concat(lines, '\n') ~= state.cells[i].source then updates[i] = lines end
+  local before, after = {}, {}
+  for i, cell in ipairs(state.cells) do
+    local lines = staged[i]
+    if lines then
+      if doc.synthetic_eol and lines[#lines] == '' then table.remove(lines) end
+      lines = magics.unmask(state, vim.split(cell.source, '\n', { plain = true }), lines)
+      assert(lines, magics.REFUSED)
+      if #lines == 0 then lines = { '' } end
+      if table.concat(lines, '\n') ~= cell.source then updates[i] = lines end
+    end
+    if cell.type == 'code' then
+      table.insert(before, vim.split(cell.source, '\n', { plain = true }))
+      table.insert(after, lines or before[#before])
+    end
   end
+  -- Nor may code move to another cell if there is a magic between the two
+  assert(doc.cell or magics.are_kept(state, before, after), magics.REFUSED)
 end
 
 return M

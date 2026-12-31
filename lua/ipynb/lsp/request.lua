@@ -297,7 +297,7 @@ local function wrap_client(client, shadow_buf)
       if method == 'textDocument/codeAction' and type(params) == 'table' and needs_action_diagnostics(self, params) then
         local namespace = vim.lsp.diagnostic.get_namespace(self.id)
         local pushed = {}
-        for _, diagnostic in ipairs(vim.diagnostic.get(state.shadow_buf, { namespace = namespace })) do
+        for _, diagnostic in ipairs(require('ipynb.lsp.diagnostics').reported(state, namespace)) do
           local original = vim.tbl_get(diagnostic, 'user_data', 'lsp')
           if original then table.insert(pushed, original) end
         end

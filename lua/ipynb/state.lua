@@ -63,6 +63,9 @@ local M = {}
 ---@field shadow_path string|nil Temp .py file path for shadow buffer
 ---@field _shadow_write_timer uv_timer_t|nil Debounce timer for shadow file writes
 ---@field _shadow_write_pending boolean|nil Whether a debounced shadow write is pending
+---@field diagnostics table<number, NotebookDiagnostic[]>|nil Diagnostics for the shadow buffer by namespace
+---@field sent_text SeenCell[]|nil The text that the servers got last. They do not know later changes yet.
+---@field diagnostic_pulls table<number, {id: number|nil, again: boolean|nil}>|nil Unanswered request for diagnostics by client id
 ---@field _input_state table|nil Active kernel stdin prompt state
 ---@field source_path string Current .ipynb path (follows :saveas and :file)
 ---@field namespace number Extmark namespace

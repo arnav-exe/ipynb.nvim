@@ -1,8 +1,8 @@
--- ipynb/lsp/completion.lua - Completion and edit buffer diagnostics
--- Setup completion for edit float (proxy to shadow buffer)
--- Setup diagnostics filtering for edit float
+-- ipynb/lsp/completion.lua - Completion for edit float (proxy to shadow buffer)
 
 local M = {}
+
+local magics = require('ipynb.lsp.magics')
 
 -- Only protocol edit ranges carry document coordinates. Server-owned data,
 -- snippet text and character offsets must survive completion/resolve verbatim.
@@ -29,11 +29,14 @@ local function shift_item(item, offset)
   end
 end
 
-local function fits_cell(item, first, last)
+local function fits_cell(item, first, last, masked, leaves_magics)
+  local near_magic = false
   for _, edit in ipairs(item.additionalTextEdits or {}) do
-    if edit.range.start.line < first or edit.range['end'].line > last then return false end
+    local from, to = edit.range.start.line, edit.range['end'].line
+    if from < first or to > last then return false end
+    for row = from, to do near_magic = near_magic or magics.is_hidden(masked[row - first + 1], math.huge) end
   end
-  return true
+  return not near_magic or leaves_magics(item.additionalTextEdits)
 end
 
 function M.request_from_cell(client, request, state, method, params, handler)
@@ -50,21 +53,29 @@ function M.request_from_cell(client, request, state, method, params, handler)
   end
 
   local first, last = edit.start_line, edit.end_line
+  local lines = vim.split(state.cells[edit.cell_idx].source, '\n', { plain = true })
+  local masked = magics.mask(state, lines)
+  local function leaves_magics(edits)
+    local relative = vim.deepcopy(edits)
+    for _, e in ipairs(relative) do shift_range(e.range, -first) end
+    local edited = require('ipynb.lsp.format').apply_edits_to_lines(vim.list_slice(masked), relative)
+    return magics.unmask(state, lines, edited) ~= nil
+  end
   local callback = handler or client.handlers[method] or vim.lsp.handlers[method]
   return request(client, method, params, function(err, result, ctx, config)
     if result and not err then
       if resolving then
-        if fits_cell(result, first, last) then
+        if fits_cell(result, first, last, masked, leaves_magics) then
           shift_item(result, -first)
         else
           -- A completion client can only apply edits to its current buffer.
-          err = { code = vim.lsp.protocol.ErrorCodes.RequestFailed, message = 'Completion edits span notebook cells' }
+          err = { code = vim.lsp.protocol.ErrorCodes.RequestFailed, message = 'Completion edits span notebook cells or change a magic' }
           result = nil
         end
       else
         local items = {}
         for _, item in ipairs(result.items or result) do
-          if fits_cell(item, first, last) then
+          if fits_cell(item, first, last, masked, leaves_magics) then
             shift_item(item, -first)
             items[#items + 1] = item
           end
@@ -202,65 +213,6 @@ function M.setup_completion(state)
       end
     end)
   end, { buffer = edit.buf, desc = 'Trigger completion (via shadow)' })
-end
-
----Setup diagnostics for edit float (filter to current cell)
----@param state NotebookState
-function M.setup_edit_diagnostics(state)
-  if not state.edit_state then
-    return
-  end
-
-  local edit = state.edit_state
-  local cell = state.cells[edit.cell_idx]
-  local edit_diag_ns = vim.api.nvim_create_namespace('notebook_edit_diagnostics')
-  local group = vim.api.nvim_create_augroup('NotebookEditDiagnostics_' .. edit.buf, { clear = true })
-
-  -- Only setup for code cells
-  if cell.type ~= 'code' then
-    -- It can have been a code cell before
-    vim.diagnostic.reset(edit_diag_ns, edit.buf)
-    return
-  end
-
-  -- Watch for diagnostic changes on shadow buffer
-  vim.api.nvim_create_autocmd('DiagnosticChanged', {
-    group = group,
-    buffer = state.shadow_buf,
-    callback = function()
-      if not state.edit_state or state.edit_state.buf ~= edit.buf then
-        return true -- detach
-      end
-      if not vim.api.nvim_buf_is_valid(edit.buf) then
-        return true -- detach
-      end
-
-      -- Get diagnostics from shadow buffer
-      local shadow_diags = vim.diagnostic.get(state.shadow_buf)
-      local edit_diags = {}
-
-      for _, diag in ipairs(shadow_diags) do
-        -- Check if diagnostic is within current cell's content range
-        if diag.lnum >= edit.start_line and diag.lnum <= edit.end_line then
-          -- Translate to edit buffer coordinates
-          local translated = vim.deepcopy(diag)
-          translated.lnum = diag.lnum - edit.start_line
-          if diag.end_lnum then
-            translated.end_lnum = diag.end_lnum - edit.start_line
-          end
-          table.insert(edit_diags, translated)
-        end
-      end
-
-      -- Display on edit buffer
-      vim.diagnostic.set(edit_diag_ns, edit.buf, edit_diags)
-    end,
-  })
-
-  -- Trigger initial diagnostic refresh
-  vim.schedule(function()
-    vim.api.nvim_exec_autocmds('DiagnosticChanged', { buffer = state.shadow_buf })
-  end)
 end
 
 ---Detach LSP proxy (called when edit float closes)

@@ -212,9 +212,12 @@ local function show_language(state, lang)
   if state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
     local old_lang = state.shadow_lang
     if old_lang ~= lang then
+      -- Only Python notebooks have magics
+      state.shadow_lang = lang
+      require('ipynb.lsp').refresh_shadow(state)
+
       -- Changing filetype detaches old LSP servers
       vim.bo[state.shadow_buf].filetype = lang
-      state.shadow_lang = lang
 
       -- Trigger FileType to let new LSP attach
       vim.api.nvim_buf_call(state.shadow_buf, function()
