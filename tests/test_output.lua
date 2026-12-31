@@ -354,7 +354,7 @@ h.run_test('figures_of_other_cells_wait_for_the_answer_of_the_terminal', functio
       before_the_answer = drawn(state)
     end, 10)
     receive(state, 1, figure)
-    h.assert_eq(before_the_answer, ', B, C, D2', 'Only text can be drawn before the answer')
+    h.assert_eq(before_the_answer, 'A, B, C, D2', 'Only text can be drawn before the answer')
     vim.wait(1000, function() return drawn(state):match('after') ~= nil end, 5)
     vim.wait(200)
     h.assert_eq(drawn(state), 'A/FIGURE, B/FIGURE, C/FIGURE/after the figure, D2')
@@ -449,7 +449,7 @@ h.run_test('a_figure_that_raises_an_error_does_not_stop_the_ones_after_it', func
     vim.wait(1000, function() return drawn(state):match('C/') ~= nil and #errors > 0 end, 5)
     vim.notify = notify
     assert(ok, err)
-    h.assert_eq(drawn(state), 'A/FIGURE, , C/FIGURE')
+    h.assert_eq(drawn(state), 'A/FIGURE, B, C/FIGURE')
     h.assert_eq(#errors, 1)
     h.assert_true(errors[1]:match('no space left') ~= nil, errors[1])
   end)

@@ -53,21 +53,31 @@ local placement_id_counter = 100
 
 -- IDs of cleared images, by image. Each ID has its own highlight group, and Neovim has room for
 -- about 20,000 groups and never frees one, so IDs are used again. Only for the same image: rows of
--- a cleared image can still be on screen, and must not show another one.
----@type table<number, number[]>
+-- a cleared image can still be on screen, and must not show another one. But if the kernel replaces
+-- the image of a cell, the next images of that cell get its ID, which is then listed by cell.id.
+---@type table<number|string, number[]>
 local free_placement_ids = {}
 
 -- The size each ID was last placed at
 ---@type table<number, { width: number, height: number }>
 local placed_sizes = {}
 
+---@param key number|string The snacks Image ID, or the ID of the cell
+---@param placement_id number
+local function free_placement_id(key, placement_id)
+	free_placement_ids[key] = free_placement_ids[key] or {}
+	table.insert(free_placement_ids[key], placement_id)
+end
+
 ---Generate a unique placement ID
 ---@param img_id number The snacks Image ID
+---@param cell_id string
 ---@return number
-local function next_placement_id(img_id)
-	local free = free_placement_ids[img_id] or {}
-	if #free > 0 then
-		return table.remove(free)
+local function next_placement_id(img_id, cell_id)
+	for _, key in ipairs({ img_id, cell_id }) do
+		if #(free_placement_ids[key] or {}) > 0 then
+			return table.remove(free_placement_ids[key])
+		end
 	end
 	placement_id_counter = placement_id_counter + 1
 	return placement_id_counter
@@ -248,9 +258,16 @@ local function write_binary_file(path, data)
 	return ok_write == #data
 end
 
--- Snacks remembers failed conversions by path. Remember the most recent
--- generation so future renders reuse a successful retry.
+-- Snacks remembers failed conversions by path, and which images the terminal has. Remember the most
+-- recent generation so future renders reuse a successful retry, and an image that was freed is sent again.
 local generations = {}
+
+---@class LoadedImage
+---@field data table Data of the output it was loaded from
+---@field img snacks.Image|nil nil if it could not be loaded
+---@field path string|nil
+---@field base string|nil Key in generations
+---@field generation number|nil
 
 local function load_image(Snacks, base, ext, content)
 	local generation = generations[base] or 0
@@ -267,7 +284,9 @@ local function load_image(Snacks, base, ext, content)
 				return img:failed() or (img:ready() and img.info and img.info.size
 					and img.info.size.width and img.info.size.height)
 			end, 10)
-			if ready and not img:failed() then return img, path end
+			if ready and not img:failed() then
+				return { img = img, path = path, base = base, generation = generation }
+			end
 		end
 		generation = generation + 1
 		generations[base] = generation
@@ -522,49 +541,73 @@ local function output_window_open()
 	return false
 end
 
+---Load the image of an output
+---@param output table Output object containing image data
+---@return LoadedImage
+local function load_output(output)
+	local _, mime, image_data, is_text = M.get_image_data(output)
+	local data = output.data -- an update of the display can replace it while the image loads
+	local ok, Snacks = pcall(require, "snacks")
+	local loaded
+
+	-- Decode/get file content
+	local file_content = image_data
+	if not is_text then
+		file_content = base64_decode(image_data)
+	end
+
+	if ok and file_content then
+		-- Write to cache file
+		local ext = MIME_EXTENSIONS[mime] or "png"
+		loaded = load_image(Snacks, get_cache_dir() .. "/" .. vim.fn.sha256(image_data), ext, file_content)
+	end
+	loaded = loaded or {}
+	loaded.data = data
+	return loaded
+end
+
+---Load the images of outputs that are about to be drawn. This runs the event loop, where the outputs can change.
+---@param outputs Output[]
+---@return table<Output, LoadedImage>
+function M.load_images(outputs)
+	local loaded = {}
+	for i = 1, #outputs do
+		local output = outputs[i]
+		if output and M.get_image_data(output) and M.supports_placeholders() then
+			loaded[output] = load_output(output)
+		end
+	end
+	return loaded
+end
+
+---Check if an image was not freed since it was loaded
+---@param image LoadedImage
+---@return boolean
+function M.is_current(image)
+	return not image.img or image.generation == (generations[image.base] or 0)
+end
+
 ---Generate virt_lines entries for an image output
 ---@param state NotebookState
 ---@param cell table Cell object
 ---@param output table Output object containing image data
 ---@param image_index number Index of this image (1-based, for cache filename)
+---@param image LoadedImage|nil The image, if it is loaded already
 ---@return table[]|nil virt_line_entries Array of virt_line entries, or nil if failed
 ---@return number height Height of the image in terminal rows
-function M.get_image_virt_lines(state, cell, output, image_index)
-	if not M.supports_placeholders() then
+function M.get_image_virt_lines(state, cell, output, image_index, image)
+	if not M.supports_placeholders() or not M.get_image_data(output) then
 		return nil, 0
 	end
 
-	local has_image, mime, image_data, is_text = M.get_image_data(output)
-	if not has_image or not mime or not image_data then
-		return nil, 0
-	end
-
-	local Snacks = require("snacks")
 	local cell_id = cell.id
-	if not cell_id then
+	image = image or load_output(output)
+	local img = image.img
+	if not cell_id or not img then
 		return nil, 0
 	end
 
-	-- Decode/get file content
-	local file_content
-	if is_text then
-		file_content = image_data
-	else
-		file_content = base64_decode(image_data)
-	end
-
-	if not file_content then
-		return nil, 0
-	end
-
-	-- Write to cache file
-	local cache_dir = get_cache_dir()
-	local ext = MIME_EXTENSIONS[mime] or "png"
-	local data_hash = vim.fn.sha256(image_data)
-	local img, path = load_image(Snacks, cache_dir .. "/" .. data_hash, ext, file_content)
-	if not img then return nil, 0 end
-
-	local entry = { img = img, placement_id = next_placement_id(img.id), path = path }
+	local entry = { img = img, placement_id = next_placement_id(img.id, cell_id), image = image }
 	local width, height = fit_image(img, get_max_size(state))
 	local size = placed_sizes[entry.placement_id]
 	-- The output window may show the image by this ID. Keep the size until it is closed, as refit_images does.
@@ -625,13 +668,71 @@ function M.clear_images(state, cell_id)
 					i = entry.img.id,
 					p = entry.placement_id,
 				})
-				free_placement_ids[entry.img.id] = free_placement_ids[entry.img.id] or {}
-				table.insert(free_placement_ids[entry.img.id], entry.placement_id)
+				free_placement_id(entry.img.id, entry.placement_id)
 			end
 		end
 	end
 
 	state.images[cell_id] = nil
+end
+
+-- Rows of an image that was replaced are gone from the screen after this time
+local FREE_DELAY_MS = 100
+
+---Make room for the next drawing of a cell. Images that it does not show any more were replaced or cleared by the
+---kernel, and will not come back. They are freed, because a live plot would fill the memory of the terminal with them,
+---but only when the new ones are on screen, so that nothing flickers.
+---@param state NotebookState
+---@param cell_id string Unique cell ID
+---@param loaded table<Output, LoadedImage> The images it shows now
+function M.replace_images(state, cell_id, loaded)
+	local entries = state.images and state.images[cell_id]
+	if not entries then
+		return
+	end
+	state.images[cell_id] = nil
+
+	local shown = {}
+	for _, image in pairs(loaded) do
+		if image.img then
+			shown[image.img.id] = true
+		end
+	end
+	-- Backwards, as in clear_images()
+	for i = #entries, 1, -1 do
+		local entry = entries[i]
+		free_placement_id(shown[entry.img.id] and entry.img.id or cell_id, entry.placement_id)
+	end
+
+	local request = require("snacks").image.terminal.request
+	vim.defer_fn(function()
+		local used, placed = {}, {}
+		for _, notebook in pairs(require("ipynb.state").notebooks) do
+			for _, others in pairs(notebook.images or {}) do
+				for _, other in ipairs(others) do
+					used[other.img.id] = true
+					placed[other.img.id .. "/" .. other.placement_id] = true
+				end
+			end
+		end
+		for _, entry in ipairs(entries) do
+			local img_id = entry.img.id
+			if not used[img_id] and M.is_current(entry.image) then
+				-- A capital I frees the image too
+				pcall(request, { a = "d", d = "I", i = img_id })
+				free_placement_ids[img_id] = nil
+				generations[entry.image.base] = entry.image.generation + 1
+				vim.uv.fs_unlink(entry.image.path)
+				-- snacks.nvim would keep this for good, in files and in memory
+				for _, step in ipairs(vim.tbl_get(entry.img, "_convert", "steps") or {}) do
+					vim.uv.fs_unlink(step.file)
+				end
+				entry.img._convert = nil
+			elseif used[img_id] and not placed[img_id .. "/" .. entry.placement_id] then
+				pcall(request, { a = "d", d = "i", i = img_id, p = entry.placement_id })
+			end
+		end
+	end, FREE_DELAY_MS)
 end
 
 ---Clear all images

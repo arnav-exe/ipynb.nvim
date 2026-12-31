@@ -706,22 +706,39 @@ function M.build_output_text(cell)
   return lines
 end
 
+---@param state NotebookState
+---@param cell Cell
+---@return number|nil
+local function find_cell(state, cell)
+  for i, other in ipairs(state.cells) do
+    if other == cell then return i end
+  end
+end
+
 ---Draw a cell's outputs, replacing what was drawn before (see M.render_outputs)
 ---@param state NotebookState
----@param cell_idx number
-local function draw_outputs(state, cell_idx)
-  if not vim.api.nvim_buf_is_loaded(state.facade_buf) then return end
-  local cell = state.cells[cell_idx]
-  if not cell.outputs or #cell.outputs == 0 then
-    return
+---@param cell Cell
+local function draw_outputs(state, cell)
+  local images_mod = require('ipynb.images')
+  local outputs = cell.outputs or {}
+
+  -- This can take a while. The old outputs stay on screen until the new ones can take their place, and
+  -- the cell can be moved, deleted, cleared or printed to.
+  local loaded = images_mod.load_images(outputs)
+  local cell_idx = find_cell(state, cell)
+  if not cell_idx or not vim.api.nvim_buf_is_loaded(state.facade_buf) then return end
+  local outdated = cell.outputs ~= outputs
+  if outdated and #(cell.outputs or {}) == 0 then
+    outputs = {}
   end
 
-  local cells_mod = require('ipynb.cells')
-  local images_mod = require('ipynb.images')
-  local _, end_line = cells_mod.get_cell_range(state, cell_idx)
+  local was_drawn = cell.output_extmark ~= nil
+  if #outputs == 0 and not was_drawn then
+    return
+  end
+  local _, end_line = require('ipynb.cells').get_cell_range(state, cell_idx)
 
   -- Clear old extmark for this cell
-  local was_drawn = cell.output_extmark ~= nil
   if was_drawn then
     pcall(vim.api.nvim_buf_del_extmark, state.facade_buf, output_ns, cell.output_extmark)
     cell.output_extmark = nil
@@ -729,7 +746,7 @@ local function draw_outputs(state, cell_idx)
 
   -- Clear existing images
   if cell.id then
-    images_mod.clear_images(state, cell.id)
+    images_mod.replace_images(state, cell.id, loaded)
   end
 
   -- Build all virt_lines in order with true interleaving
@@ -737,11 +754,13 @@ local function draw_outputs(state, cell_idx)
   local image_index = 0
 
   -- Output separator
-  table.insert(virt_lines, { { '┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄', 'IpynbBorder' } })
+  if #outputs > 0 then
+    table.insert(virt_lines, { { '┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄', 'IpynbBorder' } })
+  end
 
   -- All text between two images is drawn together, because a cell can have thousands of outputs
   local texts, blocks, notice = {}, 0, nil
-  local hidden_texts, kept = {}, kept_outputs[cell.outputs]
+  local hidden_texts, kept = {}, kept_outputs[outputs]
   local function finish_texts()
     if #texts > 0 then
       blocks = blocks + 1
@@ -750,19 +769,22 @@ local function draw_outputs(state, cell_idx)
     end
   end
 
-  for _, output in ipairs(cell.outputs) do
+  for _, output in ipairs(outputs) do
     local has_image = images_mod.get_image_data(output)
 
     if has_image and images_mod.supports_placeholders() then
       -- Get image placeholder lines for true interleaving
       image_index = image_index + 1
-      local img_lines, _ = images_mod.get_image_virt_lines(state, cell, output, image_index)
+      local image = loaded[output] -- nil if the output has just arrived
+      local can_draw = image and images_mod.is_current(image)
+      outdated = outdated or not can_draw or image.data ~= output.data
+      local img_lines = can_draw and images_mod.get_image_virt_lines(state, cell, output, image_index, image)
       if img_lines then
         finish_texts()
         for _, line in ipairs(img_lines) do
           table.insert(virt_lines, line)
         end
-      else
+      elseif can_draw then
         -- Fallback if image loading failed
         add_text(texts, '[Image failed to load]', nil, 'Comment')
       end
@@ -785,11 +807,16 @@ local function draw_outputs(state, cell_idx)
       undo_restore = false,
       strict = false,
     })
-    if was_drawn then
-      -- As in clear_outputs(), Neovim would leave the old rows on screen
-      require('ipynb.visuals').render_all(state, { cell_idx })
-    end
-    require('ipynb.edit').refresh_after_output(state, cell_idx)
+  end
+  if was_drawn then
+    -- As in clear_outputs(), Neovim would leave the old rows on screen
+    require('ipynb.visuals').render_all(state, { cell_idx })
+  end
+  require('ipynb.edit').refresh_after_output(state, cell_idx)
+
+  if outdated then
+    -- Not all at once: a cell can print figures faster than they can be loaded
+    vim.schedule(function() M.render_new_output(state, cell.id) end)
   end
 end
 
@@ -807,7 +834,7 @@ function M.render_outputs(state, cell_idx, skip_image_render)
   -- A call that waits for the terminal's answer also draws the figures of the other cells afterwards
   if require('ipynb.images').postpone(cell, function() M.render_new_output(state, cell.id) end) then return end
   cell._rendering = true
-  local ok, err = pcall(draw_outputs, state, cell_idx)
+  local ok, err = pcall(draw_outputs, state, cell)
   cell._rendering = nil
   if not ok then error(err, 0) end
 end
