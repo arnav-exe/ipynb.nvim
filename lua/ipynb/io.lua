@@ -618,6 +618,27 @@ function M.write_ipynb(path, cells, metadata)
   return vim.fn.sha256(json_str)
 end
 
+---@param line string
+---@return boolean
+local function looks_like_marker(line)
+  return (line:find('^# <<ipynb_nvim:%w+>> *$') or line:find('^# <</ipynb_nvim>> *$')) ~= nil
+end
+
+---Get the lines that the notebook buffer has for the text of a cell. A line that looks like a cell marker gets a
+---space at its end there, or one more, so that it is not taken for one.
+---@param lines string[]
+---@return string[]
+function M.to_facade_lines(lines)
+  return vim.tbl_map(function(line) return looks_like_marker(line) and line .. ' ' or line end, lines)
+end
+
+---Get the text of a cell from its lines in the notebook buffer
+---@param lines string[]
+---@return string[]
+function M.from_facade_lines(lines)
+  return vim.tbl_map(function(line) return looks_like_marker(line) and line:gsub(' $', '') or line end, lines)
+end
+
 ---Convert cells to facade format with explicit start/end delimiters
 ---Uses custom format: # <<ipynb_nvim:code>>, # <<ipynb_nvim:markdown>>, # <<ipynb_nvim:raw>>
 ---End marker: # <</ipynb_nvim>>
@@ -636,10 +657,7 @@ function M.cells_to_jupytext(cells)
     table.insert(lines, '# <<ipynb_nvim:' .. cell.type .. '>>')
 
     -- Cell content (no prefix needed - we have explicit end markers)
-    local source_lines = vim.split(cell.source, '\n', { plain = true })
-    for _, line in ipairs(source_lines) do
-      table.insert(lines, line)
-    end
+    vim.list_extend(lines, M.to_facade_lines(vim.split(cell.source, '\n', { plain = true })))
 
     -- Cell end marker
     table.insert(lines, '# <</ipynb_nvim>>')
@@ -664,7 +682,7 @@ function M.jupytext_to_cells(lines)
   local function save_current_cell()
     if current_cell then
       -- Join content lines - trailing newline represents a blank last line
-      current_cell.source = table.concat(content_lines, '\n')
+      current_cell.source = table.concat(M.from_facade_lines(content_lines), '\n')
       table.insert(cells, current_cell)
     end
   end

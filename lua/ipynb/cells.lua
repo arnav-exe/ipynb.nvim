@@ -230,8 +230,7 @@ local function recorded_cells(state)
   return current or oldest or undo.cells, known
 end
 
----Match parsed cells by their text when the recorded ones do not fit. This happens when
----a line typed into a cell looks like a cell marker, so that there are more cells.
+---Match parsed cells by their text when the recorded ones do not fit, whatever the reason
 ---@param state NotebookState
 ---@param recorded Cell[]
 ---@param parsed Cell[]

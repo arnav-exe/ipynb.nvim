@@ -552,30 +552,23 @@ h.run_test("undo_works_as_usual_after_a_reload_that_succeeds_or_fails", function
 	end
 end)
 
-h.run_test("typed_cell_marker_leaves_the_other_cells_alone", function()
-	open_cells()
-	local original = vim.split(snapshot(), "\n")
+h.run_test("typed_cell_marker_stays_in_its_cell", function()
+	local state = open_cells()
+	local original = snapshot()
 	h.enter_cell(4)
+	make_change("# <</ipynb_nvim>>\nx = 1")
 	make_change("# <<ipynb_nvim:code>>")
-	make_change("x = 1")
 	h.exit_cell()
-	local state = h.get_state()
-	h.assert_eq(#state.cells, #CELLS + 1)
-	h.assert_eq(state.cells[4].id, "twin2", "The first part stays the cell it was")
-	for i, line in ipairs(original) do
-		if i ~= 4 then
-			local cell = state.cells[i < 4 and i or i + 1]
-			h.assert_eq(describe(cell, cell.type, cell.source), line)
-		end
-	end
-	local split = snapshot()
+	h.assert_eq(#state.cells, #CELLS)
+	h.assert_eq(state.cells[4].source, "# <<ipynb_nvim:code>>\n# <</ipynb_nvim>>\nx = 1\ntick()")
+	local typed = snapshot()
 	goto_cell(2)
 	h.feedkeys("dd")
 	h.undo()
-	h.assert_eq(snapshot(), split)
+	h.assert_eq(snapshot(), typed)
 	h.undo()
 	h.undo()
-	h.assert_eq(snapshot(), table.concat(original, "\n"))
+	h.assert_eq(snapshot(), original)
 end)
 
 ---Several undo steps at once

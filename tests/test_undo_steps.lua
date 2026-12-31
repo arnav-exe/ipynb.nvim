@@ -146,7 +146,8 @@ function _G.is_modified()
 end
 ]==]
 
-local SOURCE = 'value=1\nimport b\nimport a'
+-- The second and third line look like the lines that separate cells in the notebook buffer
+local SOURCE = 'value=1\n# <</ipynb_nvim>>\n# <<ipynb_nvim:code>>\nimport b\nimport a'
 local function cell(id, cell_type)
   local result = { id = id, cell_type = cell_type, metadata = { tags = { id } }, source = SOURCE }
   if cell_type == 'code' then
@@ -160,9 +161,9 @@ local NOTEBOOK = vim.json.encode({
   metadata = { language_info = { name = 'python' } }, nbformat = 4, nbformat_minor = 5,
 })
 -- The first line of a code cell and of a Markdown cell
-local STARTS = { code = 8, markdown = 14 }
+local STARTS = { code = 10, markdown = 18 }
 
--- What to press in each mode. The last three need the language server.
+-- What to press in each mode. The last four need the language server.
 local ACTIONS = {
   { name = 'type', cell = 'Gotyped=1<Esc>' },
   { name = 'join lines', cell = 'ggJ' },
@@ -174,6 +175,7 @@ local ACTIONS = {
   { name = 'move', cell = ':NotebookMoveCellUp<CR>', notebook = '<M-k>' },
   { name = 'rename', cell = 'gg0<F2>', notebook = '<F2>', server = true },
   { name = 'format', cell = ':NotebookFormatCell<CR>', notebook = ':NotebookFormatAll<CR>', server = true },
+  { name = 'format line', cell = 'gg<F3>', notebook = '<F3>', server = true },
   { name = 'organize imports', cell = '<F4>', notebook = '<F4>', server = true },
 }
 
@@ -223,6 +225,7 @@ local function check(press, remote, start, steps, undo_in)
     go_to(step.mode)
     if step.action.server and not remote('return on_code()') then return false end
     local state = press(step.action[step.mode])
+    h.assert_eq(state:find('nvim[:code]*>> \\n'), nil, step.action.name .. ' added a space to a marker line')
     table.insert(names, ('%s (%s)'):format(step.action.name, step.mode))
     -- Converting a cell to the type that it has does nothing, so there is nothing to undo
     if state ~= states[#states] then table.insert(states, state) end
@@ -390,7 +393,7 @@ h.run_test('text_from_the_completion_menu_is_kept', function()
       h.assert_true(vim.wait(1000, function() return remote('return vim.fn.pumvisible()') == 1 end), 'the menu should open')
       remote('release_answer()')
       local after = press('<Esc>')
-      h.assert_true(after:find('value=1\\nimport b\\nimport a\\nword_one\\nword_two\\nword_two', 1, true) ~= nil, after)
+      h.assert_true(after:find(vim.inspect(SOURCE .. '\nword_one\nword_two\nword_two'), 1, true) ~= nil, after)
       press('<Esc>')
     end
   end)
