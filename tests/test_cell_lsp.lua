@@ -424,6 +424,101 @@ h.run_test('signature_help_replies_belong_to_the_cell', function()
 end)
 
 --------------------------------------------------------------------------------
+-- Markdown and raw cells, whose lines are empty for the server
+--------------------------------------------------------------------------------
+local PROSE = { NotebookMakeMarkdown = 'markdown', NotebookMakeRaw = 'raw' }
+
+---@param command string
+local function convert(command)
+  h.enter_cell(2)
+  h.feedkeys(':' .. command .. '<CR>')
+  h.exit_cell()
+end
+
+for command, cell_type in pairs(PROSE) do
+  h.run_test('ctrl_space_offers_nothing_in_a_' .. cell_type .. '_cell', function()
+    local state = open_with_items(function() return { { label = 'value' }, { label = 'valid' } } end)
+    convert(command)
+    local _, labels = complete('va|', '<CR>next')
+    h.assert_eq(#labels, 0)
+    h.assert_eq(state.cells[2].source, 'second = 2\nva\nnext')
+
+    convert('NotebookMakeCode')
+    h.assert_eq(complete('va|', '<C-y>'), 'value', 'Converted to code')
+    convert(command)
+    _, labels = complete('va|', '')
+    h.assert_eq(#labels, 0, 'Converted back')
+  end)
+end
+
+---Open a notebook in which cell 2 is no code, with a server that answers for an empty line as zuban
+---does: with the next word, which is `third` in cell 3.
+---@return NotebookState state, vim.lsp.Client client, table<string, any> replies
+local function open_above_code(command)
+  local state = open({ 'first = 1', 'some words', 'third = 3' })
+  local uri = vim.uri_from_fname(state.shadow_path)
+  local line = require('ipynb.cells').get_content_range(state, 3)
+  local range = { start = { line = line, character = 0 }, ['end'] = { line = line, character = #'third' } }
+  local location = { uri = uri, range = range }
+  local answers = {
+    completion = { { label = 'third' } }, hover = { contents = 'third: int', range = range },
+    signatureHelp = { signatures = { { label = '(r: int)' } } },
+    declaration = location, definition = location, implementation = location, typeDefinition = location,
+    references = { location }, documentHighlight = { { range = range } }, prepareRename = range,
+    rename = { changes = { [uri] = { { range = range, newText = 'renamed' } } } },
+  }
+  local capabilities, replies = { completionProvider = {}, signatureHelpProvider = {}, renameProvider = { prepareProvider = true } }, {}
+  for name, answer in pairs(answers) do
+    replies['textDocument/' .. name] = function() return vim.deepcopy(answer) end
+    capabilities[name .. 'Provider'] = capabilities[name .. 'Provider'] or true
+  end
+  start_server(state, { capabilities = capabilities, replies = replies })
+  if command then convert(command) end
+  return state, vim.lsp.get_clients({ bufnr = state.shadow_buf })[1], replies
+end
+
+for command, cell_type in pairs(PROSE) do
+  h.run_test('requests_for_a_position_in_a_' .. cell_type .. '_cell_get_no_answer', function()
+    local state, client, replies = open_above_code(command)
+    for _, mode in ipairs({ 'notebook', 'cell' }) do
+      vim.api.nvim_win_set_cursor(0, { require('ipynb.cells').get_content_range(state, 2) + 1, 5 })
+      if mode == 'cell' then h.enter_cell(2) end
+      for method in pairs(replies) do
+        local params = vim.lsp.util.make_position_params(0, 'utf-16')
+        params.newName = 'renamed'
+        local answered, result
+        local sent = client:request(method, params, function(_, reply) answered, result = true, reply end, 0)
+        h.assert_true(sent and vim.wait(2000, function() return answered end), method .. ' should be answered')
+        h.assert_eq(result, nil, method .. ' from the ' .. mode)
+      end
+      vim.lsp.buf.rename('renamed')
+      vim.lsp.buf.definition()
+      vim.wait(50)
+      h.assert_eq(state.cells[3].source, 'third = 3', 'Rename from the ' .. mode)
+      h.assert_eq(require('ipynb.cells').get_current_cell(state), 2, 'Go to definition from the ' .. mode)
+    end
+  end)
+end
+
+h.run_test('code_cells_next_to_markdown_still_get_answers', function()
+  local state, client, replies = open_above_code('NotebookMakeMarkdown')
+  for _, cell_idx in ipairs({ 1, 3 }) do
+    h.enter_cell(cell_idx)
+    for method in pairs(replies) do
+      if method ~= 'textDocument/rename' then
+        local result
+        client:request(method, vim.lsp.util.make_position_params(0, 'utf-16'), function(_, reply) result = reply end, 0)
+        h.assert_true(vim.wait(2000, function() return result ~= nil end), method .. ' in cell ' .. cell_idx)
+      end
+    end
+    h.exit_cell()
+  end
+  h.enter_cell(1)
+  vim.lsp.buf.rename('renamed')
+  h.assert_true(vim.wait(2000, function() return state.cells[3].source == 'renamed = 3' end), 'Rename')
+end)
+
+--------------------------------------------------------------------------------
 -- Formatting
 --------------------------------------------------------------------------------
 
