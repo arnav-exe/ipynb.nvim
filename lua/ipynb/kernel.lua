@@ -19,6 +19,7 @@ local M = {}
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
 ---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
+---@field received number|nil Size of the outputs that the bridge has not been told about yet
 ---@field lost boolean|nil Whether the connection to a kernel that somebody else started is broken
 ---@field restarts number[]|nil For each restart that has not ended yet, the last run that was requested before it
 ---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
@@ -460,7 +461,7 @@ local function receive_output(state, msg)
   if output.output_type == "stream" then
     local last = kernel.waiting_outputs[#kernel.waiting_outputs]
     if last and not last.cleared and last.cell_id == msg.cell_id and last.run == msg.run
-      and last.output.name == output.name then
+      and last.output.name == output.name and not msg.missing then
       table.insert(last.output.text, output.text)
       return
     end
@@ -478,11 +479,40 @@ local function receive_output(state, msg)
     local _, cell = resolve_message_cell(state, msg)
     if cell then
       local output_mod = require("ipynb.output")
-      output_mod.append_output(cell, output)
+      output_mod.append_output(cell, output, msg.missing)
       require("ipynb.state").mark_if_unsaved(state)
       output_mod.render_new_output(state, cell.id)
     end
   end)
+end
+
+-- Time between two parts of an output that is cut anyway. It leaves Neovim free for other work.
+local CUT_INTERVAL_MS = 100
+
+---Tell the bridge which outputs have arrived. It sends only a little ahead, because Neovim
+---would collect without limit what it has no time for.
+---@param state NotebookState
+---@param msg table Parsed JSON message
+local function confirm_output(state, msg)
+  local kernel = state.kernel
+  local job, waits = kernel.job_id, kernel.received ~= nil
+  kernel.received = (kernel.received or 0) + msg.size
+  if waits then
+    return
+  end
+  local function is_cut()
+    local _, cell = resolve_message_cell(state, msg)
+    return not cell or require("ipynb.output").is_cut(cell)
+  end
+  vim.defer_fn(function()
+    local size = kernel.received
+    kernel.received = nil
+    if state.kernel == kernel and kernel.job_id == job then
+      send_command(state, {
+        action = "output_received", size = size, cell_id = msg.cell_id, run = msg.run, cut = is_cut(),
+      })
+    end
+  end, is_cut() and CUT_INTERVAL_MS or 0)
 end
 
 ---Handle a message from the Python bridge
@@ -493,6 +523,10 @@ local function handle_message(state, msg)
   local kernel = state.kernel
   if not kernel then
     return
+  end
+
+  if msg.size then
+    confirm_output(state, msg)
   end
 
   -- The bridge restarts the kernel before it runs another cell, so until then this is about a run
@@ -553,7 +587,11 @@ local function handle_message(state, msg)
     end
     update_execution(state, msg)
     if msg.state == "idle" then
-      close_input_prompt(state)
+      -- A prompt does not wait for output, so it can overtake the end of the cell before
+      local prompt = state._input_state
+      if prompt and prompt.cell_id == msg.cell_id and prompt.run == msg.run then
+        close_input_prompt(state)
+      end
       if msg.cell_id and type(msg.cell_id) == "string" then
         local pending = kernel.pending_cells[msg.cell_id]
         local run_again = pending and pending.run and type(msg.run) == "number" and msg.run < pending.run
@@ -786,12 +824,17 @@ function M.start_bridge(state, python_path)
   local cmd = { python, bridge_path }
 
   -- Unbuffered stdout arrives in chunks: data[1] continues the previous
-  -- partial line, the last element starts the next one.
-  local stdout_pending = ""
+  -- partial line, the last element starts the next one. A figure can take hundreds of
+  -- chunks, so they are only joined when the line is complete.
+  local stdout_pending = {}
   local job_id = vim.fn.jobstart(cmd, {
     on_stdout = function(job, data, _)
-      data[1] = stdout_pending .. (data[1] or "")
-      stdout_pending = table.remove(data) or ""
+      table.insert(stdout_pending, data[1])
+      if #data < 2 then
+        return
+      end
+      data[1] = table.concat(stdout_pending)
+      stdout_pending = { table.remove(data) }
       for _, line in ipairs(data) do
         -- Drop the last words of a bridge being shut down (its "shutdown"
         -- message would mark a newer kernel disconnected).
