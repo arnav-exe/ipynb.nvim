@@ -197,7 +197,7 @@ require("ipynb").setup({
 
 The kernel then starts when you first go to a notebook. Notebooks that are only loaded in the background get none, and headless Neovim starts none. After `:NotebookKernelShutdown` it stays off until you start it or open the notebook again.
 
-This is off by default, because the plugin runs the Python of a virtual environment in the notebook's folder or a folder above it. If you open a notebook from a downloaded project, that can be a program that came with the project.
+This is off by default, because opening a notebook from a downloaded project can then run code that came with it. The plugin uses a virtual environment that it finds in the notebook's folder or above. Even with `python_path` set, Python also loads files from Neovim's working directory.
 
 ## 🗂️ Multi-Language Support
 
