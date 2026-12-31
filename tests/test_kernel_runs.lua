@@ -18,11 +18,30 @@ if not ok then
   return
 end
 
+-- Cells wait until such a file exists. So they end when a test wants it, however slow the machine is.
+local GATE = vim.fn.tempname() .. '.gate-'
+
+local function open_gate(name)
+  vim.fn.writefile({}, GATE .. name)
+end
+
+local function close_gates()
+  for _, path in ipairs(vim.fn.glob(GATE .. '*', true, true)) do
+    vim.fn.delete(path)
+  end
+end
+
+---Wait for a gate that a cell opens
+local function wait_gate(name)
+  assert(vim.wait(20000, function() return vim.fn.filereadable(GATE .. name) == 1 end, 10), 'No cell opened ' .. name)
+end
+
 ---@param sources string[]
 ---@param more table<number, table>|nil What some cells have besides
 ---@return NotebookState
 local function open(sources, more)
   h.close_all_notebooks()
+  close_gates()
   local cells = {}
   for i, source in ipairs(sources) do
     cells[i] = vim.tbl_extend('force', {
@@ -84,8 +103,13 @@ local function header(state, idx)
   return (text:gsub(' [%d.]+ m?s', ''))
 end
 
--- Prints which run of the cell this is, before and after a pause
-local SLOW = 'import time; n = globals().get("n", 0) + 1; print("start", n); time.sleep(0.6); print("end", n)'
+-- Prints which run in this kernel it is, before and after it waits for the gate with that number
+local SLOW = ([[
+import os, time
+n = globals().get("n", 0) + 1
+print("start", n, flush=True)
+while not os.path.exists("%s" + str(n)): time.sleep(0.01)
+print("end", n)]]):format(GATE)
 
 h.run_test('a_cell_run_again_while_running_shows_one_run_at_a_time', function()
   local state = open({ SLOW })
@@ -95,10 +119,13 @@ h.run_test('a_cell_run_again_while_running_shows_one_run_at_a_time', function()
   h.feedkeys('<C-CR>')
   h.assert_eq(shown(state.cells[1]), 'busy [1] start 1', 'The first run should stay')
   h.assert_eq(header(state, 1), '[*][~][1]', 'The header should show that the cell runs again')
+  open_gate(1)
   wait_shown(state, 1, 'busy [2] start 2')
   h.assert_true(state.kernel.pending_cells['cell-1'].started_ns ~= nil, 'The header should count the seconds')
+  open_gate(2)
   wait_shown(state, 1, 'busy [3] start 3')
   h.assert_eq(header(state, 1), '[*][3]')
+  open_gate(3)
   wait_shown(state, 1, 'idle [3] start 3 end 3')
   h.assert_eq(next(state.kernel.pending_cells), nil)
 end)
@@ -113,6 +140,7 @@ h.run_test('a_cell_can_be_edited_moved_cut_and_restored_between_two_runs', funct
   h.exit_cell()
   press(state, 1, '<M-j>')
   h.assert_eq(shown(state.cells[2]), 'busy [1] start 1')
+  open_gate(1)
   wait_shown(state, 2, 'busy [2] new 2')
 
   h.feedkeys('<C-CR>')
@@ -121,41 +149,57 @@ h.run_test('a_cell_can_be_edited_moved_cut_and_restored_between_two_runs', funct
   h.undo()
   h.undo()
   h.assert_eq(shown(state.cells[2]), 'busy [2] new 2')
+  open_gate(2)
+  wait_shown(state, 2, 'busy [3] new 3')
+  open_gate(3)
   wait_shown(state, 2, 'idle [3] new 3 end 3')
   h.assert_eq(shown(state.cells[1]) .. '|' .. shown(state.cells[3]), 'new [ ]|new [ ]')
 end)
 
-h.run_test('the_error_of_the_first_run_stays_when_the_second_is_skipped', function()
-  local state = open({ 'import time; print("start"); time.sleep(0.5); 1 / 0', SLOW, 'import time; time.sleep(60)' })
-  press(state, 1, '<C-CR>')
-  wait_shown(state, 1, 'busy [1] start')
+---Run a cell again, and let the request reach the kernel. Nothing shows when a busy kernel has it.
+local function run_again()
   h.feedkeys('<C-CR>')
-  wait_shown(state, 1, 'idle [1] start ZeroDivisionError')
+  vim.wait(300)
+end
+
+h.run_test('the_error_of_the_first_run_stays_when_the_second_is_skipped', function()
+  local state = open({ SLOW .. '\n1 / 0', SLOW, 'print("sleeps", flush=True); time.sleep(60)' })
+  press(state, 1, '<C-CR>')
+  wait_shown(state, 1, 'busy [1] start 1')
+  run_again()
+  open_gate(1)
+  wait_shown(state, 1, 'idle [1] start 1 end 1 ZeroDivisionError')
   h.assert_eq(next(state.kernel.pending_cells), nil)
 
   press(state, 3, '<C-CR>')
-  wait_shown(state, 3, 'busy [2]')
-  h.feedkeys('<C-CR>')
-  vim.wait(300) -- let the kernel enter the sleep
+  wait_shown(state, 3, 'busy [2] sleeps')
+  run_again()
   h.feedkeys('<C-c>')
-  wait_shown(state, 3, 'idle [2] KeyboardInterrupt')
+  wait_shown(state, 3, 'idle [2] sleeps KeyboardInterrupt')
   h.assert_eq(next(state.kernel.pending_cells), nil)
 
   press(state, 2, '<C-CR>')
-  wait_shown(state, 2, 'busy [3] start 1')
+  wait_shown(state, 2, 'busy [3] start 2')
   h.feedkeys('<C-CR>')
+  close_gates()
   vim.cmd('NotebookKernelRestart')
   h.feedkeys('<C-CR>') -- for the new kernel
   assert(vim.wait(20000, function() return #state.kernel.restarts == 0 end, 5), 'The kernel should restart')
   h.assert_true(state.cells[2].execution_state ~= 'idle', 'It should wait for the new kernel')
+  wait_shown(state, 2, 'busy [1] start 1')
+  open_gate(1)
   wait_shown(state, 2, 'idle [1] start 1 end 1')
 end)
 
 h.run_test('a_running_cell_that_is_converted_has_no_output_and_no_mark', function()
-  local state = open({ 'import time\nfor i in range(8): print(i, flush=True); time.sleep(0.1)', 'pass' })
+  local state = open({
+    ('import os, time; i = 0\nwhile not os.path.exists("%send"): print(i, flush=True); i += 1; time.sleep(0.05)'):format(GATE),
+    'pass',
+  })
   for _, back in ipairs({ '\\ky', 'u' }) do
+    close_gates()
     press(state, 1, '<C-CR>')
-    assert(vim.wait(5000, function() return #state.cells[1].outputs > 0 end, 10))
+    assert(vim.wait(15000, function() return #state.cells[1].outputs > 0 end, 10), 'The cell should print')
     h.feedkeys('\\km')
     vim.wait(300)
     h.assert_eq(state.cells[1].type .. ' ' .. shown(state.cells[1]), 'markdown new [ ]')
@@ -165,7 +209,9 @@ h.run_test('a_running_cell_that_is_converted_has_no_output_and_no_mark', functio
       vim.wait(200)
       h.assert_eq(shown(state.cells[1]), 'new [ ]', 'It should be like a new cell, although the kernel goes on')
     end
-    assert(vim.wait(5000, function() return next(state.kernel.pending_cells) == nil end, 10), 'The run should end')
+    h.assert_true(require('ipynb.kernel').is_busy(state), 'The kernel should go on')
+    open_gate('end')
+    assert(vim.wait(15000, function() return next(state.kernel.pending_cells) == nil end, 10), 'The run should end')
     if back == 'u' then
       h.undo()
       h.assert_true(shown(state.cells[1]):find('^new %[2%] 0') ~= nil, 'Undo should bring back the output: ' .. shown(state.cells[1]))
@@ -174,75 +220,107 @@ h.run_test('a_running_cell_that_is_converted_has_no_output_and_no_mark', functio
   end
 end)
 
--- Print "late 1", "late 2" and so on after the cell has finished
-local THREAD = [[
-import threading, time
+-- Print "late 1", "late 2" and "late 3" after the cell has finished, each when the gate with that
+-- number is open, and then open the gate "printed 1" and so on
+local THREAD = ([[
+import os, threading, time
 def late():
-    for i in range(1, %d): time.sleep(0.25); print("late", i, flush=True)
+    for i in "123":
+        while not os.path.exists("%s" + i): time.sleep(0.01)
+        print("late", i, flush=True)
+        open("%s" + "printed " + i, "w").close()
 threading.Thread(target=late).start()
-print("started")]]
-local TASK = [[
-import asyncio
-async def late():
-    for i in range(1, %d): await asyncio.sleep(0.25); print("late", i, flush=True)
-task = asyncio.create_task(late())
-print("started")]]
+print("started")]]):gsub('%%s', GATE)
+local TASK = THREAD:gsub('threading, time', 'asyncio'):gsub('\ndef', '\nasync def'):gsub('time%.sleep', 'await asyncio.sleep')
+  :gsub('threading.Thread%(target=late%).start%(%)', 'task = asyncio.create_task(late())')
+local function print_late()
+  for i = 1, 3 do open_gate(i) end
+end
 
 h.run_test('output_of_threads_and_tasks_arrives_after_the_cell_has_finished', function()
-  local state = open({ THREAD:format(4), TASK:format(5), 'import time; print("other"); time.sleep(0.6)' })
+  local state = open({ THREAD, TASK, ([[
+print("other", flush=True)
+while not os.path.exists("%send"): await asyncio.sleep(0.01)]]):format(GATE) })
   press(state, 1, '<C-CR>')
   wait_shown(state, 1, 'idle [1] started')
   vim.cmd('silent write')
   h.assert_false(vim.bo[state.facade_buf].modified)
   -- The kernel takes an inspection for the request that the thread belongs to
-  require('ipynb.kernel').inspect(state, 'print', nil, function() end)
+  local inspected
+  require('ipynb.kernel').inspect(state, 'print', nil, function() inspected = true end)
+  assert(vim.wait(15000, function() return inspected end, 10), 'The kernel should answer')
+  print_late()
   wait_shown(state, 1, 'idle [1] started late 1 late 2 late 3')
   h.assert_true(vim.bo[state.facade_buf].modified, 'Output that is not in the file should count as unsaved')
 
+  close_gates()
   press(state, 2, '<C-CR>')
   wait_shown(state, 2, 'idle [2] started')
   press(state, 3, '<C-CR>')
-  wait_shown(state, 2, 'idle [2] started late 1 late 2 late 3 late 4')
+  wait_shown(state, 3, 'busy [3] other')
+  print_late()
+  wait_shown(state, 2, 'idle [2] started late 1 late 2 late 3')
+  open_gate('end')
   wait_shown(state, 3, 'idle [3] other')
 end)
 
 h.run_test('late_output_does_not_come_back_to_a_changed_cell', function()
-  local state = open({ TASK:format(4), 'pass' })
-  local function run(keys, expected)
+  local state = open({ TASK, 'pass' })
+  local function start()
+    close_gates()
     h.assert_eq(state.cells[1].type, 'code')
     press(state, 1, '<C-CR>')
-    assert(vim.wait(5000, function() return shown(state.cells[1]):find('^idle %[%d+%] started$') end, 5))
+    assert(vim.wait(15000, function() return shown(state.cells[1]):find('^idle %[%d+%] started$') end, 10))
+  end
+  local function assert_shown(expected, message)
+    wait_gate('printed 3')
+    vim.wait(200) -- on its way to Neovim
+    h.assert_eq(shown(state.cells[1]):gsub('%d+', 'N'), expected, message)
+  end
+  local function run(keys, expected)
+    start()
     vim.cmd('silent write')
     h.feedkeys(keys)
     local modified = vim.bo[state.facade_buf].modified
-    vim.wait(1000)
-    h.assert_eq(shown(state.cells[1]):gsub('%d+', 'N'), expected, keys)
+    print_late()
+    assert_shown(expected, keys)
     h.assert_eq(vim.bo[state.facade_buf].modified, modified, 'Lost output should not change the notebook: ' .. keys)
   end
   run('\\kc', 'idle [N]')
   run('\\km\\ky', 'new [ ]')
   run('dd', 'new [ ]')
   h.undo()
-  h.assert_true(shown(state.cells[1]):find('^new %[%d+%] started$') ~= nil, shown(state.cells[1]))
+  h.assert_eq(shown(state.cells[1]):gsub('%d+', 'N'), 'new [N] started')
 
   -- With a gap, the output would look complete, but not be.
-  press(state, 1, '<C-CR>')
-  assert(vim.wait(5000, function() return shown(state.cells[1]):find('^idle .* started$') end, 5))
+  start()
   h.feedkeys('dd')
-  vim.wait(300)
+  open_gate(1)
+  wait_gate('printed 1')
+  vim.wait(200)
   h.undo()
-  vim.wait(700)
-  h.assert_true(shown(state.cells[1]):find('^new %[%d+%] started$') ~= nil, shown(state.cells[1]))
+  print_late()
+  assert_shown('new [N] started', 'After a gap')
 
-  press(state, 1, '<C-CR>')
-  assert(vim.wait(5000, function() return shown(state.cells[1]):find('^idle .* started$') end, 5))
+  -- Neovim gets the output of both runs at once: the new one lets the old one print, then prints itself.
+  start()
   h.enter_cell(1)
-  h.set_edit_content('await asyncio.sleep(0.4); print("second")')
+  h.set_edit_content(([[
+while not os.path.exists("%s" + "go"): await asyncio.sleep(0.01)
+for i in "123": open("%s" + i, "w").close()
+while not os.path.exists("%s" + "printed 3"): await asyncio.sleep(0.01)
+print("second", flush=True)
+open("%s" + "second", "w").close()]]):gsub('%%s', GATE))
   h.feedkeys('<C-CR>')
-  vim.uv.sleep(700) -- so that Neovim gets the output of both runs at once
+  open_gate('go')
+  for _ = 1, 1000 do -- not vim.wait(), which takes what has arrived
+    if vim.fn.filereadable(GATE .. 'second') == 1 then break end
+    vim.uv.sleep(20)
+  end
+  vim.uv.sleep(200)
   h.exit_cell()
-  vim.wait(1000)
-  h.assert_true(shown(state.cells[1]):find('^idle %[%d+%] second$') ~= nil, shown(state.cells[1]))
+  assert(vim.wait(15000, function() return state.cells[1].execution_state == 'idle' end, 10), 'The cell should end')
+  assert_shown('idle [N] second', 'After another run')
 end)
 
 ---Change the text of a cell, without saving
@@ -253,9 +331,9 @@ local function edit(idx, text)
 end
 
 -- Reload while cell 1 runs or waits. The file always has its old output.
-local PRINTS = 'import time; print("%s 1", flush=True); time.sleep(0.5); print("%s 2")'
-local OLD, NEW = PRINTS:gsub('%%s', 'old'), PRINTS:gsub('%%s', 'new')
-local OTHER = 'import time; time.sleep(0.5)'
+local OTHER = ('import os, time\nwhile not os.path.exists("%send"): time.sleep(0.01)'):format(GATE)
+local OLD = 'print("old 1", flush=True)\n' .. OTHER .. '\nprint("old 2")'
+local NEW = OLD:gsub('old', 'new')
 local SAVED = 'old 1 old 2'
 for _, case in ipairs({
   { name = 'changed_text', act = function(state)
@@ -321,8 +399,10 @@ for _, case in ipairs({
     press(state, 1, '<C-CR>')
     h.assert_eq(shown(state.cells[1]), 'queued [ ]')
   end, at_once = 'queued [ ]', shown = 'idle [2] ' .. SAVED },
-  { name = 'cell_waiting_for_the_kernel_with_changed_text', starting = true, act = function(state)
+  { name = 'cell_waiting_for_the_kernel_with_changed_text', act = function(state)
     edit(1, NEW)
+    vim.cmd('NotebookKernelShutdown')
+    vim.cmd('NotebookKernelStart ' .. procs.python)
     press(state, 1, '<C-CR>')
     h.assert_eq(shown(state.cells[1]), 'queued [9] ' .. SAVED)
   end, dropped = true, shown = 'new [9] ' .. SAVED },
@@ -350,10 +430,6 @@ for _, case in ipairs({
     local state = open({ OLD, OTHER }, {
       { execution_count = 9, outputs = { { output_type = 'stream', name = 'stdout', text = 'old 1\nold 2\n' } } },
     })
-    if case.starting then
-      vim.cmd('NotebookKernelShutdown')
-      vim.cmd('NotebookKernelStart ' .. procs.python)
-    end
     case.act(state)
     if case.file then
       local notebook = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n'))
@@ -374,6 +450,7 @@ for _, case in ipairs({
     h.assert_eq(shown(state.cells[1]), case.at_once or case.shown, 'Right after the reload')
     h.assert_eq(#messages, case.dropped and 1 or 0, 'Messages')
 
+    open_gate('end')
     assert(vim.wait(20000, function()
       h.assert_true(not shown(state.cells[1]):find('new %d'), 'Not even for a moment: ' .. shown(state.cells[1]))
       return state.kernel.connected and not state.kernel.starting and state.kernel.execution_state == 'idle'
@@ -403,15 +480,16 @@ h.run_test('cells_after_an_expected_error_run', function()
 end)
 
 -- Every line names the text that was run, the run and its place in it, also those of a task that goes
--- on after the cell. So wherever a line ends up, it says whether it belongs there.
+-- on after the cell. So wherever a line ends up, it says whether it belongs there. It is printed as
+-- one string, because the kernel can send what it has between two of them.
 local function printing(name)
   return ([[
 # %s
 import asyncio, time
 runs = globals().get("runs", {}); runs["%s"] = r = runs.get("%s", 0) + 1
 async def late(r):
-    for i in range(10, 13): await asyncio.sleep(0.03); print("%s", r, i, flush=True)
-for i in range(6): print("%s", r, i, flush=True); time.sleep(0.02)
+    for i in range(10, 13): await asyncio.sleep(0.03); print(f"%s {r} {i}", flush=True)
+for i in range(6): print(f"%s {r} {i}", flush=True); time.sleep(0.02)
 task = asyncio.create_task(late(r))]]):gsub('%%s', name)
 end
 
@@ -422,7 +500,7 @@ local function check_outputs(state, fail)
   for idx, cell in ipairs(state.cells) do
     local name, run, last = cell.source:match('^# (%a)'), nil, -1 -- edits only change the digits after it
     for _, output in ipairs(cell.outputs or {}) do
-      if output.output_type == 'stream' then
+      if output.name == 'stdout' then -- the kernel itself can warn on stderr when a cell is interrupted
         for line in output.text:gmatch('[^\n]+') do
           local by, r, i = line:match('^(%a)(%d+ %d+) (%d+)$')
           if line == 'KeyboardInterrupt' then
