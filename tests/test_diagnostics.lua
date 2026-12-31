@@ -378,10 +378,13 @@ h.run_test('busy_server_is_asked_again', function()
 end)
 
 -- Neovim shows no diagnostics that arrive in insert mode until it is left, and then only those of that buffer
-h.run_test('diagnostics_that_arrive_while_typing_are_shown_afterwards', function()
+for where, go_there in pairs({
+  the_cell = function() h.enter_cell(1) end,
+  another_window = function() vim.cmd('new') end,
+}) do h.run_test('diagnostics_that_arrive_while_typing_are_shown_afterwards, in ' .. where, function()
   local state = open({ 'x = 1', 'bad1' }, { hold = true })
   h.assert_true(vim.wait(1000, function() return #server.held == 1 end), 'Expected a request')
-  h.enter_cell(1)
+  go_there()
   local mode, while_typing = nil, nil
   vim.keymap.set('i', '<F5>', function()
     table.remove(server.held, 1)()
@@ -393,6 +396,26 @@ h.run_test('diagnostics_that_arrive_while_typing_are_shown_afterwards', function
   h.assert_eq(mode, 'i')
   h.assert_eq(while_typing, '', 'Drawn in the notebook in insert mode')
   assert_diagnostics(state, 'After leaving insert mode')
+end) end
+
+-- The cell is left, and a new one opened, before Neovim leaves insert mode
+h.run_test('diagnostics_are_shown_after_leaving_a_cell_from_insert_mode', function()
+  local kernel = require('ipynb.kernel')
+  local execute = kernel.execute
+  kernel.execute = function() end ---@diagnostic disable-line: duplicate-set-field
+  local state = open({ 'bad1', 'bad2' })
+  settle()
+  h.enter_cell(1)
+  h.feedkeys('i<M-CR>')
+  kernel.execute = execute
+  h.assert_eq(state.edit_state and state.edit_state.cell_idx, 2, 'The new cell should be open')
+  h.feedkeys('<Esc>')
+  if not state.edit_state then h.enter_cell(2) end
+  settle()
+  assert_diagnostics(state, 'With the new cell')
+  type_keys('ibad3<Esc>')
+  settle()
+  assert_diagnostics(state, 'After typing in it')
 end)
 
 h.run_test('answer_for_a_closed_notebook_is_dropped', function()

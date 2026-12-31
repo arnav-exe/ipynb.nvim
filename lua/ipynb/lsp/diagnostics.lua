@@ -283,6 +283,14 @@ function M.install()
     return reset(namespace, bufnr)
   end
 
+  -- Neovim holds diagnostics back in insert mode, and then shows only those of the buffer in which it ends. That can
+  -- be another cell than the one that was typed in, or a buffer in another window.
+  vim.api.nvim_create_autocmd('InsertLeave', {
+    callback = function()
+      for _, state in pairs(states.notebooks) do M.refresh_facade_diagnostics(state) end
+    end,
+  })
+
   -- Neovim asks only for buffers that are shown in a window, which the shadow buffer never is
   vim.api.nvim_create_autocmd('LspNotify', {
     callback = function(args)

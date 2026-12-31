@@ -827,8 +827,6 @@ function M.setup_sync(state, buf)
     callback = function(ev)
       if state.edit_state and state.edit_state.buf == buf then
         M.sync_edit(state, ev.event == 'TextChangedI')
-        -- Neovim holds diagnostics back in insert mode, and then shows only those of the buffer that was left
-        if ev.event == 'InsertLeave' then require('ipynb.lsp').refresh_facade_diagnostics(state) end
       end
     end,
   })
