@@ -61,8 +61,30 @@ function M.get_buffer_context(bufnr, state_mod)
   return ctx
 end
 
+---Tell a notebook or cell buffer about a client of the shadow buffer, unless it knows it already.
+---The client is only marked as attached, so that keys that check for one work.
+---@param client vim.lsp.Client
+---@param bufnr number
+function M.attach_client(client, bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) or client.attached_buffers[bufnr] then
+    return
+  end
+  client.attached_buffers[bufnr] = true
+  -- Let Neovim map K if nothing else does, but not set its other defaults, which are for real clients
+  pcall(vim.lsp._set_defaults, {
+    supports_method = function(_, method)
+      return method == 'textDocument/hover' and client:supports_method(method)
+    end,
+  }, bufnr)
+  vim.api.nvim_exec_autocmds('LspAttach', {
+    buffer = bufnr,
+    modeline = false,
+    data = { client_id = client.id },
+  })
+end
+
 ---Detach the clients from a notebook or cell buffer that goes away. They were only marked as
----attached (see LspAttach in shadow.lua and edit.lua), so Neovim does not do it.
+---attached (see attach_client), so Neovim does not do it.
 ---@param bufnr number
 function M.detach_clients(bufnr)
   for _, client in ipairs(vim.lsp.get_clients()) do
