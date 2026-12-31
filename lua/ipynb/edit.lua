@@ -748,7 +748,7 @@ function M.open(state, mode)
   end
   vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, geometry)
-  vim.wo[win].smoothscroll = vim.wo[parent_win].smoothscroll
+  vim.wo[win][0].smoothscroll = vim.wo[parent_win].smoothscroll
   vim.wo[win].winfixbuf = vim.wo[parent_win].winfixbuf
 
   -- Copy window settings from parent to match appearance
@@ -883,11 +883,12 @@ function M.sync_edit(state, inserting)
     refresh_edit_window(state)
     if edit.end_line ~= old_end then
       require('ipynb.cells').place_markers(state)
-      if not inserting then
-        require('ipynb.visuals').render_all(state)
-        local images = require('ipynb.images')
-        if images.is_available() then images.sync_positions(state) end
-      end
+    end
+    -- Replacing the lines moved their left border to the line below the cell
+    require('ipynb.visuals').render_all(state, { edit.cell_idx })
+    if edit.end_line ~= old_end and not inserting then
+      local images = require('ipynb.images')
+      if images.is_available() then images.sync_positions(state) end
     end
   end
   if inserting then
@@ -1474,11 +1475,12 @@ function M.refresh_after_undo(state)
   lsp_mod.refresh_shadow(state)
   lsp_mod.refresh_facade_diagnostics(state)
 
-  -- Defer visual and output updates to avoid signcols race condition
-  vim.schedule(function()
-    local visuals = require('ipynb.visuals')
-    visuals.render_all(state)
+  -- At once, because undo moved the left borders, and snacks.nvim's 'statuscolumn' keeps the signs it has drawn
+  local visuals = require('ipynb.visuals')
+  visuals.render_all(state)
 
+  -- Defer output updates to avoid signcols race condition
+  vim.schedule(function()
     local output_mod = require('ipynb.output')
     output_mod.render_all(state)
 

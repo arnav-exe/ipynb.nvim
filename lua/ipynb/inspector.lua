@@ -610,8 +610,8 @@ function M.show_variables_float(lines, cell_idx, var_data, lang)
 		zindex = 41,
 	})
 
-	vim.wo[win].wrap = true
-	vim.wo[win].cursorline = true
+	vim.wo[win][0].wrap = true
+	vim.wo[win][0].cursorline = true
 
 	local opts = { buffer = buf, silent = true, nowait = true }
 	local close = function()

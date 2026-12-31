@@ -15,6 +15,67 @@ local function set_facade_lines(buf, start_line, end_line, lines)
   end
 end
 
+---Give every window that the notebook enters the notebook's options: those of the filetype plugin, those below, and what
+---the user changed in that window before. Neovim would also bring them back, but not in every window, and it can copy
+---what a picker set in its preview. [0] sets them like :setlocal, so that Neovim gives other files the user's own.
+---@param buf number Facade buffer
+local function setup_window_options(buf)
+  -- Not in the filetype plugin: a plugin that FileType loads can take what it finds in this window for the user's
+  local options = {
+    conceallevel = 2, -- Enable concealment for rounded borders
+    concealcursor = 'nc', -- Conceal in normal and command mode
+    signcolumn = 'auto', -- Ensure sign column is visible for diagnostics
+  }
+  local last = {} -- What each window had when the notebook was last in it
+
+  vim.api.nvim_create_autocmd('FileType', {
+    buffer = buf,
+    callback = function()
+      -- This can be a temporary window, for example with bufload()
+      for _, name in ipairs({ 'foldmethod', 'foldexpr', 'foldtext', 'foldenable', 'foldlevel', 'fillchars' }) do
+        options[name] = vim.wo[name]
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd('BufWinEnter', {
+    buffer = buf,
+    callback = function()
+      -- :vimgrep loads files without the FileType event
+      if not options.foldmethod then
+        vim.api.nvim_exec_autocmds('FileType', { buffer = buf, modeline = false })
+      end
+      local win = vim.api.nvim_get_current_win()
+      for name, value in pairs(last[win] or options) do
+        if vim.wo[win][name] ~= value then vim.wo[win][0][name] = value end
+      end
+    end,
+  })
+
+  -- BufUnload comes before a reload, which leaves the notebook in its windows
+  vim.api.nvim_create_autocmd({ 'BufLeave', 'BufUnload' }, {
+    buffer = buf,
+    callback = function()
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        last[win] = {}
+        for name in pairs(options) do last[win][name] = vim.wo[win][name] end
+      end
+    end,
+  })
+
+  -- After the picker of snacks.nvim has opened a notebook, it repeats `:set foldmethod=expr`, and other files would get
+  -- that value. So put the user's back. The price: their own `:set foldmethod=expr` in a notebook does not count elsewhere.
+  vim.api.nvim_create_autocmd('OptionSet', {
+    pattern = 'foldmethod',
+    callback = function()
+      if vim.api.nvim_get_current_buf() == buf and vim.v.option_command == 'set' and vim.v.option_new == 'expr' then
+        vim.api.nvim_set_option_value('foldmethod', vim.v.option_oldglobal, { scope = 'global' })
+      end
+      return not vim.api.nvim_buf_is_valid(buf) -- true deletes this
+    end,
+  })
+end
+
 ---Create and configure the facade buffer
 ---@param state NotebookState
 ---@param buf number|nil Existing buffer to use, or nil to create new
@@ -44,6 +105,8 @@ function M.create(state, buf)
   vim.bo[buf].modified = false
   require('ipynb.cells').record_cells(state)
 
+  setup_window_options(buf)
+
   -- Configure buffer options
   -- NOTE: filetype is NOT python - we don't want LSP to attach to facade
   -- LSP attaches to shadow buffer instead
@@ -68,19 +131,6 @@ function M.create(state, buf)
   -- Create shadow buffer for LSP (also installs global LSP proxy)
   local lsp_mod = require('ipynb.lsp')
   lsp_mod.create_shadow(state)
-
-  -- Setup window options when buffer is displayed
-  vim.api.nvim_create_autocmd('BufWinEnter', {
-    buffer = buf,
-    callback = function()
-      local win = vim.api.nvim_get_current_win()
-      -- Enable concealment for rounded borders
-      vim.wo[win].conceallevel = 2
-      vim.wo[win].concealcursor = 'nc' -- Conceal in normal and command mode
-      -- Ensure sign column is visible for diagnostics
-      vim.wo[win].signcolumn = 'auto'
-    end,
-  })
 
   -- :saveas and :file make another file the notebook. Every later save must go
   -- there and leave the original alone.

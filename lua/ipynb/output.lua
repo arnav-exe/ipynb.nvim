@@ -1109,8 +1109,7 @@ function M.open_output_float(state, cell_idx)
   local row = math.floor((vim.o.lines - height) / 2)
   local col = math.floor((vim.o.columns - width) / 2)
 
-  -- Open float window. It inherits the notebook's folding, which would look at every line,
-  -- so turn that off before the text is in it.
+  -- Open float window, and put the text into it afterwards
   local empty = vim.api.nvim_create_buf(false, true)
   vim.bo[empty].bufhidden = 'wipe'
   local win = vim.api.nvim_open_win(empty, true, {
@@ -1125,17 +1124,17 @@ function M.open_output_float(state, cell_idx)
     title_pos = 'center',
   })
 
-  vim.wo[win].foldmethod = 'manual'
   vim.api.nvim_win_set_buf(win, buf)
+  vim.wo[win][0].foldmethod = 'manual' -- No folds, but other files keep the user's own
 
   -- Window settings
   -- A wrapped placeholder row would split its image across two rows
-  vim.wo[win].wrap = not has_images
-  vim.wo[win].cursorline = true
-  vim.wo[win].number = true
+  vim.wo[win][0].wrap = not has_images
+  vim.wo[win][0].cursorline = true
+  vim.wo[win][0].number = true
   -- A figure can need the whole width
   if image_width > width - vim.fn.getwininfo(win)[1].textoff then
-    vim.wo[win].number = false
+    vim.wo[win][0].number = false
   end
 
   -- Keymaps for the output float
