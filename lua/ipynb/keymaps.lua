@@ -339,6 +339,7 @@ function M.cut_cell(state)
       execution_count = cell.execution_count,
       metadata = io_mod.deepcopy(cell.metadata),
       attachments = io_mod.deepcopy(cell.attachments),
+      folded = require('ipynb.folding').is_folded(state, cell),
     }
 
     facade_mod.delete_cell(state, cell_idx)
@@ -381,6 +382,7 @@ function M.paste_cell(state, position)
 
   -- Refresh to show pasted content
   facade_mod.refresh(state)
+  require('ipynb.folding').set_folded(state, new_cell, cell_register.folded)
 
   -- Move cursor to pasted cell
   move_cursor_to_cell(state, new_idx)

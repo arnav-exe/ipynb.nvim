@@ -74,6 +74,8 @@ local M = {}
 ---@field reload_failed boolean|nil The file could not be read again, so this is not what it holds
 ---@field images table|nil Image objects indexed by cell.id (string)
 ---@field output_draws table<string, "drawn"|"waiting">|nil Cells whose output was just drawn, by cell.id, and whether newer output waits
+---@field folded table<number, table<string, boolean>> Which cells are folded in each window, by window and cell.id
+---@field folds_outdated boolean|nil The text changed in Insert mode, in which Neovim does not update folds
 ---@field skip_sync boolean|nil Temporarily skip sync while a formatted cell is written
 
 -- Store all notebook states, keyed by facade buffer
@@ -138,6 +140,7 @@ function M.create(source_path)
     kernel = nil,
     metadata = {},
     images = {},
+    folded = {},
   }
   return state
 end

@@ -561,6 +561,9 @@ function M.open(state, mode)
     return
   end
 
+  -- The editor covers the rows that the cell has on screen, and a folded cell has only one
+  require('ipynb.folding').set_folded(state, cell, false)
+
   -- Get lines from facade buffer (content only, no markers)
   local lines = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
 
@@ -713,7 +716,10 @@ local function sync_pending_edit(state, edit)
   if edit.insert_synced then
     vim.api.nvim_buf_call(state.facade_buf, function() pcall(vim.cmd.undojoin) end)
   end
+  local folding = require('ipynb.folding')
+  folding.remember(state)
   set_facade_lines(state.facade_buf, edit.start_line, old_end, lines)
+  folding.restore(state)
   require('ipynb.lsp').sync_shadow_region(state, edit.start_line, old_end, lines, cell.type)
   cell.source = table.concat(lines, '\n')
   edit.end_line = edit.start_line + #lines - 1
@@ -1132,6 +1138,7 @@ local function global_undo_redo(state, cmd)
     vim.bo[state.facade_buf].modifiable = true
   end
 
+  require('ipynb.folding').remember(state)
   vim.api.nvim_buf_call(state.facade_buf, function()
     vim.cmd('silent! ' .. cmd)
   end)
@@ -1157,6 +1164,7 @@ function M.refresh_after_undo(state)
   local cells_mod = require('ipynb.cells')
   cells_mod.sync_cells_from_facade(state)
   cells_mod.place_markers(state)
+  require('ipynb.folding').restore(state)
   require('ipynb.state').mark_if_unsaved(state)
 
   -- Correct cursor position if it landed on a cell border after undo/redo
