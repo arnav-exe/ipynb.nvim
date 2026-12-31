@@ -10,6 +10,8 @@ import shutil
 import sys
 from importlib.util import find_spec
 
+CHOOSE = "Install the kernel again, or choose another one with :NotebookSetKernel"
+
 
 def fail(problem, advice=f"Run: {sys.executable} -m pip install jupyter_client ipykernel"):
     print(" ".join(problem.split()), advice, sep="\n")
@@ -24,18 +26,19 @@ except ImportError as error:
 
 try:
     command = get_kernel_spec(name).argv
+    program = command[0]
 except NoSuchKernel:
     if name == "python3":
         fail("ipykernel is not installed")
     fail(f"the kernel {name} is not installed",
          "Install it, or choose one from :NotebookListKernels with :NotebookSetKernel")
+except Exception as error:
+    fail(f"the kernel {name} is damaged: {error}", CHOOSE)
 
-program = command[0]
 # jupyter_client starts these with the Python that it runs in
 if program in ("python", "python3", "python%d.%d" % sys.version_info[:2]):
     program = sys.executable
 if not shutil.which(program):
-    fail(f"the program of the kernel {name} does not exist: {program}",
-         "Install the kernel again, or choose another one with :NotebookSetKernel")
+    fail(f"the program of the kernel {name} does not exist: {program}", CHOOSE)
 if program == sys.executable and "ipykernel_launcher" in command and not find_spec("ipykernel"):
     fail("ipykernel is not installed")

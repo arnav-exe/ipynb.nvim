@@ -462,8 +462,8 @@ Disable with `kernel.show_status = false` in setup.
 
 **Health check**
 
-Run `:checkhealth ipynb` in a notebook to see whether its kernel can start, with which Python, and whether figures can be shown.
-Outside a notebook, it checks the Python for the current folder. It runs that Python to look for the packages, but starts no kernel.
+Run `:checkhealth ipynb` in a notebook to see whether its kernel can start, with which Python, and whether figures can be shown. It runs that Python to look for the packages, but starts no kernel.
+Outside a notebook, it only names a virtual environment that it finds in the current folder or above, and does not run it. Open a notebook for the full check.
 
 **No highlighting**
 

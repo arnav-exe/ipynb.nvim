@@ -92,6 +92,10 @@ local function check_python()
   local state = states.get(buf) or states.get_from_edit_buf(buf)
   local kernel = require('ipynb.kernel')
   local python, source = kernel.get_python_info(state and state.source_path or vim.fn.getcwd() .. '/')
+  local current = state and state.kernel
+  if current and current.job_id and not current.lost then
+    python, source = current.python_path, 'in use' -- :NotebookKernelStart can be given another one
+  end
 
   if not python then
     health.error('No kernel can start: Python not found', {
@@ -106,14 +110,32 @@ local function check_python()
   end
   health.ok(('Python for kernels: %s (%s)'):format(python, source))
 
+  if source == 'in use' and current.connected then
+    health.ok('A kernel is running')
+    return
+  elseif not state and source == 'venv' then
+    -- It can have come with a downloaded folder, in which somebody only wants to read a file
+    health.info('This Python was not run. To see whether a kernel can start with it, open a notebook and run '
+      .. '`:checkhealth ipynb` there')
+    return
+  end
+
   local name = kernel.get_kernel_name(state or {})
-  local result = vim.system({ python, plugin_root .. '/python/check_kernel.py', name }, { text = true }):wait(10000)
+  local cmd = { python, plugin_root .. '/python/check_kernel.py', name }
+  local result = { stdout = '', stderr = '' }
+  -- In a process group of its own, so that everything it has started can be stopped too
+  local started, process = pcall(vim.system, cmd, { text = true, detach = true }, function(r) result = r end)
+  if started and not vim.wait(10000, function() return result.code ~= nil end, nil, true) then
+    vim.uv.kill(-process.pid, 'sigkill')
+  end
   if result.code == 0 then
     health.ok(('jupyter_client and the kernel %s are installed'):format(name))
     return
   end
   local problem, advice = result.stdout:match('^([^\n]+)\n([^\n]+)')
-  health.error('No kernel can start: ' .. (problem or result.stderr:match('([^\n]+)%s*$') or 'Python gave no answer'), {
+  problem = problem or result.stderr:match('([^\n]+)%s*$')
+    or (started and 'Python gave no answer' or "Python can't be run")
+  health.error('No kernel can start: ' .. problem, {
     advice or 'Choose another Python with kernel.python_path in your config',
   })
 end

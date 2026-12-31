@@ -19,10 +19,10 @@ end
 
 local config = require('ipynb.config').get()
 
----Write an executable shell script
-local function script(path, line)
+---Write an executable script
+local function script(path, line, shell)
   vim.fn.mkdir(vim.fs.dirname(path), 'p')
-  vim.fn.writefile({ '#!/bin/sh', line }, path)
+  vim.fn.writefile({ '#!' .. (shell or '/bin/sh'), line }, path)
   vim.fn.setfperm(path, 'rwx------')
   return path
 end
@@ -82,7 +82,7 @@ h.run_test('missing_packages_are_an_error_with_the_command_that_installs_them', 
   assert_lacks(text, 'ERROR')
 end)
 
-h.run_test('the_python_is_the_one_of_the_notebook_or_of_the_current_folder', function()
+h.run_test('the_python_is_the_one_of_the_notebook', function()
   config.kernel.python_path = nil
   local folder = open('python3')
   local python = python_without('ipykernel', folder .. '/.venv/bin/python')
@@ -90,13 +90,41 @@ h.run_test('the_python_is_the_one_of_the_notebook_or_of_the_current_folder', fun
   h.feedkeys('\r')
   h.assert_true(h.is_in_edit_float(), 'The cell should be open')
   assert_has(report(), python .. ' (venv)')
+end)
+
+h.run_test('a_python_that_came_with_a_folder_runs_only_for_a_notebook', function()
+  config.kernel.python_path = nil
+  local folder = open('python3')
+  local python = script(folder .. '/.venv/bin/python', 'echo >> "$0.ran"; exit 1')
+  assert_has(report(), 'ERROR No kernel can start')
+  h.assert_eq(vim.fn.delete(python .. '.ran'), 0, 'It should have been run')
 
   h.close_all_notebooks()
   vim.cmd('enew')
-  assert_lacks(report(), python)
   vim.cmd.cd(folder)
-  assert_has(report(), python .. ' (venv)')
+  local text = report()
   vim.cmd.cd('-')
+  assert_has(text, python .. ' (venv)')
+  assert_has(text, 'open a notebook and run `:checkhealth ipynb` there')
+  assert_lacks(text, 'ERROR')
+  h.assert_eq(vim.fn.filereadable(python .. '.ran'), 0, 'It should not have been run')
+end)
+
+h.run_test('a_kernel_in_use_counts_and_not_the_python_that_would_be_used', function()
+  config.kernel.python_path = python_without('jupyter_client')
+  open('python3')
+  local state = h.get_state()
+  state.kernel = { job_id = 0, connected = true, python_path = procs.python }
+  local text = report()
+  assert_has(text, procs.python .. ' (in use)')
+  assert_has(text, 'OK A kernel is running')
+  assert_lacks(text, 'ERROR')
+
+  state.kernel.connected = false -- it is still starting
+  assert_has(report(), 'OK jupyter_client and the kernel python3 are installed')
+
+  state.kernel = nil
+  assert_has(report(), 'ERROR No kernel can start')
 end)
 
 h.run_test('the_kernel_of_the_notebook_must_exist', function()
@@ -108,6 +136,8 @@ h.run_test('the_kernel_of_the_notebook_must_exist', function()
     gone = { '/nonexistent/julia' },
     other = { 'sh' },
     same_python = { 'python', unpack(launcher) },
+    empty = {},
+    damaged = {},
   }) do
     local dir = jupyter_path .. '/kernels/' .. name
     vim.fn.mkdir(dir, 'p')
@@ -119,7 +149,10 @@ h.run_test('the_kernel_of_the_notebook_must_exist', function()
     gone = 'ERROR No kernel can start: the program of the kernel gone does not exist: /nonexistent/julia',
     other = 'OK jupyter_client and the kernel other are installed',
     same_python = 'OK jupyter_client and the kernel same_python are installed',
+    empty = 'ERROR No kernel can start: the kernel empty is damaged',
+    damaged = 'ERROR No kernel can start: the kernel damaged is damaged',
   }
+  vim.fn.writefile({ '{ "argv"' }, jupyter_path .. '/kernels/damaged/kernel.json')
   for name, line in pairs(expected) do
     open(name)
     assert_has(report(), line)
@@ -137,6 +170,7 @@ h.run_test('a_python_that_does_not_work_is_an_error', function()
   for path, problem in pairs({
     ['/nonexistent/python'] = '/nonexistent/python (config) is not executable',
     [script(vim.fn.tempname(), 'exit 3')] = 'Python gave no answer',
+    [script(vim.fn.tempname(), '', '/nonexistent/interpreter')] = "Python can't be run",
     [script(vim.fn.tempname(), 'echo "SyntaxError: invalid syntax" >&2; exit 1')] = 'SyntaxError: invalid syntax',
   }) do
     config.kernel.python_path = path
@@ -145,6 +179,7 @@ h.run_test('a_python_that_does_not_work_is_an_error', function()
     assert_has(text, 'ERROR No kernel can start: ')
     assert_has(text, problem)
     assert_has(text, 'kernel.python_path in your config')
+    assert_has(text, 'Configuration loaded')
   end
 
   config.kernel.python_path = nil
@@ -157,6 +192,20 @@ h.run_test('a_python_that_does_not_work_is_an_error', function()
   vim.env.PATH = path
   vim.cmd.cd('-')
   assert_has(text, 'ERROR No kernel can start: Python not found')
+end)
+
+h.run_test('a_python_that_hangs_is_stopped_with_everything_it_started', function()
+  local python = script(vim.fn.tempname(), 'sleep 600 & echo $! > "$0.pid"; wait')
+  config.kernel.python_path = python
+  open('python3')
+  local wait = vim.wait
+  vim.wait = function(ms, ...) return wait(ms == 10000 and 1000 or ms, ...) end
+  local reported, text = pcall(report)
+  vim.wait = wait
+  assert(reported, text)
+  assert_has(text, 'ERROR No kernel can start: Python gave no answer')
+  local child = tonumber(vim.fn.readfile(python .. '.pid')[1])
+  h.assert_true(procs.wait_exit(child, 2000), 'The child should be stopped')
 end)
 
 h.run_test('figures_need_a_terminal_and_imagemagick', function()
