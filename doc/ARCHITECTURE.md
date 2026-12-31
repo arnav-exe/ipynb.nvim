@@ -1239,7 +1239,7 @@ end
 
 **Limits, for cells that print without end:**
 
-1. `draw_texts()` draws at most 200 rows of the text between two figures, otherwise the first and the last 20. Every row of an extmark needs memory, and each new output draws all of them again.
+1. `draw_texts()` draws at most 60 rows of the text between two figures, otherwise the first and the last 20. Every row of an extmark needs memory, and each new output draws all of them again.
 2. `append_output()` limits what a cell keeps (`MOST_KEPT`). When that is reached, the outputs so far stay as they are, and only the end of what follows is kept. An output between the two says how much is missing.
 3. `kernel_bridge.py` always reads what the kernel sends, because ZMQ drops messages of a client that does not. It passes on only a little output before Neovim confirms it (`output_received`), so nothing piles up in Neovim. If Neovim is already cutting the output of a run, the bridge drops all but the end of what waits, and sends how much that was (`missing`). It counts for each run, because a cell can wait for its next run while it prints. Replies, input requests and errors in commands do not wait behind output. The end of a cell does, so that it never comes before the cell's last output.
 

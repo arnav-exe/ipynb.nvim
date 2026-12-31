@@ -467,7 +467,7 @@ h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
   end)
 end)
 
----What is drawn of an output with more than 200 numbered lines
+---What is drawn of an output with more than 60 numbered lines
 ---@param text string In front of each number
 ---@param count number
 ---@param notice string|nil Row that says how much is missing
@@ -1003,19 +1003,19 @@ local function numbered(text, first, last)
 end
 
 h.run_test('only_the_first_and_last_lines_of_a_long_output_are_drawn', function()
-  local lines = numbered('line ', 1, 201)
+  local lines = numbered('line ', 1, 61)
   local state = open_with_outputs({
-    numbered('line ', 1, 200), lines,
+    numbered('line ', 1, 60), lines,
     { output_type = 'execute_result', metadata = vim.empty_dict(), data = { ['text/plain'] = lines } },
     { output_type = 'error', ename = 'E', evalue = 'line 1', traceback = { (lines:gsub('^line 1\n', ''):gsub('^', '\27[31m')) } },
     ('é'):rep(100000),
   })
   local rows = vim.split(drawn(state), ', ')
-  h.assert_eq(rows[1], (numbered('line ', 1, 200):gsub('\n', '/'):gsub('/$', '')), '200 lines are drawn')
-  h.assert_eq(rows[2] .. ', ' .. rows[3], long_output('line ', 201))
+  h.assert_eq(rows[1], (numbered('line ', 1, 60):gsub('\n', '/'):gsub('/$', '')), '60 lines are drawn')
+  h.assert_eq(rows[2] .. ', ' .. rows[3], long_output('line ', 61))
   local result = rows[4] .. ', ' .. rows[5]
-  h.assert_eq(result, 'Out: ' .. long_output('line ', 201):gsub('/line', '/     line'))
-  h.assert_eq(rows[6] .. ', ' .. rows[7], 'E: ' .. long_output('line ', 201))
+  h.assert_eq(result, 'Out: ' .. long_output('line ', 61):gsub('/line', '/     line'))
+  h.assert_eq(rows[6] .. ', ' .. rows[7], 'E: ' .. long_output('line ', 61))
   h.assert_true(#rows[8] < 11000, 'The part of a row that fits in no window should not be drawn')
   h.assert_true(rows[8]:find('^[é]+$') ~= nil and vim.fn.strchars(rows[8]) * 2 == #rows[8], 'A character was cut in half')
 

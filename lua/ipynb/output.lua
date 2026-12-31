@@ -617,7 +617,7 @@ end
 
 -- Of text with more rows than this only the first and the last few are drawn. Each row needs memory,
 -- and Neovim cannot scroll through virtual lines anyway.
-local MAX_ROWS, SHOWN_ROWS = 200, 20
+local MAX_ROWS, SHOWN_ROWS = 60, 20
 -- Rows are cut after this many bytes, which is more than fits in a window
 local MAX_ROW_BYTES = 10000
 
