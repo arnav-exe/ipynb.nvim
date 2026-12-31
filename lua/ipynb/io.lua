@@ -771,6 +771,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
   end
 
   local kernel_mod = require('ipynb.kernel')
+  kernel_mod.forget_cut_cells(state)
   local any_dropped = false
   for _, cell in ipairs(cells) do
     local old = cell.id and old_by_id[cell.id]

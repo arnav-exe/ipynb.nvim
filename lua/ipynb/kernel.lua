@@ -15,7 +15,7 @@ local M = {}
 ---@field attached boolean|nil Whether somebody else started that kernel, and the notebook only connected to it
 ---@field language string|nil Language of that kernel, as its kernelspec spells it
 ---@field execution_state string Current state: "idle", "busy", "starting"
----@field pending_cells table<string, {cell_id: string, started_ns: number|nil, run: number|nil}> Cells waiting for execution, and the last run they wait for
+---@field pending_cells table<string, {cell_id: string, started_ns: number|nil, run: number|nil, ended: number|nil}> Cells waiting for execution, the last run they wait for, and the last one that has ended
 ---@field last_run number|nil Number of the run that was requested last. The numbers go on after a restart
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
@@ -218,7 +218,7 @@ local function reset_execution(state, last_run)
   local waiting = {}
   for id, pending in pairs(state.kernel.pending_cells or {}) do
     if last_run and pending.run and pending.run > last_run then
-      waiting[id] = { cell_id = id, run = pending.run }
+      waiting[id] = { cell_id = id, run = pending.run, ended = last_run }
     end
   end
   state.kernel.execution_state = "idle"
@@ -403,6 +403,20 @@ local function send_waiting_cells(state)
   end
 end
 
+---Before a reload, forget the cells that wait for the kernel to start but were cut or converted.
+---The file can bring them back with other code.
+---@param state NotebookState
+function M.forget_cut_cells(state)
+  local kernel = state.kernel
+  if not kernel then return end
+  kernel.waiting_cells = vim.tbl_filter(function(run)
+    local _, cell = find_message_cell(state, run)
+    if cell and cell.execution_state == "queued" then return true end
+    kernel.pending_cells[run.cell_id] = nil
+    return false
+  end, kernel.waiting_cells)
+end
+
 ---Hand what a cell runs and waits for over to the cell that takes its place in a reload. Output
 ---belongs to the code that was run, so runs of other code are cut off, although the kernel goes on.
 ---@param state NotebookState
@@ -446,9 +460,8 @@ function M.hand_over_runs(state, old, cell)
   local shown = sources[old.run] ~= nil
   if last_run then
     cell.run, cell.last_run, cell.run_sources = old.run, last_run, sources
-    -- The run on display has ended if the cell waits for a later one
-    local ended = old.execution_state == "queued" and old.run < old.last_run
-    waits = last_run > old.run or not ended
+    local pending = kernel.pending_cells[old.id]
+    waits = last_run > (pending and pending.ended or 0)
   end
   if waits then
     cell.execution_state = shown and old.execution_state or "queued"
@@ -604,7 +617,8 @@ local function handle_message(state, msg)
       if msg.cell_id and type(msg.cell_id) == "string" then
         local pending = kernel.pending_cells[msg.cell_id]
         local run_again = pending and pending.run and type(msg.run) == "number" and msg.run < pending.run
-        kernel.pending_cells[msg.cell_id] = run_again and { cell_id = msg.cell_id, run = pending.run } or nil
+        kernel.pending_cells[msg.cell_id] = run_again
+          and { cell_id = msg.cell_id, run = pending.run, ended = msg.run } or nil
       end
     end
 

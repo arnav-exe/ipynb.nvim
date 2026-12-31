@@ -278,6 +278,22 @@ for _, case in ipairs({
     edit(1, NEW)
     press(state, 1, '<C-CR>')
   end, at_once = 'busy [1] old 1', dropped = true, shown = 'idle [1] ' .. SAVED },
+  { name = 'text_changed_and_the_first_run_has_ended', act = function(state)
+    press(state, 1, '<C-CR>')
+    press(state, 2, '<C-CR>')
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'queued [1] ' .. SAVED)
+  end, dropped = true, shown = 'new [1] ' .. SAVED },
+  { name = 'text_changed_and_the_first_run_was_ended_by_a_restart', act = function(state)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] old 1')
+    vim.cmd('NotebookKernelRestart')
+    press(state, 2, '<C-CR>')
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 2, 'busy [1]')
+  end, dropped = true, shown = 'new [ ]' },
   { name = 'text_changed_back_between_two_runs', act = function(state)
     edit(1, NEW)
     press(state, 1, '<C-CR>')
@@ -310,6 +326,25 @@ for _, case in ipairs({
     press(state, 1, '<C-CR>')
     h.assert_eq(shown(state.cells[1]), 'queued [9] ' .. SAVED)
   end, dropped = true, shown = 'new [9] ' .. SAVED },
+  { name = 'cut_cell_waiting_for_the_kernel', starting = true, act = function(state)
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    press(state, 1, 'dd')
+    h.assert_eq(#state.cells, 1)
+  end, shown = 'new [9] ' .. SAVED },
+  { name = 'converted_cell_waiting_for_the_kernel', starting = true, act = function(state)
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    press(state, 1, '\\km')
+    h.assert_eq(state.cells[1].type, 'markdown')
+  end, shown = 'new [9] ' .. SAVED },
+  { name = 'cell_waiting_twice_with_changed_text', act = function(state)
+    press(state, 2, '<C-CR>')
+    press(state, 1, '<C-CR>')
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    h.assert_eq(shown(state.cells[1]), 'queued [ ]')
+  end, at_once = 'queued [ ]', dropped = true, shown = 'idle [2] ' .. SAVED },
 }) do
   h.run_test('reload_during_a_run_' .. case.name, function()
     local state = open({ OLD, OTHER }, {
