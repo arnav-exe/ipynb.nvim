@@ -34,16 +34,18 @@ local cells_mod = require('ipynb.cells')
 inspector.get_identifier_at_cursor = function(state)
   return vim.fn.expand('<cword>'), cells_mod.get_cell_at_line(state, vim.fn.line('.') - 1)
 end
-inspector.get_cell_identifiers = function()
-  return NAMES
-end
 
 ---Open a notebook that defines names in cell 1 and uses one per line in cell 2, start its kernel,
 ---run cell 1, and put the cursor on the first line of cell 2.
+---@param definitions string[]|nil
+---@param names string[]|nil
 ---@return integer first_row 1-indexed
-local function open_and_run()
+---@return NotebookState state
+local function open_and_run(definitions, names)
+  names = names or NAMES
+  inspector.get_cell_identifiers = function() return names end
   local cells = {}
-  for i, source in ipairs({ DEFINITIONS, NAMES }) do
+  for i, source in ipairs({ definitions or DEFINITIONS, names }) do
     cells[i] = {
       cell_type = 'code',
       id = 'cell-' .. i,
@@ -70,7 +72,7 @@ local function open_and_run()
 
   local first_row = cells_mod.get_content_range(state, 2) + 1
   vim.api.nvim_win_set_cursor(0, { first_row, 0 })
-  return first_row
+  return first_row, state
 end
 
 ---Wait for a popup and return its title and text.
@@ -144,6 +146,104 @@ h.run_test('inspector_shows_types', function()
   h.feedkeys('q')
 
   h.assert_eq(rest_on(row, 'x'), 'x: int', 'Automatic hover')
+end)
+
+---Open a notebook with a name `slow`, which the kernel can only show when a file exists.
+---@param run fun(row: integer, state: NotebookState, go: string, messages: string[], wait_asked: fun()) wait_asked waits until the kernel tries to show `slow`
+local function with_slow_name(run)
+  local asked, go = vim.fn.tempname(), vim.fn.tempname()
+  local row, state = open_and_run({
+    'import os, time',
+    'class Slow:',
+    '    def __repr__(self):',
+    ('        open(%q, "w").close()'):format(asked),
+    ('        while not os.path.exists(%q): time.sleep(0.05)'):format(go),
+    '        return "slow value"',
+    'slow, x, y = Slow(), 5, 6',
+  }, { 'slow', 'x', 'y' })
+  local notify, messages = vim.notify, {}
+  vim.notify = function(msg) messages[#messages + 1] = msg end
+  local passed, err = pcall(run, row, state, go, messages, function()
+    assert(vim.wait(10000, function() return vim.fn.filereadable(asked) == 1 end, 20), 'The kernel should inspect the name')
+    vim.fn.delete(asked)
+    vim.wait(200) -- what the kernel says about its state arrives
+  end)
+  vim.notify = notify
+  vim.fn.writefile({}, go)
+  assert(passed, err)
+end
+
+---Titles of the popups about a name, in alphabetical order
+local function popups()
+  local titles = {}
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local config = vim.api.nvim_win_get_config(win)
+    titles[#titles + 1] = config.relative ~= '' and config.title and vim.trim(config.title[1][1]):match('^%w+: .*') or nil
+  end
+  table.sort(titles)
+  return table.concat(titles, ', ')
+end
+
+h.run_test('the_newest_inspection_waits_for_a_slow_one', function()
+  with_slow_name(function(row, _, go, messages, wait_asked)
+    h.feedkeys('<leader>kh')
+    wait_asked()
+    for i = 1, 2 do
+      vim.api.nvim_win_set_cursor(0, { row + i, 0 })
+      h.feedkeys('<leader>kh')
+    end
+    vim.wait(300)
+    h.assert_eq(popups(), '')
+    vim.fn.writefile({}, go)
+    vim.wait(5000, function() return popups() == 'slow: Slow, y: int' end, 20)
+    vim.wait(300)
+    h.assert_eq(popups(), 'slow: Slow, y: int')
+    h.assert_eq(#messages, 0, vim.inspect(messages))
+  end)
+end)
+
+h.run_test('an_interrupt_ends_an_inspection_and_the_one_that_waits', function()
+  with_slow_name(function(row, state, _, messages, wait_asked)
+    for _, key in ipairs({ '<leader>kh', '<leader>kv' }) do
+      for _ = 1, 5 do
+        h.feedkeys(key)
+      end
+      wait_asked()
+      local start = vim.uv.hrtime()
+      h.feedkeys('<C-c>')
+      assert(vim.wait(10000, function() return state.kernel.execution_state == 'idle' end, 5), 'The kernel should be free')
+      local seconds = (vim.uv.hrtime() - start) / 1e9
+      h.assert_true(seconds < 2, ('After %s, the interrupt took %.1f s'):format(key, seconds))
+      vim.wait(300)
+      h.assert_eq(state.kernel.execution_state, 'idle', 'The kernel should not go on with another one')
+      h.assert_eq(popups(), '')
+    end
+    messages = vim.tbl_filter(function(msg) return not msg:find('^Inspecting') end, messages)
+    h.assert_eq(table.concat(messages, ', '), 'Kernel interrupted, Kernel interrupted')
+    vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+    h.assert_eq(press('<leader>kh'), 'x: int')
+  end)
+end)
+
+h.run_test('a_kernel_that_does_not_answer_an_inspection_is_busy', function()
+  with_slow_name(function(row, _, go, messages, wait_asked)
+    h.feedkeys('<leader>kh')
+    wait_asked()
+    vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+    h.feedkeys('<leader>kh')
+    local busy = "Kernel is busy: it can't inspect variables now"
+    assert(vim.wait(8000, function() return #messages == 2 end, 20), vim.inspect(messages))
+    h.assert_eq(messages[1], 'Inspection failed: the kernel does not answer')
+    h.assert_eq(messages[2], busy)
+    h.feedkeys('<leader>kh')
+    vim.wait(200)
+    h.assert_eq(messages[3], busy)
+
+    vim.fn.writefile({}, go)
+    vim.wait(500)
+    h.assert_eq(popups(), '', 'The late answer should not open a popup')
+    h.assert_eq(press('<leader>kh'), 'x: int')
+  end)
 end)
 
 if h.summary() then

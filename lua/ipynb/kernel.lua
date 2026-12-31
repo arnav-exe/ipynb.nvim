@@ -18,6 +18,8 @@ local M = {}
 ---@field last_run number|nil Number of the run that was requested last. The numbers go on after a restart
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
+---@field inspecting {request_id: string, callback: fun(reply: table)}|nil The inspection that has no answer yet
+---@field next_inspection fun()|nil Starts the inspection that waits for it
 ---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
 ---@field received number|nil Size of the outputs that the bridge has not been told about yet
 ---@field lost boolean|nil Whether the connection to a kernel that somebody else started is broken
@@ -40,7 +42,6 @@ local function create_kernel_state()
     cell_index_by_id = {},
     callbacks = {
       complete = nil,
-      inspect = {},
       ping = nil,
       is_alive = nil,
     },
@@ -193,6 +194,13 @@ local function start_execution_clock(state, msg)
     vim.defer_fn(tick, 1000)
   end
   vim.defer_fn(tick, 1000)
+end
+
+---Forget the inspections that have no answer yet
+---@param state NotebookState
+local function drop_inspections(state)
+  state.kernel.inspecting = nil
+  state.kernel.next_inspection = nil
 end
 
 local function redraw_execution(state)
@@ -707,10 +715,8 @@ local function handle_message(state, msg)
     end
 
   elseif msg_type == "inspect_reply" then
-    local request_id = msg.request_id
-    if request_id and kernel.callbacks.inspect[request_id] then
-      kernel.callbacks.inspect[request_id](msg)
-      kernel.callbacks.inspect[request_id] = nil
+    if kernel.inspecting and kernel.inspecting.request_id == msg.request_id then
+      kernel.inspecting.callback(msg)
     end
 
   elseif msg_type == "pong" then
@@ -897,6 +903,7 @@ function M.start_bridge(state, python_path)
   state.kernel.restarting = nil
   state.kernel.restarts = nil
   state.kernel.lost = nil
+  drop_inspections(state)
   return true
 end
 
@@ -1154,6 +1161,7 @@ function M.interrupt(state)
   if state.kernel and state.kernel.starting then
     reset_execution(state) -- nothing runs yet, but cells may be waiting
   elseif state.kernel and state.kernel.job_id then
+    drop_inspections(state)
     send_command(state, { action = "interrupt" })
   end
 end
@@ -1182,6 +1190,7 @@ function M.restart(state, clear_outputs)
       require("ipynb.visuals").render_all(state)
     end
     if state.kernel.job_id and not state.kernel.lost then
+      drop_inspections(state)
       state.kernel.restarts = state.kernel.restarts or {}
       table.insert(state.kernel.restarts, state.kernel.last_run or 0)
       send_command(state, { action = "restart" })
@@ -1347,23 +1356,25 @@ function M.complete(state, code, cursor_pos, callback)
   })
 end
 
----Request variable/object inspection from kernel (language-agnostic)
+---Start an inspection as soon as the one before it has been answered. At most one waits, the newest:
+---the kernel would work through all of them, and each can take long.
 ---@param state NotebookState
----@param code string Code/identifier to inspect
----@param cursor_pos number|nil Cursor position (defaults to end of code)
----@param callback function Callback with inspect result
----@param request_id string|nil Optional request ID (auto-generated if not provided)
-function M.inspect(state, code, cursor_pos, callback, request_id)
-  if not state.kernel or not state.kernel.connected then
-    callback({ found = false, data = {}, metadata = {} })
-    return
+---@param start fun()
+local function inspect_in_turn(state, start)
+  if state.kernel.inspecting then
+    state.kernel.next_inspection = start
+  else
+    start()
   end
+end
 
-  cursor_pos = cursor_pos or #code
-  request_id = request_id or (code .. "_" .. tostring(vim.loop.hrtime()))
-
-  state.kernel.callbacks.inspect[request_id] = callback
-
+---@param state NotebookState
+---@param code string
+---@param cursor_pos number
+---@param callback fun(reply: table)
+local function send_inspection(state, code, cursor_pos, callback)
+  local request_id = code .. "_" .. tostring(vim.uv.hrtime())
+  state.kernel.inspecting = { request_id = request_id, callback = callback }
   send_command(state, {
     action = "inspect",
     code = code,
@@ -1373,63 +1384,76 @@ function M.inspect(state, code, cursor_pos, callback, request_id)
   })
 end
 
----Inspect multiple identifiers and collect results
+---@param state NotebookState
+local function end_inspection(state)
+  local start = state.kernel.next_inspection
+  drop_inspections(state)
+  if start then
+    start()
+  end
+end
+
+---Check if a variable can be inspected: a busy kernel answers later, unless it is busy with an inspection
+---@param state NotebookState
+---@return boolean
+function M.can_inspect(state)
+  return not M.is_busy(state) or state.kernel.inspecting ~= nil
+end
+
+---Request variable/object inspection from kernel (language-agnostic)
+---@param state NotebookState
+---@param code string Code/identifier to inspect
+---@param cursor_pos number|nil Cursor position (defaults to end of code)
+---@param callback function Callback with inspect result. Not called if a newer inspection or an interrupt comes first
+function M.inspect(state, code, cursor_pos, callback)
+  if not state.kernel or not state.kernel.connected then
+    callback({ found = false, data = {}, metadata = {} })
+    return
+  end
+
+  inspect_in_turn(state, function()
+    send_inspection(state, code, cursor_pos or #code, function(reply)
+      end_inspection(state)
+      callback(reply)
+    end)
+  end)
+end
+
+---Inspect multiple identifiers, one after the other, and collect results
 ---@param state NotebookState
 ---@param identifiers string[] List of identifiers to inspect
----@param callback function Callback with results
----@param timeout number|nil Timeout in ms (default 5000)
+---@param callback function Callback with results. Not called if a newer inspection or an interrupt comes first
+---@param timeout number|nil Time in ms after which no further identifier is inspected (default 5000)
 function M.inspect_batch(state, identifiers, callback, timeout)
-  if not state.kernel or not state.kernel.connected then
+  if not state.kernel or not state.kernel.connected or #identifiers == 0 then
     callback({})
     return
   end
 
-  if #identifiers == 0 then
-    callback({})
-    return
-  end
-
-  timeout = timeout or 5000
-  local results = {}
-  local pending = #identifiers
-  local completed = false
-
-  local timer = vim.uv.new_timer()
-  if timer then
-    timer:start(timeout, 0, vim.schedule_wrap(function()
-      if not completed then
-        completed = true
-        timer:stop()
-        timer:close()
-        callback(results)
-      end
-    end))
-  end
-
-  for _, ident in ipairs(identifiers) do
-    local request_id = ident .. "_" .. vim.loop.hrtime()
-    M.inspect(state, ident, #ident, function(reply)
-      if completed then return end
-
-      results[ident] = {
-        found = reply.found,
-        sections = reply.sections or {},
-        data = reply.data or {},
-        metadata = reply.metadata or {},
-        busy = reply.busy,
-      }
-
-      pending = pending - 1
-      if pending == 0 then
-        completed = true
-        if timer then
-          timer:stop()
-          timer:close()
+  inspect_in_turn(state, function()
+    local results = {}
+    local last_start = vim.uv.now() + (timeout or 5000)
+    local function inspect_next(i)
+      local ident = identifiers[i]
+      send_inspection(state, ident, #ident, function(reply)
+        results[ident] = {
+          found = reply.found,
+          sections = reply.sections or {},
+          data = reply.data or {},
+          metadata = reply.metadata or {},
+          busy = reply.busy,
+          error = reply.error,
+        }
+        if i < #identifiers and not reply.busy and not reply.error and vim.uv.now() < last_start then
+          inspect_next(i + 1)
+        else
+          end_inspection(state)
+          callback(results)
         end
-        callback(results)
-      end
-    end, request_id)
-  end
+      end)
+    end
+    inspect_next(1)
+  end)
 end
 
 ---Ping the kernel bridge to check responsiveness

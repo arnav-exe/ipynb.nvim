@@ -861,6 +861,50 @@ def test_inspect_does_not_wait_for_a_cell_that_just_started():
         bridge.stop()
 
 
+def test_commands_do_not_wait_for_an_inspection():
+    """An object can take long to show itself."""
+    bridge = KernelBridgeTest()
+    try:
+        bridge.start()
+        bridge.wait_for_message("ready", timeout=5)
+        bridge.send({"action": "start", "kernel_name": "python3"})
+        bridge.wait_for_message("kernel_started", timeout=30)
+        bridge.send({
+            "action": "execute",
+            "code": "import time\nclass Slow:\n    def __repr__(self):\n        for _ in range(100): time.sleep(0.1)\nslow, x = Slow(), 5",
+            "cell_id": "cell-0",
+        })
+        while bridge.wait_for_message("status", timeout=10).get("duration_ms") is None:
+            pass
+        time.sleep(0.2)
+
+        def inspect(name):
+            bridge.send({"action": "inspect", "code": name, "cursor_pos": len(name), "request_id": name})
+
+        inspect("slow")
+        time.sleep(0.5)
+        started = time.time()
+        bridge.send({"action": "ping"})
+        assert bridge.wait_for_message("pong", timeout=10)
+        inspect("x")  # The kernel is not asked, so an interrupt leaves nothing behind.
+        reply = bridge.wait_for_message("inspect_reply", timeout=10)
+        assert reply["request_id"] == "x" and reply["busy"], reply
+        bridge.send({"action": "interrupt"})
+        assert bridge.wait_for_message("interrupted", timeout=10)
+        bridge.send({"action": "execute", "code": "print('next')", "cell_id": "cell-1"})
+        assert bridge.wait_for_message("output", timeout=10)["output"]["text"] == "next\n"
+        assert time.time() - started < 3, f"This took {time.time() - started:.1f} s"
+        while bridge.wait_for_message("status", timeout=10).get("duration_ms") is None:
+            pass
+        time.sleep(0.2)
+        inspect("x")
+        reply = bridge.wait_for_message("inspect_reply", timeout=10)
+        assert reply["request_id"] == "x" and reply["found"], reply
+        print("PASS: Commands do not wait for an inspection")
+    finally:
+        bridge.stop()
+
+
 def test_restart():
     """Test kernel restart."""
     bridge = KernelBridgeTest()
@@ -980,6 +1024,7 @@ def run_all_tests():
         test_interrupt,
         test_interrupt_ends_a_top_level_await,
         test_inspect_does_not_wait_for_a_cell_that_just_started,
+        test_commands_do_not_wait_for_an_inspection,
         test_restart,
     ]
 
