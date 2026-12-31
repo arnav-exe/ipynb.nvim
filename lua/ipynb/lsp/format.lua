@@ -90,6 +90,59 @@ function M.apply_edits_to_lines(lines, edits)
   return lines
 end
 
+---Start a range at its first line with text. A server counts the blank lines before a statement as a part of
+---it, together with the end of the statement before them, which can be in another cell.
+---@param range table LSP range for the shadow buffer (modified in place)
+---@param sent string[] The shadow buffer
+local function skip_blank_lines(range, sent)
+  local row = range.start.line
+  while row < range['end'].line and not sent[row + 1]:find('%S') do row = row + 1 end
+  if row > range.start.line then range.start = { line = row, character = 0 } end
+end
+
+---Get the edits for the lines of one cell. For the server, the cells are one file with blank lines between
+---them. It also replaces those after the last statement of a cell, up to the code of the next one.
+---@param edits table[] LSP TextEdit objects for the shadow buffer
+---@param sent string[] The shadow buffer when the server was asked
+---@param first number First line of the cell in it (0-indexed)
+---@param last number
+---@param encoding string Position encoding of the client
+---@return table[] edits For the lines of the cell, with columns in bytes
+local function edits_in_cell(edits, sent, first, last, encoding)
+  local function to_bytes(pos)
+    return { line = pos.line, character = vim.str_byteindex(sent[pos.line + 1] or '', encoding, pos.character, false) }
+  end
+  local max_trailing = require('ipynb.config').get().format.trailing_blank_lines
+  local inside = {}
+  for _, edit in ipairs(edits) do
+    local from, to, text = to_bytes(edit.range.start), to_bytes(edit.range['end']), edit.newText
+    if to.line > last then
+      local below = vim.list_slice(sent, last + 2, to.line)
+      table.insert(below, (sent[to.line + 1] or ''):sub(1, to.character))
+      if not table.concat(below):find('%S') then
+        to = { line = last, character = #sent[last + 1] }
+        local code, blank = text:match('^(.-)(%s*)$')
+        text = code .. ('\n'):rep(math.min(select(2, blank:gsub('\n', '')), max_trailing))
+      end
+    end
+    if from.line >= first and from.line <= last and to.line <= last then
+      from.line, to.line = from.line - first, to.line - first
+      table.insert(inside, { range = { start = from, ['end'] = to }, newText = text })
+    end
+  end
+  return inside
+end
+
+---Apply the edits of a formatter to a cell
+---@param state NotebookState
+---@param lines string[] The lines of the cell in the notebook
+---@param edits table[] See edits_in_cell
+---@return string[]|nil lines Nil if the edits would change a magic
+local function format_lines(state, lines, edits)
+  local edited = M.apply_edits_to_lines(magics.mask(state, lines), edits) -- they are for the text that the server has
+  return magics.unmask(state, lines, magics.keep_semicolon(state, lines, edited))
+end
+
 ---Tell the user that a cell was left alone
 ---@param refused boolean|nil
 local function notify_refused(refused)
@@ -171,9 +224,11 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
     local requested_buf, requested_line = state.edit_state.buf, state.edit_state.start_line
     sync_edit(state)
     local requested = cell.source
+    local sent = vim.api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
 
     -- Pass through to shadow buffer, apply edits to edit buffer
     local rewritten_params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
+    skip_blank_lines(rewritten_params.range, sent)
     local orig_handler = handler
     local wrapped_handler = function(err, result, ...)
       if err or not result or #result == 0 then
@@ -191,21 +246,14 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
           return
         end
         local edit_buf = edit_state.buf
-        local offset = requested_line -- lines above the cell can have been added or removed since
-        local translated = {}
-        for _, edit in ipairs(result) do
-          local e = vim.deepcopy(edit)
-          e.range.start.line = e.range.start.line - offset
-          e.range['end'].line = e.range['end'].line - offset
-          table.insert(translated, e)
-        end
+        local old_lines = vim.api.nvim_buf_get_lines(edit_buf, 0, -1, false)
+        -- Lines above the cell can have been added or removed since
+        local translated = edits_in_cell(result, sent, requested_line, requested_line + #old_lines - 1, client.offset_encoding)
 
         -- Apply edits to lines table, then set buffer
         -- (avoids apply_text_edits registering buffer with current window)
         if vim.api.nvim_buf_is_valid(edit_buf) and #translated > 0 then
-          -- The edits are for the text that the server has
-          local old_lines = vim.api.nvim_buf_get_lines(edit_buf, 0, -1, false)
-          local lines = magics.unmask(state, old_lines, M.apply_edits_to_lines(magics.mask(state, old_lines), translated))
+          local lines = format_lines(state, old_lines, translated)
           if not lines then
             notify_refused(true)
             if orig_handler then orig_handler(nil, {}) end
@@ -265,9 +313,12 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
   end
 
   local requested = vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false)
+  local sent = vim.api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
+  local first, last = cells_mod.get_content_range(state, start_cell_idx)
 
   -- Pass through to shadow buffer, but wrap handler to apply edits ourselves
   local rewritten_params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
+  skip_blank_lines(rewritten_params.range, sent)
   local orig_handler = handler
   local wrapped_handler = function(err, result, ...)
     if err or not result or #result == 0 then
@@ -286,15 +337,12 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
         if orig_handler then orig_handler(nil, {}) end
         return
       end
-      local uri, updates = rewritten_params.textDocument.uri, {}
-      local scratch = vim.api.nvim_create_buf(false, true)
-      local ok, reason = pcall(require('ipynb.lsp.action_edits').stage, state, { uri = uri },
-        { changes = { [uri] = result } }, client, scratch, updates)
-      vim.api.nvim_buf_delete(scratch, { force = true })
-      if ok then
-        require('ipynb.lsp.cell_edits').apply(state, updates)
-      else
-        vim.notify('Not formatted: ' .. reason:gsub('^.-:%d+: ', ''), vim.log.levels.WARN)
+      local old_lines = vim.list_slice(requested, first + 1, last + 1)
+      local lines = format_lines(state, old_lines, edits_in_cell(result, sent, first, last, client.offset_encoding))
+      if not lines then
+        notify_refused(true)
+      elseif not vim.deep_equal(lines, old_lines) then
+        require('ipynb.lsp.cell_edits').apply(state, { [start_cell_idx] = lines })
       end
 
       if orig_handler then orig_handler(nil, {}) end -- Empty result, we applied
@@ -354,6 +402,7 @@ function M.format_cell(state, cell_idx, callback, join_tick)
     return
   end
   local requested = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
+  local sent = vim.api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
 
   -- Ensure on-disk shadow file is up to date for servers that read from URI path.
   shadow.flush_shadow_write(state)
@@ -370,10 +419,11 @@ function M.format_cell(state, cell_idx, callback, join_tick)
       insertSpaces = vim.bo[state.shadow_buf].expandtab,
     },
   }
+  skip_blank_lines(params.range, sent)
 
   -- Request formatting from shadow buffer
   vim.lsp.buf_request(state.shadow_buf, 'textDocument/rangeFormatting', params,
-    function(err, result)
+    function(err, result, ctx)
       if err then
         vim.notify('Format error: ' .. tostring(err), vim.log.levels.ERROR)
         if callback then callback() end
@@ -400,23 +450,17 @@ function M.format_cell(state, cell_idx, callback, join_tick)
         return
       end
 
-      -- Translate coordinates: shadow buffer -> cell-relative (0-based)
-      local translated = {}
-      for _, edit in ipairs(result) do
-        local e = vim.deepcopy(edit)
-        e.range.start.line = e.range.start.line - content_start
-        e.range['end'].line = e.range['end'].line - content_start
-        -- Clamp to valid range (in case formatter returns out-of-range edits)
-        if e.range.start.line >= 0 then
-          table.insert(translated, e)
-        end
-      end
+      local encoding = vim.lsp.get_client_by_id(ctx.client_id).offset_encoding
+      local translated = edits_in_cell(result, sent, content_start, content_end, encoding)
 
       if #translated > 0 then
         -- Get current cell content and apply edits
         local old_lines = vim.api.nvim_buf_get_lines(state.facade_buf, current_start, current_end + 1, false)
         local new_lines = magics.mask(state, old_lines) -- the edits are for the text that the server has
         M.apply_edits_to_lines(new_lines, translated)
+
+        -- Trim leading blank lines, as formatters do at the top of a file
+        while #new_lines > 1 and not new_lines[1]:find('%S') do table.remove(new_lines, 1) end
 
         -- Trim trailing blank lines (formatters often add these, not useful in notebooks)
         local max_trailing = require('ipynb.config').get().format.trailing_blank_lines
@@ -435,7 +479,7 @@ function M.format_cell(state, cell_idx, callback, join_tick)
           end
         end
 
-        new_lines = magics.unmask(state, old_lines, new_lines)
+        new_lines = magics.unmask(state, old_lines, magics.keep_semicolon(state, old_lines, new_lines))
         if not new_lines then
           if callback then callback(nil, true) end
           return
