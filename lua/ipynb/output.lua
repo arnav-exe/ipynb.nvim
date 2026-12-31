@@ -1109,8 +1109,7 @@ function M.open_output_float(state, cell_idx)
   local row = math.floor((vim.o.lines - height) / 2)
   local col = math.floor((vim.o.columns - width) / 2)
 
-  -- Open float window. The user's own folding could look at every line of the text while it comes into the window. That is
-  -- the global value, so turn it off there, and put it back for other files.
+  -- Open float window, and put the text into it afterwards
   local empty = vim.api.nvim_create_buf(false, true)
   vim.bo[empty].bufhidden = 'wipe'
   local win = vim.api.nvim_open_win(empty, true, {
@@ -1125,10 +1124,8 @@ function M.open_output_float(state, cell_idx)
     title_pos = 'center',
   })
 
-  local foldmethod = vim.go.foldmethod
-  vim.wo[win].foldmethod = 'manual'
   vim.api.nvim_win_set_buf(win, buf)
-  vim.go.foldmethod = foldmethod
+  vim.wo[win][0].foldmethod = 'manual' -- No folds, but other files keep the user's own
 
   -- Window settings
   -- A wrapped placeholder row would split its image across two rows

@@ -302,19 +302,35 @@ for name, keys in pairs({
   end)
 end
 
-run_test('output_window_does_not_use_the_folds_of_the_user', function()
-  lua([[
-    vim.g.calls = 0
-    function _G.FoldLevel()
-      if vim.bo.filetype == 'notebook_output' then vim.g.calls = vim.g.calls + 1 end
-      return 0
-    end
-    vim.cmd('set foldmethod=expr foldexpr=v:lua.FoldLevel()')
-  ]])
+run_test('output_window_has_no_folds', function()
   press(':e one.ipynb<CR>', ']]:NotebookOutput<CR>')
-  h.assert_eq(lua('return vim.bo.filetype .. " " .. vim.wo.foldmethod .. " " .. vim.go.foldmethod'), 'notebook_output manual expr')
-  h.assert_eq(lua('return vim.g.calls'), 0, 'With a long output this would be slow')
+  h.assert_eq(lua('return vim.bo.filetype .. " " .. vim.wo.foldmethod .. " " .. vim.go.foldmethod'), 'notebook_output manual marker')
 end)
+
+for name, action in pairs({ error = 'error("from the user")', split = 'vim.cmd("belowright new")' }) do
+  run_test('other_files_do_not_get_the_options_after_an_autocommand_of_the_output_window: ' .. name, function()
+    local expected = options()
+    press(':e one.ipynb<CR>', ']]')
+    lua(([[
+      vim.api.nvim_create_autocmd('BufEnter', { callback = function()
+        if vim.bo.filetype == 'notebook_output' and not vim.g.output then
+          vim.g.output = vim.api.nvim_get_current_win()
+          %s
+          vim.g.split = vim.api.nvim_get_current_win()
+        end
+      end })
+      pcall(vim.cmd, 'NotebookOutput')
+    ]]):format(action))
+    for _, win in ipairs({ 'output', 'split' }) do
+      if lua('return vim.g[...] ~= nil', win) then
+        press((':call win_gotoid(g:%s)<CR>'):format(win), ':tabnew other.txt<CR>')
+        assert_options(expected, 'from the window ' .. win)
+        press(':tabclose<CR>')
+      end
+    end
+    h.assert_eq(lua('return vim.g.split ~= nil'), name == 'split')
+  end)
+end
 
 run_test('foldmethod_can_be_set_in_other_files', function()
   press(':e one.ipynb<CR>', ':split other.txt<CR>', ':set foldmethod=expr<CR>')
