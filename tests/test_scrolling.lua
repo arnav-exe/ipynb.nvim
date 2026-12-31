@@ -468,6 +468,63 @@ run_test('resizing_keeps_the_editor_over_the_cell', function()
   end
 end)
 
+-- With the other values of 'splitkeep', Neovim does not keep the cursor of the notebook's window in view
+for _, splitkeep in ipairs({ 'cursor', 'screen', 'topline' }) do
+  run_test('cell_stays_open_and_in_view_when_the_screen_gets_lower splitkeep=' .. splitkeep, function()
+    start(('vim.o.splitkeep, vim.o.lines = %q, 40'):format(splitkeep))
+    local cells = {}
+    for i = 1, 9 do cells[i] = { source = 'a = 1\nb = 1', outputs = rows(3) } end
+    cells[10] = text(40)
+    open(cells)
+    for _, keys in ipairs({ 'gg', 'gg2]]', 'gg4]]', 'gg4]]zt', 'gg4]]zb', 'gg7]]', 'gg9]]20jzb', 'G' }) do
+      for _, lines in ipairs({ 30, 20, 12 }) do
+        press('<Esc><Esc>' .. keys .. '<CR>i')
+        local before = view(keys)
+        lua('vim.o.lines = ...', lines)
+        settle()
+        local msg = ('%s with %d lines'):format(keys, lines)
+        local after = view(msg)
+        assert_same({ after.cell, after.line, lua('return vim.fn.mode()') }, { before.cell, before.line, 'i' }, msg)
+        lua('vim.o.lines = 40')
+        settle()
+      end
+    end
+    no_error()
+  end)
+
+  run_test('cell_stays_open_when_long_lines_take_more_rows splitkeep=' .. splitkeep, function()
+    start(('vim.o.splitkeep, vim.o.wrap, vim.o.lines, vim.o.columns = %q, true, 40, 150'):format(splitkeep))
+    local cells = {}
+    for i = 1, 10 do cells[i] = 'a = "' .. ('word '):rep(50) .. '"\nb = 1' end
+    open(cells)
+    press('gg6]]<CR>i')
+    lua('vim.o.columns = 60')
+    settle()
+    local v = view()
+    assert_same({ v.cell, v.line, lua('return vim.fn.mode()') }, { 7, 1, 'i' })
+  end)
+
+  run_test('leaving_a_cell_after_a_split_keeps_the_cursor splitkeep=' .. splitkeep, function()
+    local cells = {}
+    for i = 1, 8 do cells[i] = { source = 'a = 1', outputs = rows(25) } end
+    for _, keys in ipairs({ ']]', '3]]' }) do
+      start(('vim.o.splitkeep, vim.o.scrolloff, vim.o.lines = %q, 4, 36'):format(splitkeep))
+      open(vim.deepcopy(cells))
+      press('gg<CR>')
+      press(':split<CR>')
+      press(keys)
+      press('Ax<Esc>')
+      local before = lua('return vim.api.nvim_win_call(state.edit_state.parent_win, vim.fn.winsaveview)')
+      press('<Esc>')
+      h.assert_true(lua('return state.edit_state == nil'), 'the cell should be closed')
+      local after = lua('return vim.fn.winsaveview()')
+      assert_same({ after.lnum, after.topline }, { before.lnum, before.topline }, keys .. ': line and first line')
+      vim.fn.jobstop(child)
+      vim.fn.delete(dir, 'rf')
+    end
+  end)
+end
+
 -- Text in the order in which it is typed (issue #35)
 
 ---The text of the tall cell, in the notebook, the editor and the list of cells

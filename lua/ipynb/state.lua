@@ -57,7 +57,7 @@ local M = {}
 ---@field insert_synced boolean|nil Whether insert mode changes have been synced
 ---@field snacks_scroll boolean|nil The user's b:snacks_scroll of the notebook
 ---@field format_cursors table<number, number[]> Where the cursor was before each formatting, by undo sequence number of the notebook
----@field view table|nil winsaveview() of the float after the last refresh, with its `botline`, the changedtick of the text (`tick`) and the cursor of the notebook's window (`parent_cursor`)
+---@field view table|nil winsaveview() of the float after the last refresh, with its `botline`, the changedtick of the text (`tick`) and the cursor and size of the notebook's window (`parent_cursor`, `parent_size`)
 
 ---@class NotebookState
 ---@field cells Cell[]
