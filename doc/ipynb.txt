@@ -651,6 +651,10 @@ Kernel won't start ~
     `pip install jupyter_client ipykernel`
     For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
+    If Python does not answer within a minute, for example because it is on a
+    network drive that hangs, the start is given up. `:NotebookKernelStart`
+    tries again.
+
 Kernel died ~
 
     The kernel's process ended, for example because memory ran out or a library

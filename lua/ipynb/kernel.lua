@@ -1012,6 +1012,10 @@ function M.set_kernel_name(state, kernel_name, spec)
   M.auto_connect(state)
 end
 
+-- The bridge waits up to 30 s for the kernel, but it can itself hang, for example if its Python is on
+-- a network drive that does not answer.
+local MAX_START_MS = 60000
+
 ---Kernel that the next start gives, which :NotebookSetKernel may still be looking up
 ---@param state NotebookState
 ---@return string kernel_name
@@ -1078,6 +1082,13 @@ function M.connect(state, opts)
       })
     end
   end, 100)
+
+  vim.defer_fn(function()
+    if state.kernel.job_id == job and state.kernel.starting then
+      start_failed(state, ("Kernel not started: no answer from %s after %d s"):format(state.kernel.python_path, MAX_START_MS / 1000))
+      M.shutdown(state)
+    end
+  end, MAX_START_MS)
 
   return true
 end

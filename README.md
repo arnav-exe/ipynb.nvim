@@ -519,6 +519,8 @@ Run `:checkhealth ipynb` in the notebook. It shows the Python path being used an
 Ensure `jupyter_client` and, for Python, `ipykernel` are installed there: `pip install jupyter_client ipykernel`
 For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
+If Python does not answer within a minute, for example because it is on a network drive that hangs, the start is given up. `:NotebookKernelStart` tries again.
+
 **Kernels that were started elsewhere**
 
 `:NotebookKernelConnect` attaches the notebook to a kernel that is already running, for example one of JupyterLab. It is not the notebook's own:
