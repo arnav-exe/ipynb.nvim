@@ -223,6 +223,74 @@ h.run_test('closing_one_of_two_notebooks_keeps_the_other', function()
   assert_lsp_works(open('first'))
 end)
 
+--------------------------------------------------------------------------------
+-- Commands for all buffers, which include the hidden one that the server gets (issue #199)
+--------------------------------------------------------------------------------
+---Whether the server has this notebook, there is one hidden buffer with one file for each open notebook, and one server
+local function assert_hidden_buffers(open_notebooks, what)
+  vim.wait(50)
+  local count, folders = 0, {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_get_name(buf):find('_shadow', 1, true) then count = count + 1 end
+  end
+  h.assert_eq(count, #open_notebooks, 'Hidden buffers ' .. what)
+  for _, state in ipairs(open_notebooks) do
+    wait_for_server(state)
+    folders[vim.fs.dirname(state.shadow_path)] = true
+    h.assert_eq(table.concat(vim.fn.readfile(state.shadow_path), '\n'),
+      table.concat(vim.api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false), '\n'), 'File ' .. what)
+  end
+  for folder in pairs(folders) do
+    h.assert_eq(#vim.fn.glob(folder .. '/*_shadow*', true, true), #open_notebooks, 'Files ' .. what)
+  end
+  h.assert_eq(vim.tbl_count(docs), #open_notebooks, 'Documents of the server ' .. what)
+  h.assert_eq(#vim.lsp.get_clients({ name = 'fake' }), 1, 'Servers ' .. what)
+  assert_no_error('Errors ' .. what)
+end
+
+for _, location in ipairs({ 'temp', 'workspace' }) do
+  h.run_test('notebook_that_stays_open_keeps_its_server_with_shadow_in_' .. location, function()
+    local config = require('ipynb.config').get().shadow
+    local before = config.location
+    config.location = location
+    docs = {} -- those of servers that were stopped
+    local ok, err = pcall(function()
+      for _, case in ipairs({
+        { '2G<CR>A -- new<Esc><Esc>', '%bdelete' }, -- refused because of the change
+        { '2G<CR>', '%bdelete' }, { '2G<CR>', '%bdelete!' }, { '2G<CR>', '%bwipeout!' }, -- the last window stays
+        { '2G<CR>A -- new<Esc>', '%bwipeout!' },
+      }) do
+        local other = open('other')
+        local state = open('stays')
+        local keys, command = unpack(case)
+        h.feedkeys(keys)
+        pcall(vim.cmd, command)
+        h.assert_eq(require('ipynb.state').get(state.facade_buf), state, 'The notebook should stay open')
+        h.assert_eq(require('ipynb.state').get(other.facade_buf), nil, 'The other one should be closed')
+        vim.v.errmsg = ''
+        assert_hidden_buffers({ state }, 'after ' .. keys .. ':' .. command)
+        h.exit_cell()
+        assert_lsp_works(state)
+
+        local shadow_path = state.shadow_path
+        vim.cmd('bdelete!')
+        vim.wait(50)
+        h.assert_eq(state.shadow_buf, nil, 'Closing the notebook')
+        h.assert_eq(vim.fn.filereadable(shadow_path), 0, 'File of the closed notebook')
+        h.assert_eq(vim.tbl_count(docs), 0, 'Documents of the server after closing')
+      end
+      for _, command in ipairs({ '%bdelete', '%bdelete!', '%bwipeout!' }) do
+        open('other')
+        open('stays')
+        vim.cmd(command)
+        assert_hidden_buffers({}, 'after closing with :' .. command)
+      end
+    end)
+    config.location = before
+    assert(ok, err)
+  end)
+end
+
 -- Plugins such as snacks.nvim ask for highlights a moment after the last cursor move, for the buffer
 -- that the cursor was in then.
 local function assert_silent(cell_buf)

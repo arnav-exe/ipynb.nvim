@@ -197,6 +197,17 @@ function M.create_shadow(state)
   -- servers like ty reject them ("Document ... is not open in the session").
   state.shadow_path = vim.api.nvim_buf_get_name(shadow_buf)
 
+  -- `:%bdelete` also covers this buffer, and the notebook can stay open, for example because of unsaved changes.
+  -- Closing the notebook clears shadow_buf first.
+  vim.api.nvim_create_autocmd('BufUnload', {
+    buffer = shadow_buf,
+    callback = vim.schedule_wrap(function()
+      if state.shadow_buf ~= shadow_buf then return end
+      M.remove(state)
+      M.create_shadow(state)
+    end),
+  })
+
   -- Attach LSP to shadow buffer
   M.attach_lsp(state)
 
