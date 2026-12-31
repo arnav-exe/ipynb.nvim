@@ -380,10 +380,9 @@ end
 ---Set the language of an edit buffer: its highlighting, indentation and filetype plugins
 ---@param buf number
 ---@param lang string
----@return boolean changed False if the buffer has this language already
 local function set_edit_language(buf, lang)
   if vim.b[buf].ipynb_edit_lang == lang then
-    return false
+    return
   end
   -- LspAttach will fire again. Let the user's handlers clean up first, or their autocommands add up.
   require('ipynb.lsp.util').detach_clients(buf)
@@ -405,7 +404,6 @@ local function set_edit_language(buf, lang)
 
   -- Filetype plugins can map the same keys as M.open, which therefore has to map its own again
   vim.b[buf].notebook_keymaps_set = nil
-  return true
 end
 
 local function get_or_create_edit_buf(cell, lines)
@@ -588,10 +586,29 @@ end
 ---@param state NotebookState
 function M.refresh_cell_type(state)
   local edit = state.edit_state
-  if edit and set_edit_language(edit.buf, get_edit_language(state, state.cells[edit.cell_idx])) then
-    setup_cell(state)
-    refresh_edit_window(state)
+  if not edit then
+    return
   end
+  local lang = get_edit_language(state, state.cells[edit.cell_idx])
+  if vim.b[edit.buf].ipynb_edit_lang == lang then
+    return
+  end
+
+  -- Filetype plugins and the user's FileType handlers can set window options. When a cell is opened, they
+  -- run before it has a window, and here nothing would remove the options of the old type.
+  local options = {}
+  for name, info in pairs(vim.api.nvim_get_all_options_info()) do
+    if info.scope == 'win' then
+      options[name] = vim.api.nvim_get_option_value(name, { win = edit.win, scope = 'local' })
+    end
+  end
+  set_edit_language(edit.buf, lang)
+  for name, value in pairs(options) do
+    if vim.api.nvim_get_option_value(name, { win = edit.win, scope = 'local' }) ~= value then
+      vim.api.nvim_set_option_value(name, value, { win = edit.win, scope = 'local' })
+    end
+  end
+  setup_cell(state)
 end
 
 ---Open edit float for current cell

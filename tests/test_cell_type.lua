@@ -91,6 +91,64 @@ h.run_test('highlighting_of_the_old_type_goes_away_without_a_parser_for_the_new_
   assert_editor('julia', 'converted cell')
 end)
 
+---Start a language server that knows nothing
+local function start_server(state)
+  local function server()
+    return {
+      request = function(method, _, callback)
+        vim.schedule(function() callback(nil, method == 'initialize' and { capabilities = {} } or nil) end)
+        return true, 1
+      end,
+      notify = function() return true end,
+      is_closing = function() return false end,
+      terminate = function() end,
+    }
+  end
+  vim.lsp.start({ name = 'fake', cmd = server, root_dir = '/' }, { bufnr = state.shadow_buf })
+  vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = state.shadow_buf }) > 0 end)
+end
+
+h.run_test('autocommands_of_the_lsp_handler_do_not_add_up', function()
+  -- As in kickstart.nvim: LspAttach adds an autocommand, and LspDetach removes it
+  local group = vim.api.nvim_create_augroup('test_cell_type', {})
+  local added = vim.api.nvim_create_augroup('test_cell_type_added', {})
+  vim.api.nvim_create_autocmd('LspAttach', {
+    group = group,
+    callback = function(args)
+      vim.api.nvim_create_autocmd('CursorHold', { group = added, buffer = args.buf, callback = function() end })
+    end,
+  })
+  local language_at_detach
+  vim.api.nvim_create_autocmd('LspDetach', {
+    group = group,
+    callback = function(args)
+      language_at_detach = vim.bo[args.buf].filetype
+      vim.api.nvim_clear_autocmds({ group = added, buffer = args.buf })
+    end,
+  })
+  local ok, err = pcall(function()
+    start_server(open())
+    local function count() return #vim.api.nvim_get_autocmds({ group = added, buffer = h.get_edit_buf() }) end
+    h.enter_cell(CODE)
+    h.assert_eq(count(), 1, 'opened')
+    for i, step in ipairs({ { TO_MARKDOWN, 0 }, { h.undo, 1 }, { h.redo, 0 }, { TO_CODE, 1 }, { TO_CODE, 1 } }) do
+      if type(step[1]) == 'string' then h.feedkeys(step[1]) else step[1]() end
+      h.assert_eq(count(), step[2], 'step ' .. i)
+    end
+    h.assert_eq(language_at_detach, 'python', 'the handler should clean up before filetype plugins run')
+    h.exit_cell()
+    h.enter_cell(CODE)
+    h.assert_eq(count(), 1, 'opened again')
+    h.exit_cell()
+    h.feedkeys(TO_MARKDOWN)
+    h.enter_cell(CODE)
+    h.assert_eq(count(), 0, 'converted in Notebook mode')
+  end)
+  vim.api.nvim_del_augroup_by_id(group)
+  vim.api.nvim_del_augroup_by_id(added)
+  assert(ok, err)
+end)
+
 h.run_test('keys_keep_their_order_of_precedence', function()
   -- Keys of the plugin win over those of filetype plugins, and LSP keys of the user win over both
   local group = vim.api.nvim_create_augroup('test_cell_type', {})
@@ -108,19 +166,7 @@ h.run_test('keys_keep_their_order_of_precedence', function()
     callback = function(args) vim.keymap.set('n', '<C-k>', '<Nop>', { buffer = args.buf, desc = 'LSP' }) end,
   })
   local state = open()
-  local function server()
-    return {
-      request = function(method, _, callback)
-        vim.schedule(function() callback(nil, method == 'initialize' and { capabilities = {} } or nil) end)
-        return true, 1
-      end,
-      notify = function() return true end,
-      is_closing = function() return false end,
-      terminate = function() end,
-    }
-  end
-  vim.lsp.start({ name = 'fake', cmd = server, root_dir = '/' }, { bufnr = state.shadow_buf })
-  vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = state.shadow_buf }) > 0 end)
+  start_server(state)
   local function keys()
     return vim.iter({ '<C-j>', '<C-k>', '<C-g>' }):map(function(key)
       return vim.fn.maparg(key, 'n', false, true).desc
@@ -143,17 +189,38 @@ h.run_test('keys_keep_their_order_of_precedence', function()
   assert(ok, err)
 end)
 
-h.run_test('window_options_of_filetype_plugins_do_not_get_into_the_editor', function()
+h.run_test('window_options_of_filetype_handlers_do_not_get_into_the_editor', function()
   local autocmd = vim.api.nvim_create_autocmd('FileType', {
-    pattern = 'markdown',
-    callback = function() vim.wo.wrap = not vim.o.wrap end,
+    pattern = { 'markdown', 'python' },
+    callback = function(args)
+      vim.opt_local.spell = args.match == 'markdown'
+      vim.opt_local.colorcolumn = args.match == 'markdown' and '80' or '100'
+      vim.opt_local.foldmethod = 'indent'
+      vim.opt_local.wrap = not vim.o.wrap
+    end,
   })
-  local state = open()
-  local wrap = vim.wo.wrap
-  h.enter_cell(CODE)
-  h.feedkeys(TO_MARKDOWN)
+  local ok, err = pcall(function()
+    local state = open()
+    local function options()
+      local wo = vim.wo[state.edit_state.win]
+      return vim.inspect({ wo.spell, wo.colorcolumn, wo.foldmethod, wo.wrap })
+    end
+    h.enter_cell(CODE)
+    local before = options()
+    for i, action in ipairs({ TO_MARKDOWN, TO_CODE, TO_RAW, h.undo, h.undo, h.undo, h.redo }) do
+      if type(action) == 'string' then h.feedkeys(action) else action() end
+      h.assert_eq(options(), before, 'step ' .. i)
+    end
+    h.exit_cell()
+    for _, key in ipairs({ TO_CODE, TO_MARKDOWN }) do
+      h.feedkeys(key)
+      h.enter_cell(CODE)
+      h.assert_eq(options(), before, 'converted in Notebook mode, ' .. key)
+      h.exit_cell()
+    end
+  end)
   vim.api.nvim_del_autocmd(autocmd)
-  h.assert_eq(vim.wo[state.edit_state.win].wrap, wrap)
+  assert(ok, err)
 end)
 
 h.run_test('diagnostics_follow_the_type', function()
