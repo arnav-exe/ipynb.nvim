@@ -96,7 +96,7 @@ function M.setup_buffer(state, buf)
 
   -- Save
   create_command('NotebookSave', function()
-    vim.cmd.write()
+    require('ipynb.io').run_write(0, { cmd = 'write' })
   end, { desc = 'Save notebook' })
 
   -- Cell insertion

@@ -168,9 +168,24 @@ function M.create(state, buf)
   -- covered by the VimLeavePre handler in init.lua.
   vim.api.nvim_create_autocmd({ 'BufDelete', 'BufWipeout' }, {
     buffer = buf,
-    callback = function()
+    callback = function(args)
+      -- BufDelete also fires for :set nobuflisted, which leaves the notebook open
+      if args.event == 'BufDelete' and not vim.bo[buf].buflisted then
+        return
+      end
       require('ipynb.state').remove(buf)
     end,
+  })
+
+  -- :bdelete of an unlisted notebook fires only BufUnload. Unlike :edit! and
+  -- :bunload, it also clears the variables of the buffer.
+  vim.api.nvim_create_autocmd('BufUnload', {
+    buffer = buf,
+    callback = vim.schedule_wrap(function()
+      if vim.api.nvim_buf_is_valid(buf) and not vim.b[buf].ipynb_language then
+        require('ipynb.state').remove(buf)
+      end
+    end),
   })
 
   return buf

@@ -50,7 +50,7 @@ end
 
 ---Clean up throttle state for a buffer
 ---@param buf number Buffer handle
-local function cleanup_throttle(buf)
+function M.cleanup_throttle(buf)
   local state = throttle_state[buf]
   if state and state.pending_timer then
     vim.fn.timer_stop(state.pending_timer)
@@ -761,15 +761,6 @@ function M.setup_active_tracking(state)
         local current_state = require('ipynb.state').get(buf)
         if current_state then require('ipynb.output').refit_images(current_state) end
       end)
-    end,
-  })
-
-  -- Cleanup throttle state when buffer is deleted
-  vim.api.nvim_create_autocmd('BufDelete', {
-    group = group,
-    buffer = buf,
-    callback = function()
-      cleanup_throttle(buf)
     end,
   })
 end

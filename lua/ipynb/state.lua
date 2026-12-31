@@ -254,6 +254,7 @@ function M.remove(buf)
       folding_mod.clear_cache(buf)
     end
 
+    require('ipynb.visuals').cleanup_throttle(buf)
     require('ipynb.lsp.util').detach_clients(buf)
     require('ipynb.lsp.shadow').remove(state)
     M.notebooks[buf] = nil
