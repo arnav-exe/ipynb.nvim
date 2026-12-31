@@ -98,16 +98,16 @@ end
 ---@param new string[]
 local function replace_changed_lines(buf, old, new)
   local top, bottom = 0, 0
-  local limit = math.min(#old, #new) - 1 -- Always replace a line, because undo needs a change, also if only outputs moved
+  local line = vim.api.nvim_get_current_buf() == buf and vim.api.nvim_win_get_cursor(0)[1]
+  -- Always change a line, because undo needs that, also if only outputs moved
+  local limit = math.min(#old, #new) - (line and 0 or 1)
   while top < limit and old[top + 1] == new[top + 1] do top = top + 1 end
   while bottom < limit - top and old[#old - bottom] == new[#new - bottom] do bottom = bottom + 1 end
-  if vim.api.nvim_get_current_buf() == buf then
-    -- Undo puts the cursor back only if it was in the lines that were replaced
-    local line = vim.api.nvim_win_get_cursor(0)[1]
-    if line <= top then
-      -- Only for undo, and in place: the marks of replaced lines, such as indent guides, move to the line after them
-      vim.api.nvim_buf_set_text(buf, line - 1, 0, line - 1, 0, { '' })
-    end
+  if line and (line <= top or top + bottom == #old) then
+    -- Undo puts the cursor back only if it was in lines that were replaced, or if lines were only added. The latter needs
+    -- this change, in place: the marks of replaced lines, such as indent guides, move to the line after them
+    vim.api.nvim_buf_set_text(buf, line - 1, 0, line - 1, 0, { '' })
+  elseif line then
     bottom = math.min(bottom, #old - line)
   end
   set_facade_lines(buf, top, #old - bottom, vim.list_slice(new, top + 1, #new - bottom))
