@@ -51,6 +51,8 @@ local M = {}
 ---@field end_line number Cell content end in facade
 ---@field last_changedtick number|nil Track changedtick to detect spurious events
 ---@field insert_synced boolean|nil Whether insert mode changes have been synced
+---@field snacks_scroll boolean|nil The user's b:snacks_scroll of the notebook
+---@field view table|nil winsaveview() of the float after the last refresh, with its `botline`, the changedtick of the text (`tick`) and the cursor of the notebook's window (`parent_cursor`)
 
 ---@class NotebookState
 ---@field cells Cell[]
