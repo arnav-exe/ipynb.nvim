@@ -1193,17 +1193,15 @@ function M.render_outputs(state, cell_idx)
 
   local _, end_line = require('ipynb.cells').get_cell_range(state, cell_idx)
 
-  local virt_lines = {}
+  local virt_lines, texts = {}, {}
 
   -- Output separator
   table.insert(virt_lines, {{ '┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄', 'IpynbBorder' }})
 
   for _, output in ipairs(cell.outputs) do
-    local rendered = M.render_output(output)
-    for _, line in ipairs(rendered) do
-      table.insert(virt_lines, line)
-    end
+    vim.list_extend(texts, get_texts(output))
   end
+  draw_texts(virt_lines, texts) -- if there are too many rows, only the first and the last ones
 
   cell.output_extmark = vim.api.nvim_buf_set_extmark(state.facade_buf, output_ns, end_line, 0, {
     id = cell.output_extmark,
@@ -1211,34 +1209,38 @@ function M.render_outputs(state, cell_idx)
   })
 end
 
-function M.render_output(output)
-  local lines = {}
+local function get_texts(output)
+  local texts = {}
 
   if output.output_type == 'stream' then
-    for line in output.text:gmatch('[^\n]+') do
-      table.insert(lines, {{ line, 'IpynbOutput' }})
-    end
+    add_text(texts, output.text, nil, 'IpynbOutput')
 
   elseif output.output_type == 'execute_result' then
     -- 'Out: ' in front of the first row, and the same width in front of the others
     local text = output.data['text/plain'] or vim.inspect(output.data)
-    add_text_plain_lines(lines, text, 'Out: ', 'IpynbOutput')
+    add_text(texts, text, 'Out: ', 'IpynbOutput')
 
   elseif output.output_type == 'error' then
-    table.insert(lines, {{ output.ename .. ': ' .. output.evalue, 'IpynbOutputError' }})
+    add_text(texts, output.ename .. ': ' .. output.evalue, nil, 'IpynbOutputError')
 
   elseif output.output_type == 'display_data' then
     if output.data['image/png'] then
       -- Image rendered inline via images.lua if snacks.nvim available
       -- Falls back to placeholder text if not
     else
-      table.insert(lines, {{ output.data['text/plain'] or '[Display]', 'IpynbOutput' }})
+      add_text(texts, output.data['text/plain'] or '[Display]', nil, 'IpynbOutput')
     end
   end
 
-  return lines
+  return texts
 end
 ```
+
+**Limits, for cells that print without end:**
+
+1. `draw_texts()` draws at most 200 rows of the text between two figures, otherwise the first and the last 20. Every row of an extmark needs memory, and each new output draws all of them again.
+2. `append_output()` limits what a cell keeps (`MOST_KEPT`). When that is reached, the outputs so far stay as they are, and only the end of what follows is kept. An output between the two says how much is missing.
+3. `kernel_bridge.py` always reads what the kernel sends, because ZMQ drops messages of a client that does not. It passes on only a little output before Neovim confirms it (`output_received`), so nothing piles up in Neovim. If Neovim is already cutting the output of a run, the bridge drops all but the end of what waits, and sends how much that was (`missing`). It counts for each run, because a cell can wait for its next run while it prints. Replies, input requests and errors in commands do not wait behind output. The end of a cell does, so that it never comes before the cell's last output.
 
 **Output float for copying:**
 
@@ -1373,11 +1375,7 @@ for _, output in ipairs(cell.outputs) do
       table.insert(virt_lines, line)  -- Image rows inserted in order
     end
   else
-    -- Add text lines
-    local rendered = M.render_output(output)
-    for _, line in ipairs(rendered) do
-      table.insert(virt_lines, line)
-    end
+    vim.list_extend(texts, get_texts(output)) -- drawn together before the next image
   end
 end
 
