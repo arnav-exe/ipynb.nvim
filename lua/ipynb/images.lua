@@ -55,14 +55,42 @@ local placement_id_counter = 100
 -- was freed is a new one for snacks. Each ID has its own highlight group, and Neovim has room for
 -- about 20,000 groups and never frees one, so IDs are used again. Only for the same image: rows of
 -- a cleared image can still be on screen, and must not show another one. But if the kernel replaces
--- the image of a cell, the next images of that cell get its ID, which is then listed by cell.id.
--- While a cell is drawn again, the IDs of the images that it keeps are listed by both.
+-- the image of a cell, the next images of that cell get its ID, which is then listed by cell_key(),
+-- unless the output window of another cell still shows it. While a cell is drawn again, the IDs of
+-- the images that it keeps are listed by both.
 ---@type table<string, number[]>
 local free_placement_ids = {}
+
+-- Output windows by buffer: the cell_key() of their cell, and the IDs that they show until they are closed
+---@type table<number, { cell: string, ids: table<number, boolean> }>
+local output_windows = {}
 
 -- The size each ID was last placed at
 ---@type table<number, { width: number, height: number }>
 local placed_sizes = {}
+
+---A copy of a notebook has cells with the same ids
+---@param state NotebookState
+---@param cell_id string
+---@return string
+local function cell_key(state, cell_id)
+	return state.facade_buf .. "/" .. cell_id
+end
+
+---Check if the output window of another cell shows an image by this ID
+---@param placement_id number
+---@param cell string cell_key()
+---@return boolean
+local function is_shown_for_other_cell(placement_id, cell)
+	for buf, window in pairs(output_windows) do
+		if not vim.api.nvim_buf_is_valid(buf) then
+			output_windows[buf] = nil
+		elseif window.cell ~= cell and window.ids[placement_id] then
+			return true
+		end
+	end
+	return false
+end
 
 ---@param key string
 ---@param placement_id number
@@ -73,10 +101,10 @@ end
 
 ---Generate a unique placement ID
 ---@param base string LoadedImage.base
----@param cell_id string
+---@param cell string cell_key()
 ---@return number
-local function next_placement_id(base, cell_id)
-	for _, key in ipairs({ cell_id .. "/" .. base, cell_id, base }) do
+local function next_placement_id(base, cell)
+	for _, key in ipairs({ cell .. "/" .. base, cell, base }) do
 		local free = free_placement_ids[key]
 		if free then
 			local placement_id = table.remove(free)
@@ -546,6 +574,18 @@ local function output_window_open()
 	return false
 end
 
+---Note that an output window shows the images of a cell
+---@param buf number
+---@param state NotebookState
+---@param cell_id string
+function M.add_output_window(buf, state, cell_id)
+	local ids = {}
+	for _, entry in ipairs(state.images and state.images[cell_id] or {}) do
+		ids[entry.placement_id] = true
+	end
+	output_windows[buf] = { cell = cell_key(state, cell_id), ids = ids }
+end
+
 ---Load the image of an output
 ---@param output table Output object containing image data
 ---@return LoadedImage
@@ -612,7 +652,7 @@ function M.get_image_virt_lines(state, cell, output, image_index, image)
 		return nil, 0
 	end
 
-	local entry = { img = img, placement_id = next_placement_id(image.base, cell_id), image = image }
+	local entry = { img = img, placement_id = next_placement_id(image.base, cell_key(state, cell_id)), image = image }
 	local width, height = fit_image(img, get_max_size(state))
 	local size = placed_sizes[entry.placement_id]
 	-- The output window may show the image by this ID. Keep the size until it is closed, as refit_images does.
@@ -704,12 +744,17 @@ function M.replace_images(state, cell_id, loaded)
 		end
 	end
 	-- Backwards, as in clear_images()
+	local cell = cell_key(state, cell_id)
 	for i = #entries, 1, -1 do
-		local base = entries[i].image.base
+		local base, placement_id = entries[i].image.base, entries[i].placement_id
 		local count = shown[base] or 0
 		shown[base] = count - 1
 		entries[i].replaced = count <= 0
-		free_placement_id(count > 0 and cell_id .. "/" .. base or cell_id, entries[i].placement_id)
+		if count > 0 then
+			free_placement_id(cell .. "/" .. base, placement_id)
+		else
+			free_placement_id(is_shown_for_other_cell(placement_id, cell) and base or cell, placement_id)
+		end
 	end
 
 	local request = require("snacks").image.terminal.request
