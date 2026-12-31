@@ -299,6 +299,13 @@ function M.keep_semicolon(state, lines, edited)
   return edited
 end
 
+---Whether servers get nothing of a line
+---@param masked string The line of the shadow buffer
+---@return boolean
+function M.is_magic(masked)
+  return masked:find('^%s*' .. literal(VALUE) .. '%s*' .. literal(COMMENT) .. '%d+$') ~= nil
+end
+
 ---Whether a position is in a part of a line that servers do not get
 ---@param masked string The line of the shadow buffer
 ---@param col number 0-indexed byte
