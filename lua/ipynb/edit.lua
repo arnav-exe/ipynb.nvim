@@ -590,8 +590,8 @@ local function get_or_create_edit_buf(cell, lines)
       local current_state = require('ipynb.state').get_from_edit_buf(args.buf)
       if current_state then
         local edit = current_state.edit_state
-        replace_buf_lines(args.buf,
-          vim.api.nvim_buf_get_lines(current_state.facade_buf, edit.start_line, edit.end_line + 1, false))
+        replace_buf_lines(args.buf, require('ipynb.io').from_facade_lines(
+          vim.api.nvim_buf_get_lines(current_state.facade_buf, edit.start_line, edit.end_line + 1, false)))
       end
       -- Unloading the buffer, also with `:q!`, stopped its highlighting.
       pcall(vim.treesitter.start, args.buf)
@@ -725,7 +725,8 @@ function M.open(state, mode)
   require('ipynb.folding').set_folded(state, cell, false)
 
   -- Get lines from facade buffer (content only, no markers)
-  local lines = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
+  local lines = require('ipynb.io').from_facade_lines(
+    vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false))
 
   -- Get or create edit buffer for this cell
   local buf = get_or_create_edit_buf(cell, lines)
@@ -837,7 +838,8 @@ local function sync_pending_edit(state, edit)
 
   local lines = vim.api.nvim_buf_get_lines(edit.buf, 0, -1, false)
   local old_end = edit.end_line + 1
-  local previous = vim.api.nvim_buf_get_lines(state.facade_buf, edit.start_line, old_end, false)
+  local io_mod = require('ipynb.io')
+  local previous = io_mod.from_facade_lines(vim.api.nvim_buf_get_lines(state.facade_buf, edit.start_line, old_end, false))
   if vim.deep_equal(lines, previous) then
     edit.last_changedtick = tick
     return false
@@ -849,7 +851,7 @@ local function sync_pending_edit(state, edit)
   end
   local folding = require('ipynb.folding')
   folding.remember(state)
-  set_facade_lines(state.facade_buf, edit.start_line, old_end, lines)
+  set_facade_lines(state.facade_buf, edit.start_line, old_end, io_mod.to_facade_lines(lines))
   folding.restore(state)
   require('ipynb.lsp').sync_shadow_region(state, edit.start_line, old_end, lines, cell.type)
   cell.source = table.concat(lines, '\n')
@@ -1447,7 +1449,7 @@ function M.refresh_after_undo(state)
         local content_start, content_end = cells_mod.get_content_range(state, i)
         if content_start and content_end then
           local lines = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
-          vim.api.nvim_buf_set_lines(state.edit_state.buf, 0, -1, false, lines)
+          vim.api.nvim_buf_set_lines(state.edit_state.buf, 0, -1, false, require('ipynb.io').from_facade_lines(lines))
           -- This is not an edit to write back, but one made right after it is
           state.edit_state.last_changedtick = vim.api.nvim_buf_get_changedtick(state.edit_state.buf)
 

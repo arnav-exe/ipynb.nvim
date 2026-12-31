@@ -146,7 +146,8 @@ function _G.is_modified()
 end
 ]==]
 
-local SOURCE = 'value=1\nimport b\nimport a'
+-- The second and third line look like the lines that separate cells in the notebook buffer
+local SOURCE = 'value=1\n# <</ipynb_nvim>>\n# <<ipynb_nvim:code>>\nimport b\nimport a'
 local function cell(id, cell_type)
   local result = { id = id, cell_type = cell_type, metadata = { tags = { id } }, source = SOURCE }
   if cell_type == 'code' then
@@ -160,7 +161,7 @@ local NOTEBOOK = vim.json.encode({
   metadata = { language_info = { name = 'python' } }, nbformat = 4, nbformat_minor = 5,
 })
 -- The first line of a code cell and of a Markdown cell
-local STARTS = { code = 8, markdown = 14 }
+local STARTS = { code = 10, markdown = 18 }
 
 -- What to press in each mode. The last three need the language server.
 local ACTIONS = {
@@ -390,7 +391,7 @@ h.run_test('text_from_the_completion_menu_is_kept', function()
       h.assert_true(vim.wait(1000, function() return remote('return vim.fn.pumvisible()') == 1 end), 'the menu should open')
       remote('release_answer()')
       local after = press('<Esc>')
-      h.assert_true(after:find('value=1\\nimport b\\nimport a\\nword_one\\nword_two\\nword_two', 1, true) ~= nil, after)
+      h.assert_true(after:find(vim.inspect(SOURCE .. '\nword_one\nword_two\nword_two'), 1, true) ~= nil, after)
       press('<Esc>')
     end
   end)

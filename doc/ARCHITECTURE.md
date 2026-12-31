@@ -229,6 +229,7 @@ print(result)
 
 - Cell start: `# <<ipynb_nvim:code>>` (code) or `# <<ipynb_nvim:markdown>>` / `# <<ipynb_nvim:raw>>`
 - Cell end: `# <</ipynb_nvim>>` (custom marker)
+- A line of a cell that looks like one of these markers has one more space at its end in the facade than in the cell
 - Markdown/raw cells: Content stored as-is (no `#` prefix on each line)
 - Facade includes a blank separator line between cells and a trailing blank line at EOF
 - Note: Traditional jupytext uses `#` prefix on markdown lines to keep the file valid Python.

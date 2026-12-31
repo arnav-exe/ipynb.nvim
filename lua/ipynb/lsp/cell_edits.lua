@@ -24,7 +24,7 @@ function M.apply(state, updates)
       local lines = updates[i]
       if lines then
         if changed then vim.cmd('undojoin') end
-        api.nvim_buf_set_lines(buf, ranges[i][1], ranges[i][2], true, lines)
+        api.nvim_buf_set_lines(buf, ranges[i][1], ranges[i][2], true, require('ipynb.io').to_facade_lines(lines))
         state.cells[i].source = table.concat(lines, '\n')
         changed = true
       end

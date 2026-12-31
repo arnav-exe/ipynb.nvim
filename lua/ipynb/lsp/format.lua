@@ -337,7 +337,7 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
         if orig_handler then orig_handler(nil, {}) end
         return
       end
-      local old_lines = vim.list_slice(requested, first + 1, last + 1)
+      local old_lines = require('ipynb.io').from_facade_lines(vim.list_slice(requested, first + 1, last + 1))
       local lines = format_lines(state, old_lines, edits_in_cell(result, sent, first, last, client.offset_encoding))
       if not lines then
         notify_refused(true)
@@ -455,7 +455,9 @@ function M.format_cell(state, cell_idx, callback, join_tick)
 
       if #translated > 0 then
         -- Get current cell content and apply edits
-        local old_lines = vim.api.nvim_buf_get_lines(state.facade_buf, current_start, current_end + 1, false)
+        local io_mod = require('ipynb.io')
+        local old_lines = io_mod.from_facade_lines(
+          vim.api.nvim_buf_get_lines(state.facade_buf, current_start, current_end + 1, false))
         local new_lines = magics.mask(state, old_lines) -- the edits are for the text that the server has
         M.apply_edits_to_lines(new_lines, translated)
 
@@ -512,7 +514,8 @@ function M.format_cell(state, cell_idx, callback, join_tick)
         else
           require('ipynb.edit').end_undo_step(state) -- of text that is just being typed
         end
-        pcall(vim.api.nvim_buf_set_lines, state.facade_buf, current_start, current_end + 1, false, new_lines)
+        pcall(vim.api.nvim_buf_set_lines, state.facade_buf, current_start, current_end + 1, false,
+          io_mod.to_facade_lines(new_lines))
         folding.restore(state)
         if not in_edit_session then
           vim.bo[state.facade_buf].modifiable = false
