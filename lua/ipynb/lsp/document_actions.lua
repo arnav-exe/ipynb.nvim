@@ -128,6 +128,7 @@ function M.run(state, client, kind, mode, title, offered_tick)
       end)
     end
     local quickfix = key == 'quickfix' or vim.startswith(key, 'quickfix.')
+    doc.quickfix = quickfix
     local pull = quickfix and client:supports_method('textDocument/diagnostic')
     local wait_for_push = quickfix and not pull and doc.cell
     if wait_for_push then
