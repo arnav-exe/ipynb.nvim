@@ -371,14 +371,37 @@ h.run_test('figures_wait_for_the_answer_to_a_question_that_snacks_asked', functi
   end)
 end)
 
+h.run_test('the_text_in_place_of_a_figure_says_why_it_is_not_shown', function()
+  local images = require('ipynb.config').get().images
+  for reason, prepare in pairs({
+    ['install snacks.nvim to view'] = function() package.loaded.snacks = nil end,
+    ['update snacks.nvim to view'] = function() package.loaded.snacks.image = nil end,
+    ["this terminal can't show images"] = function()
+      package.loaded.snacks.image.supports_terminal = function() return false end
+    end,
+    ['images.enabled is false'] = function() images.enabled = false end,
+  }) do
+    with_slow_images(function()
+      prepare()
+      local result = { output_type = 'execute_result', data = figure.data }
+      local state = open_with_outputs({ figure, result })
+      local text = '[Image output - ' .. reason .. ']'
+      h.assert_eq(drawn(state), text .. ', ' .. text)
+      h.assert_eq(table.concat(output.build_output_text({ outputs = { figure, result } }), ', '), text .. ', ' .. text)
+      h.close_all_notebooks()
+    end)
+    images.enabled = true
+  end
+end)
+
 h.run_test('figures_are_not_lost_when_asking_the_terminal_fails', function()
   local notify_once = vim.notify_once
-  local text = '[Image output - install snacks.nvim to view]'
   for name, case in pairs({
     ['detect raises an error'] = { detect = function() error('broken') end, expected = 'FIGURE', warnings = 1 },
-    ['supports_terminal raises an error'] = { supports = function() error('broken') end, expected = text, warnings = 1 },
+    ['supports_terminal raises an error'] = { supports = function() error('broken') end, warnings = 1,
+      expected = '[Image output - snacks.nvim could not ask the terminal]' },
     ['the terminal never answers'] = { detect = function() end, supports = function() return false end,
-      expected = text, warnings = 0 },
+      expected = "[Image output - this terminal can't show images]", warnings = 0 },
   }) do
     local warnings = {}
     vim.notify_once = function(message) warnings[message] = true end
