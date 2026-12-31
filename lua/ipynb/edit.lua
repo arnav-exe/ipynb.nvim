@@ -611,16 +611,6 @@ function M.refresh_cell_type(state)
   setup_cell(state)
 end
 
----`:x`, `ZZ` and `:up` only write a modified buffer. In a cell that is the cell's buffer, but new outputs and
----changes in other cells mark only the notebook's buffer.
----@param state NotebookState
-local function sync_modified(state)
-  local buf = state.edit_state.buf
-  if vim.bo[state.facade_buf].modified and not vim.bo[buf].modified then
-    vim.bo[buf].modified = true
-  end
-end
-
 ---Open edit float for current cell
 ---@param state NotebookState
 ---@param mode "i"|"I"|"a"|"A"|"o"|"O"|nil Key to press in the cell (default: stay in Normal mode)
@@ -701,7 +691,6 @@ function M.open(state, mode)
     last_changedtick = vim.api.nvim_buf_get_changedtick(buf),  -- Track for spurious TextChangedI detection
   }
   refresh_edit_window(state, 'parent_cursor')
-  sync_modified(state)
 
   -- Re-render visuals to show active border (must be after edit_state is set)
   local visuals = require('ipynb.visuals')
@@ -841,12 +830,21 @@ function M.setup_sync(state, buf)
       end
     end,
   })
-  vim.api.nvim_create_autocmd('SafeState', {
+  -- `:x` and `:up` only write a modified buffer. Here that is the cell's, but new outputs and changes in other cells mark
+  -- only the notebook's. Mark the cell's as well, but just for this command: `:bd` refuses a modified buffer.
+  vim.api.nvim_create_autocmd('CmdlineLeave', {
     group = group,
     buffer = buf,
     callback = function()
-      if state.edit_state and state.edit_state.buf == buf and vim.api.nvim_buf_is_valid(state.facade_buf) then
-        sync_modified(state)
+      if vim.v.event.cmdtype ~= ':' or vim.v.event.abort then return end
+      local ok, parsed = pcall(vim.api.nvim_parse_cmd, vim.fn.getcmdline(), {})
+      if not ok or not vim.list_contains({ 'xit', 'exit', 'update' }, parsed.cmd) then return end
+      if state.edit_state and state.edit_state.buf == buf and not vim.bo[buf].modified
+          and vim.api.nvim_buf_is_valid(state.facade_buf) and vim.bo[state.facade_buf].modified then
+        vim.bo[buf].modified = true
+        vim.schedule(function()
+          if vim.api.nvim_buf_is_valid(buf) then vim.bo[buf].modified = false end
+        end)
       end
     end,
   })
@@ -1005,6 +1003,11 @@ function M.setup_edit_keymaps(state)
   vim.keymap.set('n', '<Esc>', function()
     M.close(state)
   end, vim.tbl_extend('force', opts, { desc = 'Close edit float' }))
+
+  -- Neovim's own ZZ skips the command line, where M.setup_sync waits for `:x`
+  if vim.fn.maparg('ZZ', 'n') == '' then
+    vim.keymap.set('n', 'ZZ', ':<C-u>x<CR>', vim.tbl_extend('force', opts, { desc = 'Save and close edit float' }))
+  end
 
   -- Navigate to adjacent cells
   vim.keymap.set('n', '<C-j>', function()

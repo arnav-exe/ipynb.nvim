@@ -390,7 +390,10 @@ local function assert_saved(key, expected, msg)
 end
 
 run_test('commands_that_save_only_changes_save_the_notebook', function()
-  for keys, cell in pairs({ [':x<CR>'] = false, ZZ = false, [':up<CR>'] = 1, [':wa<CR>'] = 1, [':w<CR>'] = 1 }) do
+  for keys, cell in pairs({
+    [':x<CR>'] = false, [':exit<CR>'] = false, ZZ = false, ['2ZZ'] = false, [':up<CR>'] = 1, [':silent update<CR>'] = 1,
+    [':wa<CR>'] = 1, [':w<CR>'] = 1,
+  }) do
     start({ 'a', 'b' })
     press('gg<CR>')
     add_output()
@@ -428,11 +431,51 @@ run_test('up_and_x_do_not_write_a_saved_notebook', function()
   end
 end)
 
+-- Neovim refuses to close or reload a modified buffer without `!`. NvChad's <leader>x runs `:bw` in a floating window.
+for keys, still_open in pairs({
+  [':bw<CR>'] = false, [':bd<CR>'] = false, [':q<CR>'] = false, [':e<CR>'] = true, [':up copy2.ipynb | bw!<CR>'] = false,
+}) do
+  run_test('unsaved_output_does_not_keep_a_cell_open ' .. keys, function()
+    for name, before in pairs({
+      nothing = function() end,
+      -- These two return keys to press in one go with the ones that close the cell
+      ['a cancelled :x'] = function() return ':x<Esc>' end,
+      ['a search for x'] = function() return '/x<CR>' end,
+      [':up with another file'] = function() press(':up copy.ipynb<CR>') end,
+      ['a failed :up'] = function()
+        vim.fn.writefile(vim.fn.readfile(dir .. '/one.ipynb'), dir .. '/one.ipynb', 'a')
+        press(':silent! up<CR>')
+      end,
+    }) do
+      start({ 'x', 'b' })
+      press('gg<CR>')
+      add_output()
+      local first = before() or ''
+      h.assert_eq(where().cell, 1, name)
+      lua('vim.v.errmsg = ""')
+      press(first .. keys)
+      no_error('after ' .. name)
+      h.assert_eq(where().cell ~= nil, still_open, 'cell open after ' .. name)
+      assert_same(cells(), { 'x', 'b' }, 'after ' .. name)
+      h.assert_true(lua('return vim.bo[state.facade_buf].modified'), 'the notebook is still unsaved after ' .. name)
+      vim.fn.jobstop(child)
+    end
+  end)
+end
+
+run_test('own_mapping_of_ZZ_works_in_a_cell', function()
+  start({ 'a', 'b' })
+  lua([[vim.keymap.set('n', 'ZZ', '<Cmd>let g:own = 1<CR>')]])
+  press('gg<CR>ZZ')
+  h.assert_eq(lua('return vim.g.own'), 1)
+  h.assert_eq(where().cell, 1)
+end)
+
 run_test('deleting_the_notebook_of_an_open_cell_gives_no_error', function()
   start({ 'a', 'b' })
   press(':vnew<CR><C-w>pgg<CR>')
   h.assert_eq(where().cell, 1)
-  press((':%dbwipeout!<CR>'):format(lua('return state.facade_buf')))
+  press((':%dbwipeout!<CR>:up<CR>'):format(lua('return state.facade_buf')))
   h.assert_false(lua('return vim.api.nvim_buf_is_valid(state.facade_buf)'))
   no_error()
 end)
