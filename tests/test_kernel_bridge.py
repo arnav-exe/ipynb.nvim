@@ -614,6 +614,31 @@ def test_interrupt():
         bridge.stop()
 
 
+def test_interrupt_ends_a_top_level_await():
+    """The kernel would notice the interrupt only when something else happens in its event loop."""
+    bridge = KernelBridgeTest()
+    try:
+        bridge.start()
+        bridge.wait_for_message("ready", timeout=5)
+        bridge.send({"action": "start", "kernel_name": "python3"})
+        bridge.wait_for_message("kernel_started", timeout=30)
+
+        bridge.send({"action": "execute", "code": "import asyncio; await asyncio.sleep(60)", "cell_id": "cell-0"})
+        assert bridge.wait_for_message("execute_input", timeout=5)
+        time.sleep(0.5)  # Give the cell time to reach the await
+        bridge.send({"action": "interrupt"})
+        output = bridge.wait_for_message("output", timeout=5)
+        assert output and output["output"]["ename"] == "CancelledError", output
+
+        time.sleep(0.5)  # The kernel skips what arrives right after an error
+        bridge.send({"action": "execute", "code": "print('next')", "cell_id": "cell-1"})
+        output = bridge.wait_for_message("output", timeout=5)
+        assert output and output["output"]["text"] == "next\n", output
+        print("PASS: An interrupt ends a top-level await")
+    finally:
+        bridge.stop()
+
+
 def test_inspect_does_not_wait_for_a_cell_that_just_started():
     """The kernel would answer only after the cell, and nothing else is handled meanwhile."""
     bridge = KernelBridgeTest()
@@ -748,6 +773,7 @@ def run_all_tests():
         test_skipped_request_has_no_duration,
         test_stdin_input_request_reply,
         test_interrupt,
+        test_interrupt_ends_a_top_level_await,
         test_inspect_does_not_wait_for_a_cell_that_just_started,
         test_restart,
     ]

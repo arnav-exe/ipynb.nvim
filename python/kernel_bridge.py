@@ -579,6 +579,9 @@ class KernelBridge:
         if self.kernel_manager:
             try:
                 self.kernel_manager.interrupt_kernel()
+                # A cell that waits in a top-level await notices the interrupt only when
+                # something else happens in its event loop, such as a request that arrives.
+                self.kernel_client.kernel_info()
                 self.pending_input_requests.clear()
                 self.send_message({"type": "interrupted"})
             except Exception as e:
