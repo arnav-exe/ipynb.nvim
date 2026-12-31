@@ -63,12 +63,14 @@ local function figure(columns, rows)
 end
 
 ---Open a notebook with one code cell for each given list of outputs, in the only window
-local function open_with_outputs(outputs)
+---@param outputs Output[][]
+---@param prefix string|nil Of the cell ids
+local function open_with_outputs(outputs, prefix)
   vim.cmd('silent! tabonly | silent! only')
   local cells = {}
   for i, cell_outputs in ipairs(outputs) do
     cells[i] = {
-      cell_type = 'code', id = 'cell-' .. i, metadata = vim.empty_dict(), execution_count = i,
+      cell_type = 'code', id = (prefix or 'cell-') .. i, metadata = vim.empty_dict(), execution_count = i,
       source = 'x = ' .. i, outputs = cell_outputs,
     }
   end
@@ -224,7 +226,7 @@ local function change_windows(keys)
   h.feedkeys(keys)
   -- Neovim fires this before it waits for the next key, which it never does in a test
   vim.api.nvim_exec_autocmds('WinResized', {})
-  vim.wait(150)
+  h.wait_until_settled()
 end
 
 h.run_test('figures_follow_the_size_of_the_windows', function()
@@ -234,7 +236,7 @@ h.run_test('figures_follow_the_size_of_the_windows', function()
     { figure(60, 22) },
   })
   local ids_before = ids(state)
-  vim.wait(150)
+  h.wait_until_settled()
   h.assert_eq(drawn(state), 'A/78x16/B/10x5/C, 57x21')
   h.assert_eq(#requests, 0, 'Opening a notebook should not draw the figures twice')
 
@@ -280,12 +282,28 @@ h.run_test('figures_are_fitted_once_after_a_window_edge_was_dragged', function()
   local state = open_with_outputs({ { figure(100, 20) }, { figure(10, 5) } })
   change_windows(':vsplit | enew<CR><C-w>p')
   requests = {}
-  for _ = 1, 10 do
-    h.feedkeys('2<C-w><lt>')
-    vim.api.nvim_exec_autocmds('WinResized', {})
+  -- The time between two events depends on the machine, so let the timers end only after the last one
+  local timer_start, timer_stop, timers = vim.fn.timer_start, vim.fn.timer_stop, {}
+  vim.fn.timer_start = function(delay, callback)
+    table.insert(timers, { delay = delay, callback = callback })
+    return #timers
   end
+  vim.fn.timer_stop = function(id)
+    if not timers[id] then return timer_stop(id) end -- it was started before
+    timers[id].stopped = true
+  end
+  local ok, err = pcall(function()
+    for _ = 1, 10 do
+      h.feedkeys('2<C-w><lt>')
+      vim.api.nvim_exec_autocmds('WinResized', {})
+    end
+  end)
+  vim.fn.timer_start, vim.fn.timer_stop = timer_start, timer_stop
+  assert(ok, err)
   h.assert_eq(#requests, 0, 'Nothing should be sent while the edge is moving')
-  vim.wait(150)
+  timers = vim.tbl_filter(function(timer) return not timer.stopped and timer.delay >= 100 end, timers)
+  h.assert_eq(#timers, 1, 'Each event should start the time again')
+  timers[1].callback()
   h.assert_eq(drawn(state), '15x3, 10x5')
   h.assert_eq(#requests, 1, 'Only the wide figure has to change')
   local request = requests[1]
@@ -302,7 +320,7 @@ h.run_test('figures_fit_the_window_that_a_hidden_notebook_is_shown_in', function
   change_windows(':only<CR>')
   h.assert_eq(drawn(state), '35x7', 'The notebook is not on screen')
   h.feedkeys(':buffer ' .. state.facade_buf .. '<CR>')
-  vim.wait(150)
+  h.wait_until_settled()
   h.assert_eq(drawn(state), '76x15')
 end)
 
@@ -405,7 +423,7 @@ h.run_test('figures_get_their_ids_back_when_an_autocommand_changed_the_color_sch
   vim.cmd('doautocmd CursorMoved')
   h.assert_true(ids(state) ~= before)
   h.feedkeys(':split<CR>')
-  vim.wait(150)
+  h.wait_until_settled()
   h.assert_eq(ids(state), before)
 end)
 
@@ -605,6 +623,157 @@ h.run_test('the_id_of_a_replaced_figure_is_never_given_to_another_cell', functio
   h.wait_until_settled()
   note()
   h.assert_eq(vim.tbl_count(ids_of_cell[1]), 1, 'Cell 1 should use its own id again')
+end)
+
+h.run_test('a_figure_that_is_freed_while_another_one_loads_is_loaded_again', function()
+  local state = open_with_outputs({ { figure(20, 5) }, { figure(30, 6) } })
+  h.wait_until_settled()
+  freed = {}
+  local image = package.loaded.snacks.image.image
+  local new = image.new
+  image.new = function(path)
+    local img, is_slow = new(path), vim.fn.readfile(path)[1] == '43x5'
+    img.ready = function() return not is_slow or freed[1200] ~= nil end
+    return img
+  end
+  local ok, err = pcall(function()
+    replace_outputs(state, 1, { text('no figure') }) -- so the first figure will be freed
+    replace_outputs(state, 2, { figure(20, 5), figure(43, 5) })
+    h.assert_eq(freed[1200], 1, 'It should be freed while the slow one loads')
+    wait_shown(state, '20, 43')
+  end)
+  image.new = new
+  assert(ok, err)
+end)
+
+---The figures that the terminal shows in an output window, by their full width
+local function shown_in_window(buf)
+  local result = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace('notebook_outputs'), 0, -1, { details = true })) do
+    local group = mark[4].hl_group
+    if group:match('^IpynbImage') and group ~= result.group then
+      local hl = vim.api.nvim_get_hl(0, { name = group })
+      table.insert(result, placed[hl.fg .. '/' .. hl.sp] and (hl.fg % GENERATION - 1000) / 10 or 'blank')
+      result.group = group
+    end
+  end
+  return table.concat(result, ', ')
+end
+
+---Open the output window of a cell, and leave it open
+---@return number buf
+local function leave_window_open(state, idx)
+  require('ipynb.output').open_output_float(state, idx)
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(state.facade_buf))
+  return buf
+end
+
+h.run_test('an_output_window_shows_no_figure_of_another_cell', function()
+  local output = require('ipynb.output')
+  local function clear(state, idx) output.clear_outputs(state, idx) end
+  local B, C, D, E = figure(44, 5), figure(45, 5), figure(46, 5), figure(47, 5)
+  local function live(state, idx)
+    for _, frame in ipairs({ B, C, D, E }) do
+      replace_outputs(state, idx, { frame })
+      h.wait_until_settled()
+    end
+  end
+  for name, case in pairs({
+    -- What to do, and what the windows of cells 1 and 2 can show then
+    ['another cell shows the same figure first'] = { function(state)
+      clear(state, 1)
+      live(state, 3)
+    end, '', '44' },
+    ['both cells of two windows are cleared'] = { function(state)
+      clear(state, 1)
+      clear(state, 2)
+      replace_outputs(state, 3, { B, B })
+      h.wait_until_settled()
+      replace_outputs(state, 3, { D, E })
+    end, '', '' },
+    ['a live plot runs again in another cell'] = { function(state)
+      clear(state, 1)
+      for _ = 1, 3 do
+        live(state, 3)
+        clear(state, 3)
+      end
+    end, '', '44' },
+    ['a cell is cut, and comes back with undo'] = { function(state)
+      h.feedkeys('ggdd')
+      live(state, 2)
+      h.feedkeys('u')
+      h.wait_until_settled()
+      live(state, 2)
+    end, '44', '47' }, -- the plot of cell 2 itself goes on in its window
+    ['a cell is cut and pasted'] = { function(state)
+      h.feedkeys('ggddP')
+      live(state, 1)
+    end, '', '44' },
+    ['the notebook is loaded again'] = { function(state)
+      vim.cmd('silent write | silent edit!')
+      live(state, 3)
+      live(state, 2)
+    end, '44', '44 47' },
+    ['a display in two cells is updated'] = { function(state)
+      local display = {}
+      for i = 1, 2 do setmetatable(state.cells[i].outputs[1], display) end
+      output.update_display(state, display, C.data, {})
+      h.wait_until_settled()
+      clear(state, 1)
+      replace_outputs(state, 3, { C })
+      h.wait_until_settled()
+      live(state, 3)
+    end, '45', '45' },
+    ['a copy of the notebook has a cell with the same id'] = { function(state)
+      clear(state, 1)
+      local copy = vim.fn.tempname() .. '.ipynb'
+      vim.fn.writefile(vim.fn.readfile(state.source_path), copy)
+      vim.cmd('silent write | silent split ' .. copy)
+      local other = require('ipynb.state').get()
+      h.assert_eq(other.cells[1].id, state.cells[1].id)
+      live(other, 1)
+      vim.cmd('close')
+    end, '', '44' },
+  }) do
+    -- With ids of their own, because the cells of other tests can have left placement ids for theirs
+    local state = open_with_outputs({ { B }, { B }, {} }, name:gsub(' ', '-') .. '-')
+    local windows = { leave_window_open(state, 1), leave_window_open(state, 2) }
+    h.assert_eq(shown_in_window(windows[1]) .. ' ' .. shown_in_window(windows[2]), '44 44')
+    case[1](state)
+    h.wait_until_settled()
+    for i, buf in ipairs(windows) do
+      local figures = shown_in_window(buf)
+      h.assert_true(figures == 'blank' or vim.list_contains(vim.split(case[1 + i], ' '), figures),
+        ('Window %d shows %s after: %s'):format(i, figures, name))
+    end
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('an_open_output_window_costs_at_most_one_highlight_group', function()
+  ---Run a live plot in cell 2 several times, after clearing the same figure in cell 1
+  ---@return number groups How many highlight groups that took
+  local function run(first_width, window_open)
+    local state = open_with_outputs({ { figure(first_width, 4) }, {} })
+    if window_open then leave_window_open(state, 1) end
+    require('ipynb.output').clear_outputs(state, 1)
+    local before = count_groups()
+    for _ = 1, 4 do
+      for _ = 1, 3 do
+        for i = 0, 2 do
+          replace_outputs(state, 2, { figure(first_width + i, 4) })
+          h.wait_until_settled()
+        end
+      end
+      require('ipynb.output').clear_outputs(state, 2)
+    end
+    h.close_all_notebooks()
+    return count_groups() - before
+  end
+  local without, with = run(50, false), run(60, true)
+  h.assert_true(without <= 3, 'Each new run takes one, and the first none, but these took ' .. without)
+  h.assert_true(with <= without + 1, ('%d instead of %d'):format(with, without))
 end)
 
 h.run_test('figures_that_come_faster_than_they_load_are_still_shown', function()

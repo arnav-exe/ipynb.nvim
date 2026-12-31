@@ -1166,6 +1166,7 @@ function M.open_output_float(state, cell_idx)
   vim.bo[buf].bufhidden = 'wipe'
   vim.bo[buf].modifiable = false
   vim.bo[buf].filetype = 'notebook_output'
+  require('ipynb.images').add_output_window(buf, state, cell.id)
 
   -- Calculate float dimensions
   local width = math.min(100, math.floor(vim.o.columns * 0.8))

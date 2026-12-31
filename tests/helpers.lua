@@ -326,11 +326,12 @@ vim.defer_fn = function(fn, timeout)
 	end, timeout)
 end
 
----Wait until outputs are drawn and old figures are freed, which happens a moment after they arrive
+---Wait until outputs are drawn, old figures are freed, and figures are fitted to windows that have changed.
+---That happens a moment later.
 function M.wait_until_settled()
 	vim.wait(0) -- handles what has just arrived
 	assert(vim.wait(10000, function()
-		return deferred == 0
+		return deferred == 0 and #vim.fn.timer_info() == 0
 	end, 5), "Outputs are still being drawn")
 end
 
