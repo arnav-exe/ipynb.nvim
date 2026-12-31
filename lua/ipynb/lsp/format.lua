@@ -536,14 +536,14 @@ function M.format_cell(state, cell_idx, callback, join_tick)
         -- Refresh diagnostics
         diagnostics.refresh_facade_diagnostics(state)
 
-        -- Update markers and visuals if line count changed
+        -- Update markers if line count changed
         if line_count_changed then
           cells_mod.place_markers(state)
-          require('ipynb.visuals').render_all(state)
-
           -- The cell being edited can be this one or one below it
           require('ipynb.edit').refresh_after_cell_edits(state, {})
         end
+        -- Replacing the lines moved their left border to the line below the cell
+        require('ipynb.visuals').render_all(state, { cell_idx })
       end
 
       if callback then callback(#translated > 0) end
