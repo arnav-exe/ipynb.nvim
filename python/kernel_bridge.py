@@ -9,7 +9,6 @@ Uses jupyter_client to manage kernel connections.
 import asyncio
 from collections import Counter, deque
 from datetime import datetime
-import glob
 import json
 import os
 import signal
@@ -797,14 +796,10 @@ class KernelBridge:
                     self._interrupted()
                 elif self.lost_since:
                     raise RuntimeError("there is no connection to the kernel")
-                elif pid := self._find_ipykernel():
-                    # Asked for an interrupt, ipykernel sends itself the same signal. But if the
-                    # cell prints, it then often hangs for good: in 20 of 100 cases, and not in 1 to 3.
-                    (os.killpg if os.getpgid(pid) == pid else os.kill)(pid, signal.SIGINT)
-                    self._interrupted()
                 else:
-                    # It has to do it itself. A kernelspec would not tell whether it can:
-                    # ipykernel's says nothing about it.
+                    # Only the kernel itself knows its process: the one that listens on its port can be a
+                    # tunnel, or a fork of a kernel that has died. So ask it, and never send a signal.
+                    # Its kernelspec would not tell whether it can: ipykernel's says nothing about it.
                     msg = self.kernel_client.session.msg("interrupt_request", {})
                     self.kernel_client.control_channel.send(msg)
                     self.interrupt_request = (msg["header"]["msg_id"], time.monotonic() + self.MAX_SECONDS_TO_INTERRUPT)
@@ -813,39 +808,6 @@ class KernelBridge:
                     "type": "error",
                     "error": f"Failed to interrupt: {str(e)}"
                 })
-
-    def _find_ipykernel(self) -> Optional[int]:
-        """The process of a kernel that is not ours, if it is an ipykernel on this machine and that is certain.
-
-        It belongs to the same user, was started with our connection file and listens on
-        its port. At the other end of a tunnel there is no such process.
-        """
-        port = f":{self.kernel_client.shell_port:04X}"
-        connection_file = os.path.abspath(self.kernel_manager.connection_file).encode()
-        try:
-            with open("/proc/net/tcp") as table:
-                rows = [line.split() for line in table]
-        except OSError:
-            return None  # not Linux
-        listening = {f"socket:[{row[9]}]" for row in rows if row[1].endswith(port) and row[3] == "0A"}
-        parents = {}
-        for process in glob.glob("/proc/[0-9]*"):
-            try:
-                if os.stat(process).st_uid != os.getuid():
-                    continue
-                with open(f"{process}/cmdline", "rb") as cmdline:
-                    args = cmdline.read().split(b"\0")
-                if (
-                    b"ipykernel_launcher" in args and connection_file in args
-                    and any(os.readlink(fd) in listening for fd in glob.glob(f"{process}/fd/*"))
-                ):
-                    with open(f"{process}/stat") as stat:
-                        parents[int(process[6:])] = int(stat.read().rpartition(")")[2].split()[1])
-            except OSError:
-                pass  # It has ended.
-        # A process that the kernel has forked looks the same.
-        found = [pid for pid, parent in parents.items() if parent not in parents]
-        return found[0] if len(found) == 1 else None
 
     def _poll_interrupt(self):
         """Look for the answer of a kernel that is not ours to an interrupt."""

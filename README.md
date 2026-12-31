@@ -525,7 +525,9 @@ If Python does not answer within a minute, for example because it is on a networ
 
 `:NotebookKernelConnect` attaches the notebook to a kernel that is already running, for example one of JupyterLab. It is not the notebook's own:
 
-- `:NotebookKernelInterrupt` works as usual with ipykernel on the same machine. Any other kernel is asked to interrupt itself. If it does not answer, a message says so, and you have to interrupt it where it was started. ipykernel on another machine understands the request, but it can hang if the cell is just then printing without a pause.
+- Connecting to a kernel that is busy fails. Wait until it is idle.
+- `:NotebookKernelInterrupt` asks the kernel to interrupt itself, which ipykernel understands. If a kernel does not answer, a message says so, and you have to interrupt it where it was started.
+- If a cell prints without a pause, ipykernel can hang when it is asked, in about 1 of 5 cases. This is a fault in ipykernel. Such a kernel has to be restarted where it was started, and its variables are lost.
 - `:NotebookKernelRestart` is refused, because the kernel could not be started again. Restart it where it was started; the notebook stays connected.
 - `:NotebookKernelShutdown` and closing the notebook only disconnect from it.
 
