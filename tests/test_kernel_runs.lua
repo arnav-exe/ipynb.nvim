@@ -135,7 +135,7 @@ h.run_test('a_cell_can_be_edited_moved_cut_and_restored_between_two_runs', funct
   press(state, 1, '<C-CR>')
   wait_shown(state, 1, 'busy [1] start 1')
   h.enter_cell(1)
-  h.set_edit_content((SLOW:gsub('start', 'new')))
+  h.set_edit_content((SLOW:gsub('"start"', '"new"')))
   h.feedkeys('<C-CR>')
   h.exit_cell()
   press(state, 1, '<M-j>')
@@ -244,22 +244,24 @@ while not os.path.exists("%send"): await asyncio.sleep(0.01)]]):format(GATE) })
   press(state, 1, '<C-CR>')
   wait_shown(state, 1, 'idle [1] started')
   vim.cmd('silent write')
+  vim.cmd('silent edit!') -- does not cut off the thread
   h.assert_false(vim.bo[state.facade_buf].modified)
   -- The kernel takes an inspection for the request that the thread belongs to
   local inspected
   require('ipynb.kernel').inspect(state, 'print', nil, function() inspected = true end)
   assert(vim.wait(15000, function() return inspected end, 10), 'The kernel should answer')
   print_late()
-  wait_shown(state, 1, 'idle [1] started late 1 late 2 late 3')
+  wait_shown(state, 1, 'new [1] started late 1 late 2 late 3')
   h.assert_true(vim.bo[state.facade_buf].modified, 'Output that is not in the file should count as unsaved')
 
   close_gates()
   press(state, 2, '<C-CR>')
   wait_shown(state, 2, 'idle [2] started')
+  vim.cmd('silent edit!') -- also if the output is not in the file
   press(state, 3, '<C-CR>')
   wait_shown(state, 3, 'busy [3] other')
   print_late()
-  wait_shown(state, 2, 'idle [2] started late 1 late 2 late 3')
+  wait_shown(state, 2, 'new [2] started late 1 late 2 late 3')
   open_gate('end')
   wait_shown(state, 3, 'idle [3] other')
 end)
@@ -331,10 +333,18 @@ local function edit(idx, text)
 end
 
 -- Reload while cell 1 runs or waits. The file always has its old output.
-local OTHER = ('import os, time\nwhile not os.path.exists("%send"): time.sleep(0.01)'):format(GATE)
-local OLD = 'print("old 1", flush=True)\n' .. OTHER .. '\nprint("old 2")'
-local NEW = OLD:gsub('old', 'new')
+local WAIT = 'import os, time\nwhile not os.path.exists("%s%s"): time.sleep(0.01)'
+local OTHER = WAIT:format(GATE, 'other')
+local OLD = 'print("old 1", flush=True)\n' .. WAIT:format(GATE, 'end') .. '\nprint("old 2")'
+local NEW = OLD:gsub('"old', '"new') -- with the quotes, because the path of the gate can contain the word too
 local SAVED = 'old 1 old 2'
+
+---Start another kernel, which needs much longer than the few keys after this
+local function start_again()
+  vim.cmd('NotebookKernelShutdown')
+  vim.cmd('NotebookKernelStart ' .. procs.python)
+end
+
 for _, case in ipairs({
   { name = 'changed_text', act = function(state)
     edit(1, NEW)
@@ -344,25 +354,32 @@ for _, case in ipairs({
   { name = 'same_text', act = function(state)
     press(state, 1, '<C-CR>')
     wait_shown(state, 1, 'busy [1] old 1')
+  end, at_once = 'busy [1] old 1', unsaved = true, shown = 'idle [1] ' .. SAVED },
+  { name = 'text_changed_and_saved_after_the_key', act = function(state)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] old 1')
+    edit(1, NEW)
+    vim.cmd('silent write')
   end, at_once = 'busy [1] old 1', shown = 'idle [1] ' .. SAVED },
   { name = 'text_changed_after_the_key', act = function(state)
     press(state, 1, '<C-CR>')
     wait_shown(state, 1, 'busy [1] old 1')
     edit(1, NEW)
-  end, at_once = 'busy [1] old 1', shown = 'idle [1] ' .. SAVED },
+  end, at_once = 'busy [1] old 1', unsaved = true, shown = 'idle [1] ' .. SAVED },
   { name = 'text_changed_between_two_runs', act = function(state)
     press(state, 1, '<C-CR>')
     wait_shown(state, 1, 'busy [1] old 1')
     edit(1, NEW)
     press(state, 1, '<C-CR>')
-  end, at_once = 'busy [1] old 1', dropped = true, shown = 'idle [1] ' .. SAVED },
+  end, at_once = 'busy [1] old 1', unsaved = true, dropped = true, shown = 'idle [1] ' .. SAVED },
   { name = 'text_changed_and_the_first_run_has_ended', act = function(state)
     press(state, 1, '<C-CR>')
     press(state, 2, '<C-CR>')
     edit(1, NEW)
     press(state, 1, '<C-CR>')
+    open_gate('end')
     wait_shown(state, 1, 'queued [1] ' .. SAVED)
-  end, dropped = true, shown = 'new [1] ' .. SAVED },
+  end, unsaved = true, dropped = true, shown = 'new [1] ' .. SAVED },
   { name = 'text_changed_and_the_first_run_was_ended_by_a_restart', act = function(state)
     press(state, 1, '<C-CR>')
     wait_shown(state, 1, 'busy [1] old 1')
@@ -371,7 +388,7 @@ for _, case in ipairs({
     edit(1, NEW)
     press(state, 1, '<C-CR>')
     wait_shown(state, 2, 'busy [1]')
-  end, dropped = true, shown = 'new [ ]' },
+  end, unsaved = true, dropped = true, shown = 'new [ ]' },
   { name = 'text_changed_back_between_two_runs', act = function(state)
     edit(1, NEW)
     press(state, 1, '<C-CR>')
@@ -393,27 +410,28 @@ for _, case in ipairs({
     edit(1, NEW)
     press(state, 1, '<C-CR>')
     h.assert_eq(shown(state.cells[1]), 'queued [ ]')
-  end, dropped = true, shown = 'new [9] ' .. SAVED },
+  end, unsaved = true, dropped = true, shown = 'new [9] ' .. SAVED },
   { name = 'waiting_cell_with_the_same_text', act = function(state)
     press(state, 2, '<C-CR>')
     press(state, 1, '<C-CR>')
     h.assert_eq(shown(state.cells[1]), 'queued [ ]')
-  end, at_once = 'queued [ ]', shown = 'idle [2] ' .. SAVED },
+  end, at_once = 'queued [ ]', unsaved = true, shown = 'idle [2] ' .. SAVED },
   { name = 'cell_waiting_for_the_kernel_with_changed_text', act = function(state)
     edit(1, NEW)
-    vim.cmd('NotebookKernelShutdown')
-    vim.cmd('NotebookKernelStart ' .. procs.python)
+    start_again()
     press(state, 1, '<C-CR>')
     h.assert_eq(shown(state.cells[1]), 'queued [9] ' .. SAVED)
   end, dropped = true, shown = 'new [9] ' .. SAVED },
-  { name = 'cut_cell_waiting_for_the_kernel', starting = true, act = function(state)
+  { name = 'cut_cell_waiting_for_the_kernel', act = function(state)
     edit(1, NEW)
+    start_again()
     press(state, 1, '<C-CR>')
     press(state, 1, 'dd')
     h.assert_eq(#state.cells, 1)
   end, shown = 'new [9] ' .. SAVED },
-  { name = 'converted_cell_waiting_for_the_kernel', starting = true, act = function(state)
+  { name = 'converted_cell_waiting_for_the_kernel', act = function(state)
     edit(1, NEW)
+    start_again()
     press(state, 1, '<C-CR>')
     press(state, 1, '\\km')
     h.assert_eq(state.cells[1].type, 'markdown')
@@ -424,7 +442,7 @@ for _, case in ipairs({
     edit(1, NEW)
     press(state, 1, '<C-CR>')
     h.assert_eq(shown(state.cells[1]), 'queued [ ]')
-  end, at_once = 'queued [ ]', dropped = true, shown = 'idle [2] ' .. SAVED },
+  end, at_once = 'queued [ ]', unsaved = true, dropped = true, shown = 'idle [2] ' .. SAVED },
 }) do
   h.run_test('reload_during_a_run_' .. case.name, function()
     local state = open({ OLD, OTHER }, {
@@ -449,8 +467,10 @@ for _, case in ipairs({
     vim.notify = notify
     h.assert_eq(shown(state.cells[1]), case.at_once or case.shown, 'Right after the reload')
     h.assert_eq(#messages, case.dropped and 1 or 0, 'Messages')
+    h.assert_eq(vim.bo[state.facade_buf].modified, case.unsaved or false, 'Output that is not in the file is unsaved')
 
     open_gate('end')
+    open_gate('other')
     assert(vim.wait(20000, function()
       h.assert_true(not shown(state.cells[1]):find('new %d'), 'Not even for a moment: ' .. shown(state.cells[1]))
       return state.kernel.connected and not state.kernel.starting and state.kernel.execution_state == 'idle'
