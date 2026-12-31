@@ -509,6 +509,16 @@ Check `:NotebookKernelStatus` for the Python path being used.
 Ensure `jupyter_client` is installed: `pip install jupyter_client`
 For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
+**Kernel died**
+
+The kernel's process ended, for example because memory ran out or a library crashed. Its variables are gone, but the outputs stay.
+`:NotebookKernelStart` starts a new kernel. `:NotebookKernelRestart` does too, and clears the outputs.
+
+**Lost the connection to the kernel**
+
+A kernel attached with `:NotebookKernelConnect` is out of reach, for example because an SSH tunnel closed. The notebook goes on when the connection is back. What a cell printed meanwhile is missing, and a line in its output says so.
+If the kernel has ended, use `:NotebookKernelStart` or `:NotebookKernelConnect`.
+
 **`input()` appears stuck**
 
 The kernel is waiting for stdin. Enter text in the floating prompt and press `<CR>`. An answer is one line: pasted lines are joined with spaces, and a password prompt takes only the first one.

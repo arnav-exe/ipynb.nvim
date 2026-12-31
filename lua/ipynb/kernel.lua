@@ -18,6 +18,7 @@ local M = {}
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
 ---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
+---@field lost boolean|nil Whether the connection to a kernel that somebody else started is broken
 ---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
 
 ---Create a new kernel state for a notebook
@@ -469,7 +470,8 @@ local function handle_message(state, msg)
     end
 
   elseif msg_type == "interrupted" then
-    reset_execution(state)
+    -- The signal was sent, but a cell can catch it and go on. The kernel reports
+    -- the end of the running cell and of every cell that it skips after it.
     close_input_prompt(state)
     vim.schedule(function()
       vim.notify("Kernel interrupted", vim.log.levels.INFO)
@@ -487,6 +489,30 @@ local function handle_message(state, msg)
     kernel.connected = false
     reset_execution(state)
     close_input_prompt(state)
+
+  elseif msg_type == "connection_lost" then
+    kernel.lost = true
+    vim.schedule(function()
+      vim.notify("Lost the connection to the kernel, still trying. If it has ended, use :NotebookKernelStart", vim.log.levels.WARN)
+    end)
+
+  elseif msg_type == "connection_back" then
+    kernel.lost = nil
+    if msg.said_lost then
+      vim.schedule(function()
+        vim.notify("Connected to the kernel again", vim.log.levels.INFO)
+      end)
+    end
+
+  elseif msg_type == "settle" then
+    send_command(state, { action = "settle" }) -- the bridge may send requests only between two commands
+
+  elseif msg_type == "kernel_died" then
+    -- Stop the bridge too: the next start may be given another Python.
+    M.shutdown(state)
+    vim.schedule(function()
+      vim.notify(msg.error, vim.log.levels.ERROR)
+    end)
 
   elseif msg_type == "error" then
     if msg.action == "restart" then -- and not an earlier command that failed before the restart began
@@ -640,12 +666,12 @@ function M.start_bridge(state, python_path)
     on_stdout = function(job, data, _)
       data[1] = stdout_pending .. (data[1] or "")
       stdout_pending = table.remove(data) or ""
-      -- Drop the last words of a bridge being shut down (its "shutdown"
-      -- message would mark a newer kernel disconnected).
-      if not (state.kernel and state.kernel.job_id == job) then
-        return
-      end
       for _, line in ipairs(data) do
+        -- Drop the last words of a bridge being shut down (its "shutdown"
+        -- message would mark a newer kernel disconnected).
+        if not (state.kernel and state.kernel.job_id == job) then
+          return
+        end
         if line ~= "" then
           local ok, msg = pcall(vim.json.decode, line)
           if ok and msg then
@@ -700,6 +726,7 @@ function M.start_bridge(state, python_path)
   state.kernel.job_id = job_id
   state.kernel.python_path = python
   state.kernel.restarting = nil
+  state.kernel.lost = nil
   return true
 end
 
@@ -804,6 +831,10 @@ end
 ---@return boolean success
 function M.connect(state, opts)
   opts = opts or {}
+
+  if state.kernel and state.kernel.lost then
+    M.shutdown(state)
+  end
 
   if state.kernel and state.kernel.connected then
     vim.notify('Kernel already running. Use :NotebookKernelRestart to restart.', vim.log.levels.WARN)
@@ -959,7 +990,7 @@ function M.restart(state, clear_outputs)
   if state._input_state or (state.kernel and state.kernel.starting) then
     M.interrupt(state)
   end
-  if state.kernel and state.kernel.job_id then
+  if state.kernel then
     if clear_outputs then
       state.kernel.restarting = state.kernel.connected
       require("ipynb.output").clear_all_outputs(state)
@@ -973,7 +1004,11 @@ function M.restart(state, clear_outputs)
       require("ipynb.state").mark_if_unsaved(state)
       require("ipynb.visuals").render_all(state)
     end
-    send_command(state, { action = "restart" })
+    if state.kernel.job_id and not state.kernel.lost then
+      send_command(state, { action = "restart" })
+    else -- it died, was shut down or is out of reach
+      M.connect(state, { python_path = state.kernel.python_path })
+    end
   end
 end
 
@@ -1202,6 +1237,7 @@ function M.inspect_batch(state, identifiers, callback, timeout)
         sections = reply.sections or {},
         data = reply.data or {},
         metadata = reply.metadata or {},
+        busy = reply.busy,
       }
 
       pending = pending - 1
