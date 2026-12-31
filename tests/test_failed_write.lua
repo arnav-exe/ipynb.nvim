@@ -363,6 +363,7 @@ for _, case in ipairs({
   end },
   { name = 'existing file', cmd = 'file exists.ipynb | w', message = 'E13: File exists (add ! to override)', prepare = function()
     write_old('exists.ipynb')
+    vim.api.nvim_exec_autocmds('TextChanged', { buffer = 0 }) -- Neovim itself refuses this one
   end },
   { name = 'NotebookSave', cmd = 'NotebookSave', message = 'Notebook changed on disk. Reload it or use :write! to overwrite.', prepare = function()
     vim.fn.writefile({ '{}' }, 'n.ipynb')

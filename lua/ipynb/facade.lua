@@ -146,6 +146,7 @@ function M.create(state, buf)
   -- NOTE: filetype is NOT python - we don't want LSP to attach to facade
   -- LSP attaches to shadow buffer instead
   vim.bo[buf].filetype = 'ipynb' -- Custom filetype, no LSP
+  io_mod.protect(buf) -- After the user's FileType handlers, which can set the same options
   vim.bo[buf].modifiable = false -- User can't directly edit
   -- Don't set readonly - it causes warnings on :w even with BufWriteCmd handler
   -- modifiable=false is sufficient to prevent edits
@@ -226,6 +227,9 @@ function M.create(state, buf)
     group = group,
     buffer = buf,
     callback = function()
+      -- If the user kept the unsaved changes, Neovim would ask again whenever it writes the notebook itself (see io.protect).
+      -- That is not necessary, because io.convert refuses to do it.
+      if vim.bo[buf].modified then io_mod.note_file_time(buf) end
       require('ipynb.state').mark_if_unsaved(state)
     end,
   })
