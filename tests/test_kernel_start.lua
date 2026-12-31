@@ -159,6 +159,20 @@ local function run(state, idx)
   h.assert_eq(state.cells[idx].execution_state, 'queued', 'The cell should be marked')
 end
 
+h.run_test('a_python_whose_interpreter_is_missing_gives_one_error_and_can_be_retried', function()
+  local state = open()
+  local path = vim.fn.tempname()
+  vim.fn.writefile({ '#!/nonexistent/interpreter' }, path)
+  vim.fn.setfperm(path, 'rwx------')
+  vim.cmd('NotebookKernelStart ' .. path)
+  local err = wait_error()
+  h.assert_eq(err:sub(1, 42), "Kernel not started: Python can't be run: n")
+  h.assert_true(err:find(path, 1, true) ~= nil, err)
+
+  vim.cmd('NotebookKernelStart ' .. fake_python(STARTED))
+  wait_connected(state)
+end)
+
 h.run_test('cells_run_during_a_start_run_when_the_kernel_is_ready', function()
   local python = fake_python(STARTED, true)
   local state = open()

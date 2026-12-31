@@ -975,7 +975,13 @@ function M.connect(state, opts)
 
   state.kernel = state.kernel or create_kernel_state()
   state.kernel.automatic = opts.automatic
-  if not M.start_bridge(state, opts.python_path) then
+  local ok, started = pcall(M.start_bridge, state, opts.python_path)
+  if not ok then
+    -- jobstart() throws this if Python is executable but can't be run, e.g. a script whose interpreter is missing
+    local reason = assert(started:match("E903: (.*)"), started):gsub("^Process failed to start: ", "")
+    start_failed(state, "Kernel not started: Python can't be run: " .. reason)
+  end
+  if not ok or not started then
     return false
   end
   state.kernel.starting = true

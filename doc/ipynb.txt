@@ -307,8 +307,8 @@ KernelConfig                                                      *KernelConfig*
 ------------------------------------------------------------------------------
 ImageConfig                                                        *ImageConfig*
 
-    Requires snacks.nvim for inline image rendering in terminals that
-    support the kitty graphics protocol.
+    Requires snacks.nvim and ImageMagick (also for PNG) for inline image
+    rendering in terminals that support the kitty graphics protocol.
 
     Images that are larger than the window are scaled down, and follow it
     when it changes size. A notebook in several windows shows them at one
@@ -497,6 +497,10 @@ In Cell mode, they act on the cell being edited. Those that insert, delete,
 move, cut, paste or fold cells, and `:NotebookExecuteAndNext`,
 `:NotebookFormatAll` and `:NotebookJumpToCell`, leave that cell first.
 
+Another command can follow after a `|`, for example
+`:NotebookInsertCellBelow | NotebookMakeMarkdown`. The commands that take a
+path, file, kernel or name are an exception: for them, `|` is a part of it.
+
 Cell Operations: ~
 
     `:NotebookInsertCellBelow`     Insert a new cell below current
@@ -584,8 +588,12 @@ TROUBLESHOOTING                                         *ipynb-troubleshooting*
 
 Health check ~
 
-    Run `:checkhealth ipynb` to verify all dependencies are properly
-    configured.
+    Run `:checkhealth ipynb` in a notebook to see whether its kernel can
+    start, with which Python, and whether figures can be shown. It runs that
+    Python to look for the packages, but starts no kernel.
+    Outside a notebook, it only names a virtual environment that it finds in
+    the current folder or above, and does not run it. Open a notebook for the
+    full check.
 
 No highlighting ~
                                                              *ipynb-no-parser*
@@ -632,8 +640,10 @@ No LSP ~
 
 Kernel won't start ~
 
-    Check `:NotebookKernelStatus` for the Python path being used.
-    Ensure `jupyter_client` is installed: `pip install jupyter_client`
+    Run `:checkhealth ipynb` in the notebook. It shows the Python path being
+    used and what is missing.
+    Ensure `jupyter_client` and, for Python, `ipykernel` are installed there:
+    `pip install jupyter_client ipykernel`
     For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
 Kernel died ~
@@ -668,8 +678,26 @@ Lost the connection to the kernel ~
 
 Images not showing ~
 
-    Requires snacks.nvim and a terminal which fully supports the kitty graphics protocol
-    (kitty, Ghostty). For tmux, set `allow-passthrough=on`.
+    Requires snacks.nvim, ImageMagick and a terminal which fully supports the
+    kitty graphics protocol (kitty, Ghostty). For tmux, set
+    `allow-passthrough=on`.
+
+"[Image failed to load]" ~
+
+    Install ImageMagick and restart Neovim. snacks.nvim needs it for PNG too,
+    although `:checkhealth snacks` says "Only PNG files will be displayed"
+    without it.
+
+Unsaved work is lost after a crash ~
+
+    Neovim keeps no swap file for a notebook, so if it crashes, everything
+    since the last save is lost. Save often.
+
+A notebook that you can't write ~
+
+    Save a copy with `:w copy.ipynb`. Do not use `:w !sudo tee %`: it replaces
+    the notebook with the plugin's internal text of the cells, without
+    outputs, which is not a notebook any more.
 
 ==============================================================================
 STATUSLINE                                                   *ipynb-statusline*

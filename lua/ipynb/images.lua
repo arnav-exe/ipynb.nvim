@@ -296,10 +296,11 @@ end
 
 ---Check if snacks.nvim image module is available
 ---@return boolean
+---@return string|nil reason Why not
 function M.is_available()
 	local config = require("ipynb.config").get()
 	if config.images and config.images.enabled == false then
-		return false
+		return false, "images.enabled is false"
 	end
 
 	if snacks_available == true then
@@ -308,17 +309,17 @@ function M.is_available()
 
 	local ok, Snacks = pcall(require, "snacks")
 	if not ok then
-		return false
+		return false, "install snacks.nvim to view"
 	end
 
 	if not Snacks.image or not Snacks.image.placement then
-		return false
+		return false, "update snacks.nvim to view"
 	end
 
 	if Snacks.image.supports_terminal then
 		-- Asking the terminal runs the event loop. Until it has answered, snacks says that nothing is supported.
 		if postponed then
-			return false
+			return false, "waiting for the terminal"
 		end
 		postponed = {}
 		-- An error must not leave `postponed` set, because then no figure would be drawn any more
@@ -339,13 +340,22 @@ function M.is_available()
 			vim.notify_once("snacks.nvim could not ask the terminal about images: "
 				.. tostring(known and err or supported), vim.log.levels.WARN)
 		end
-		if not known or not supported then
-			return false
+		if not known then
+			return false, "snacks.nvim could not ask the terminal"
+		elseif not supported then
+			return false, "this terminal can't show images"
 		end
 	end
 
 	snacks_available = true
 	return true
+end
+
+---Get the text to show in place of an image
+---@return string|nil text nil if images can be shown
+function M.get_replacement()
+	local available, reason = M.is_available()
+	return not available and "[Image output - " .. reason .. "]" or nil
 end
 
 ---Put off drawing a cell if it has images and another call is waiting for the terminal's answer
