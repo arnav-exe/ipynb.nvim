@@ -30,8 +30,8 @@ Under the hood, the notebook is rendered into a single buffer for display. Enter
 
 - Neovim 0.10+
 - A C compiler that runs as `cc` (e.g., GCC or Clang)
-- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) to install the parsers that highlight the code in your cells (e.g., `:TSInstall python`). Its `main` branch needs Neovim 0.12: use `master` with older versions
-- Python 3.x with `jupyter_client` (for kernel execution)
+- [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) to install the parsers that highlight the code in your cells and find its variables for the inspector (e.g., `:TSInstall python`). Its `main` branch needs Neovim 0.12: use `master` with older versions
+- Python 3.x with `jupyter_client` (for kernel execution), and `ipykernel` to run Python
 
 ***Optional (but highly recommended):***
 
@@ -39,7 +39,7 @@ Under the hood, the notebook is rendered into a single buffer for display. Enter
 - [nvim-web-devicons](https://github.com/nvim-tree/nvim-web-devicons) for language icons in cell borders
 - [snacks.nvim](https://github.com/folke/snacks.nvim) for inline image rendering
   - a terminal that fully supports the kitty graphics protocol (e.g., kitty, Ghostty)
-  - ImageMagick required to display non-PNG image formats
+  - ImageMagick, also for PNG
 
 Run `:checkhealth ipynb` to verify your setup.
 
@@ -102,11 +102,16 @@ The plugin compiles its treesitter parser with `cc` when you open the first note
 
 - Execute a cell with `:NotebookExecuteCell` (default keymap: `<leader>kx`)
 
-The cell header shows elapsed seconds while the kernel runs the cell. When it finishes, the header shows the measured duration beside the execution count (for example, `[3] 1.25 s`). Timings are kept for the current notebook session. If a cell fails or is interrupted, the kernel skips the cells queued after it: they lose their old output and show no execution count, as in JupyterLab.
+The cell header shows elapsed seconds while the kernel runs the cell. When it finishes, the header shows the measured duration beside the execution count (for example, `[3] 1.25 s`). Timings are kept for the current notebook session. If a cell fails or is interrupted, the kernel skips the cells queued after it: they lose their old output and show no execution count, as in JupyterLab. They still run if the failed cell has the tag `raises-exception`.
+
+If you run a cell again while it is running, it runs once more after that. The output of the first run stays until the second one starts. If the first run fails, its error stays, because the kernel skips the second.
+
+If you reload the notebook with `:e!` while a cell runs or waits, it goes on, unless the file has other code in that cell. Then the output of the run is dropped, and a message says so.
 
 ### 5. View outputs
 
 - Outputs render inline as virtual lines below the cell
+- What a thread or an asyncio task prints after its cell has finished still appears below that cell, until you run, clear, cut or convert it. Since ipykernel 7.1, the kernel assigns the output of a thread to the cell that ran last, so there it appears below that one, as in JupyterLab
 - Use `:NotebookOutput` (default keymap: `<leader>ko`) to open a scrollable window with text and figures in output order. Use `j` and `k` to move through tall figures and `Y` to copy the text
 
 ### 6. Inspect variables
@@ -419,6 +424,8 @@ Entries merge by client name and action kind. Set an existing kind to a differen
 | `:NotebookInspectCell` | Show all cell variables | `cell_variables` | `<leader>kv` |
 | `:NotebookToggleAutoHover` | Toggle auto-hover | `toggle_auto_hover` | `<leader>kH` |
 
+Another command can follow after a `|`, for example `:NotebookInsertCellBelow | NotebookMakeMarkdown`. The commands that take a path, file, kernel or name are an exception: for them, `|` is a part of it.
+
 In Cell mode, the commands act on the cell being edited. Those that insert, delete, move, cut, paste or fold cells, and `:NotebookExecuteAndNext`, `:NotebookFormatAll` and `:NotebookJumpToCell`, leave that cell first.
 
 Note: `vim.lsp.buf.format()` is wrapped to work with notebooks automatically.
@@ -455,7 +462,8 @@ Disable with `kernel.show_status = false` in setup.
 
 **Health check**
 
-Run `:checkhealth ipynb` to verify all dependencies are properly configured.
+Run `:checkhealth ipynb` in a notebook to see whether its kernel can start, with which Python, and whether figures can be shown. It runs that Python to look for the packages, but starts no kernel.
+Outside a notebook, it only names a virtual environment that it finds in the current folder or above, and does not run it. Open a notebook for the full check.
 
 **No highlighting**
 
@@ -505,8 +513,8 @@ If you see diagnostics like `Import "numpy" could not be resolved` while noteboo
 
 **Kernel won't start**
 
-Check `:NotebookKernelStatus` for the Python path being used.
-Ensure `jupyter_client` is installed: `pip install jupyter_client`
+Run `:checkhealth ipynb` in the notebook. It shows the Python path being used and what is missing.
+Ensure `jupyter_client` and, for Python, `ipykernel` are installed there: `pip install jupyter_client ipykernel`
 For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
 **Kernel died**
@@ -528,14 +536,14 @@ Press `<Esc>` / `<C-c>` to cancel (the plugin interrupts the kernel).
 
 **Images not showing**
 
-Requires snacks.nvim and a terminal which fully supports the kitty graphics protocol (kitty, Ghostty). For tmux, set `allow-passthrough=on`.
+Requires snacks.nvim, ImageMagick and a terminal which fully supports the kitty graphics protocol (kitty, Ghostty). For tmux, set `allow-passthrough=on`.
 
 **`[Image failed to load]` even when terminal support is true**
 
 If `:lua print(require("snacks").image.supports_terminal())` returns `true` but images still fail:
 
 - Run `:checkhealth snacks` (not just `:checkhealth ipynb`)
-- Ensure ImageMagick tools are installed (`magick`/`convert`) for non-PNG conversion
+- Ensure ImageMagick is installed (`magick`, or `identify` and `convert`), and restart Neovim after installing it. snacks.nvim needs it for PNG too, although `:checkhealth snacks` says "Only PNG files will be displayed" without it
 
 ## 🗺️ Roadmap
 
@@ -566,5 +574,7 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 🚫 **Not Supported:**
 
 - Notebook code actions outside the allowlist. Fix All is disabled by default.
+- Recovery after a crash. Neovim keeps no swap file for a notebook, so if it crashes, everything since the last save is lost. Save often.
+- Saving with `:w !sudo tee %`. It replaces the notebook with the plugin's internal text of the cells, without outputs, which is not a notebook any more. If you can't write the file, save a copy with `:w copy.ipynb`.
 - Notebooks in format 3 or older, from before 2015. Convert them with `jupyter nbconvert --to notebook --nbformat 4 old.ipynb`, which writes `old.nbconvert.ipynb`.
 - Cell types other than code, Markdown and raw, which some tools add. Such a cell is shown as a raw cell and saved with everything it had.

@@ -82,6 +82,8 @@ function M.setup_buffer(state, buf)
   local edit = require('ipynb.edit')
 
   local function create_command(name, callback, opts)
+    -- Not if there is an argument, because a file name can have a `|` in it
+    opts.bar = not opts.nargs
     vim.api.nvim_buf_create_user_command(buf, name, function(args)
       -- A cell's buffer can still be shown somewhere after the cell was left
       if buf ~= state.facade_buf and not (state.edit_state and state.edit_state.buf == buf) then
@@ -408,7 +410,7 @@ function M.setup()
 
       vim.notify(table.concat(lines, '\n'), vim.log.levels.INFO)
     end)
-  end, { desc = 'List available Jupyter kernels' })
+  end, { desc = 'List available Jupyter kernels', bar = true })
 end
 
 return M

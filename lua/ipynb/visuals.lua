@@ -381,6 +381,13 @@ local function build_top_border(cell, width, border_hl, language, top_hint, star
         hl = execution_state == 'busy' and 'IpynbExecuting' or 'IpynbQueued',
       })
       table.insert(right_parts, { text = borders.horizontal, hl = border_hl })
+      -- The cell was run again meanwhile
+      if execution_state == 'busy' and cell.run and cell.run < cell.last_run then
+        local queued_str = '[' .. exec_icons.queued .. ']'
+        right_str = right_str .. queued_str .. borders.horizontal
+        table.insert(right_parts, { text = queued_str, hl = 'IpynbQueued' })
+        table.insert(right_parts, { text = borders.horizontal, hl = border_hl })
+      end
     end
   end
 

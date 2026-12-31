@@ -14,11 +14,13 @@ local M = {}
 ---@field kernel_name string Kernel name (e.g., "python3")
 ---@field language string|nil Language of that kernel, as its kernelspec spells it
 ---@field execution_state string Current state: "idle", "busy", "starting"
----@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
+---@field pending_cells table<string, {cell_id: string, started_ns: number|nil, run: number|nil}> Cells waiting for execution, and the last run they wait for
+---@field last_run number|nil Number of the run that was requested last. The numbers go on after a restart
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
 ---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
 ---@field lost boolean|nil Whether the connection to a kernel that somebody else started is broken
+---@field restarts number[]|nil For each restart that has not ended yet, the last run that was requested before it
 ---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
 
 ---Create a new kernel state for a notebook
@@ -103,11 +105,11 @@ local function rebuild_cell_index_map(state)
   state.kernel.cell_index_by_id = map
 end
 
----Resolve a kernel message target to the current cell index by stable cell_id.
+---Find a cell by its stable id.
 ---@param state NotebookState
 ---@param msg table
 ---@return number|nil cell_idx, Cell|nil cell
-local function resolve_message_cell(state, msg)
+local function find_message_cell(state, msg)
   if msg.cell_id and type(msg.cell_id) == "string" then
     local map = state.kernel and state.kernel.cell_index_by_id or nil
     local idx = map and map[msg.cell_id] or nil
@@ -135,6 +137,36 @@ local function resolve_message_cell(state, msg)
   end
 
   return nil, nil
+end
+
+---Resolve a kernel message target to the current cell index. A cell only gets messages about the
+---run that it shows and the ones it still waits for. The others are from before it was run again,
+---cleared, converted or reloaded with other code.
+---@param state NotebookState
+---@param msg table
+---@return number|nil cell_idx, Cell|nil cell
+local function resolve_message_cell(state, msg)
+  local idx, cell = find_message_cell(state, msg)
+  if cell and type(msg.run) == "number"
+    and not (cell.run and cell.run <= msg.run and cell.run_sources[msg.run]) then
+    return nil, nil
+  end
+  return idx, cell
+end
+
+---When a cell was run again before it had ended, show the new run once it starts, instead of the
+---one before it. If that one failed, the kernel skips the new run, and the error stays.
+---@param state NotebookState
+---@param msg table First message with something to show
+local function show_new_run(state, msg)
+  local idx, cell = resolve_message_cell(state, msg)
+  if cell and type(msg.run) == "number" and msg.run > cell.run then
+    cell.run_sources[cell.run] = nil
+    require("ipynb.output").clear_outputs(state, idx)
+    cell.run = msg.run
+    cell.execution_count = nil
+    cell.execution_duration_ms = nil
+  end
 end
 
 -- Only a running request needs a tick. Its pending entry expires on idle or reset.
@@ -170,13 +202,22 @@ local function redraw_execution(state)
   end)
 end
 
-local function reset_execution(state)
+---@param state NotebookState
+---@param last_run number|nil Last run that has ended or will not take place, if later ones still will
+local function reset_execution(state, last_run)
+  local waiting = {}
+  for id, pending in pairs(state.kernel.pending_cells or {}) do
+    if last_run and pending.run and pending.run > last_run then
+      waiting[id] = { cell_id = id, run = pending.run }
+    end
+  end
   state.kernel.execution_state = "idle"
-  state.kernel.pending_cells = {}
+  state.kernel.pending_cells = waiting
   state.kernel.waiting_cells = {}
   for _, cell in ipairs(state.cells or {}) do
     if cell.execution_state == "busy" or cell.execution_state == "queued" then
-      cell.execution_state = "idle"
+      local pending = waiting[cell.id]
+      cell.execution_state = pending and pending.run == cell.last_run and "queued" or "idle"
     end
   end
   redraw_execution(state)
@@ -186,8 +227,9 @@ local function update_execution(state, msg)
   local _, cell = resolve_message_cell(state, msg)
   if not cell or cell.type ~= "code" then return end
   if msg.type == "status" then
-    cell.execution_state = msg.state
-    cell.execution_duration_ms = msg.duration_ms
+    local run_again = msg.state == "idle" and type(msg.run) == "number" and msg.run < cell.last_run
+    cell.execution_state = run_again and "queued" or msg.state
+    cell.execution_duration_ms = msg.duration_ms or cell.execution_duration_ms
   else
     cell.execution_count = msg.execution_count
     cell.outputs_unsaved = true
@@ -291,27 +333,41 @@ end
 ---@param code string
 ---@return boolean success
 local function send_cell(state, cell_idx, code)
-  local cell = state.cells[cell_idx]
-  require("ipynb.output").clear_outputs(state, cell_idx)
+  local kernel, cell = state.kernel, state.cells[cell_idx]
+  kernel.last_run = (kernel.last_run or 0) + 1
+  cell.last_run = kernel.last_run
+
+  if cell.execution_state == "busy" or cell.execution_state == "queued" then
+    -- It runs once more after that. Until then it shows what it does now.
+    kernel.pending_cells[cell.id] = kernel.pending_cells[cell.id] or { cell_id = cell.id }
+    kernel.pending_cells[cell.id].run = cell.last_run
+  else
+    require("ipynb.output").clear_outputs(state, cell_idx)
+
+    -- The kernel sends the new count when it starts the cell, and none if it skips it.
+    cell.run = cell.last_run
+    cell.run_sources = {}
+    cell.execution_count = nil
+    cell.execution_duration_ms = nil
+    cell.execution_state = "queued"
+    kernel.pending_cells[cell.id] = { cell_id = cell.id, run = cell.last_run }
+  end
+  cell.run_sources[cell.last_run] = code
 
   -- Even a run that prints nothing changes the execution count.
   cell.outputs_unsaved = true
   require("ipynb.state").mark_if_unsaved(state)
 
-  -- The kernel sends the new count when it starts the cell, and none if it skips it.
-  cell.execution_count = nil
-  cell.execution_duration_ms = nil
-  cell.execution_state = "queued"
-  state.kernel.pending_cells[cell.id] = {
-    cell_id = cell.id,
-  }
-
   require("ipynb.visuals").render_all(state)
 
+  local tags = cell.metadata and cell.metadata.tags
   return send_command(state, {
     action = "execute",
     code = code,
     cell_id = cell.id,
+    run = cell.last_run,
+    -- As in Jupyter, the cells after an expected error still run
+    stop_on_error = not (type(tags) == "table" and vim.list_contains(tags, "raises-exception")),
   })
 end
 
@@ -322,15 +378,76 @@ local function send_waiting_cells(state)
   local waiting = kernel.waiting_cells
   kernel.waiting_cells = {}
   for _, run in ipairs(waiting) do
-    kernel.pending_cells[run.cell_id] = nil
     local idx, cell = resolve_message_cell(state, run)
+    if not (cell and cell.last_run) then -- else it was run twice, and has just been sent
+      kernel.pending_cells[run.cell_id] = nil
+    end
     if cell then
-      cell.execution_state = "idle"
+      if not cell.last_run then
+        cell.execution_state = "idle"
+      end
       if cell.type == "code" then
         send_cell(state, idx, run.source)
       end
     end
   end
+end
+
+---Hand what a cell runs and waits for over to the cell that takes its place in a reload. Output
+---belongs to the code that was run, so runs of other code are cut off, although the kernel goes on.
+---@param state NotebookState
+---@param old Cell
+---@param cell Cell|nil nil if the file has no such code cell
+---@return boolean shown Whether the outputs of the old cell belong to the new one, because their run goes on
+---@return boolean dropped Whether a run was cut off
+function M.hand_over_runs(state, old, cell)
+  if old.execution_state ~= "busy" and old.execution_state ~= "queued" then
+    return false, false
+  end
+  if cell and cell.source == old.source then
+    cell.execution_state = old.execution_state
+    cell.run, cell.last_run, cell.run_sources = old.run, old.last_run, old.run_sources
+    return cell.run ~= nil, false
+  end
+
+  local kernel, dropped = state.kernel, false
+  local function fits(source)
+    local same = cell ~= nil and source == cell.source
+    dropped = dropped or not same
+    return same
+  end
+
+  -- The kernel is still starting, so these can be taken back
+  local waits = false
+  kernel.waiting_cells = vim.tbl_filter(function(run)
+    if run.cell_id ~= old.id then return true end
+    local keep = fits(run.source)
+    waits = waits or keep
+    return keep
+  end, kernel.waiting_cells)
+
+  local sources, last_run = {}, nil
+  for run, source in pairs(old.run and old.run_sources or {}) do
+    if fits(source) then
+      sources[run] = source
+      last_run = math.max(run, last_run or run)
+    end
+  end
+  local shown = sources[old.run] ~= nil
+  if last_run then
+    cell.run, cell.last_run, cell.run_sources = old.run, last_run, sources
+    -- The run on display has ended if the cell waits for a later one
+    local ended = old.execution_state == "queued" and old.run < old.last_run
+    waits = last_run > old.run or not ended
+  end
+  if waits then
+    cell.execution_state = shown and old.execution_state or "queued"
+    kernel.pending_cells[old.id] = shown and kernel.pending_cells[old.id] or { cell_id = old.id }
+    kernel.pending_cells[old.id].run = last_run
+  else
+    kernel.pending_cells[old.id] = nil
+  end
+  return shown, dropped
 end
 
 ---Add an output to its cell and draw it. Text that arrives faster than that can be done is
@@ -342,12 +459,14 @@ local function receive_output(state, msg)
   kernel.waiting_outputs = kernel.waiting_outputs or {}
   if output.output_type == "stream" then
     local last = kernel.waiting_outputs[#kernel.waiting_outputs]
-    if last and not last.cleared and last.cell_id == msg.cell_id and last.output.name == output.name then
+    if last and not last.cleared and last.cell_id == msg.cell_id and last.run == msg.run
+      and last.output.name == output.name then
       table.insert(last.output.text, output.text)
       return
     end
     output.text = { output.text }
   end
+  show_new_run(state, msg)
   table.insert(kernel.waiting_outputs, msg)
 
   vim.schedule(function()
@@ -436,7 +555,9 @@ local function handle_message(state, msg)
     if msg.state == "idle" then
       close_input_prompt(state)
       if msg.cell_id and type(msg.cell_id) == "string" then
-        kernel.pending_cells[msg.cell_id] = nil
+        local pending = kernel.pending_cells[msg.cell_id]
+        local run_again = pending and pending.run and type(msg.run) == "number" and msg.run < pending.run
+        kernel.pending_cells[msg.cell_id] = run_again and { cell_id = msg.cell_id, run = pending.run } or nil
       end
     end
 
@@ -463,6 +584,7 @@ local function handle_message(state, msg)
     end)
 
   elseif msg_type == "execute_input" then
+    show_new_run(state, msg)
     if msg.execution_count then
       update_execution(state, msg)
     end
@@ -482,7 +604,7 @@ local function handle_message(state, msg)
 
   elseif msg_type == "restarted" then
     kernel.restarting = nil
-    reset_execution(state)
+    reset_execution(state, table.remove(kernel.restarts or {}, 1))
     close_input_prompt(state)
     vim.schedule(function()
       vim.notify("Kernel restarted", vim.log.levels.INFO)
@@ -520,6 +642,7 @@ local function handle_message(state, msg)
   elseif msg_type == "error" then
     if msg.action == "restart" then -- and not an earlier command that failed before the restart began
       kernel.restarting = nil
+      table.remove(kernel.restarts or {}, 1)
     end
     local err = msg.error or "Unknown error"
     if kernel.starting then
@@ -729,6 +852,7 @@ function M.start_bridge(state, python_path)
   state.kernel.job_id = job_id
   state.kernel.python_path = python
   state.kernel.restarting = nil
+  state.kernel.restarts = nil
   state.kernel.lost = nil
   return true
 end
@@ -851,7 +975,13 @@ function M.connect(state, opts)
 
   state.kernel = state.kernel or create_kernel_state()
   state.kernel.automatic = opts.automatic
-  if not M.start_bridge(state, opts.python_path) then
+  local ok, started = pcall(M.start_bridge, state, opts.python_path)
+  if not ok then
+    -- jobstart() throws this if Python is executable but can't be run, e.g. a script whose interpreter is missing
+    local reason = assert(started:match("E903: (.*)"), started):gsub("^Process failed to start: ", "")
+    start_failed(state, "Kernel not started: Python can't be run: " .. reason)
+  end
+  if not ok or not started then
     return false
   end
   state.kernel.starting = true
@@ -945,6 +1075,7 @@ function M.execute(state, cell_idx)
     table.insert(state.kernel.waiting_cells, { cell_id = cell.id, source = cell.source })
     state.kernel.pending_cells[cell.id] = { cell_id = cell.id }
     cell.execution_state = "queued"
+    cell.run, cell.last_run = nil, nil -- of an earlier kernel
     require("ipynb.visuals").render_all(state)
     return true
   end
@@ -1008,6 +1139,8 @@ function M.restart(state, clear_outputs)
       require("ipynb.visuals").render_all(state)
     end
     if state.kernel.job_id and not state.kernel.lost then
+      state.kernel.restarts = state.kernel.restarts or {}
+      table.insert(state.kernel.restarts, state.kernel.last_run or 0)
       send_command(state, { action = "restart" })
     else -- it died, was shut down or is out of reach
       M.connect(state, { python_path = state.kernel.python_path })

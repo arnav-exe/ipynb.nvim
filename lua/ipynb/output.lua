@@ -314,8 +314,9 @@ function M.render_output(output)
 
     if has_image then
       -- Image will be rendered by snacks.nvim if available, skip text here to avoid extmark conflict
-      if not images_mod.is_available() then
-        table.insert(lines, { { '[Image output - install snacks.nvim to view]', 'Comment' } })
+      local replacement = images_mod.get_replacement()
+      if replacement then
+        table.insert(lines, { { replacement, 'Comment' } })
       end
     else
       if output.data and output.data['text/plain'] then
@@ -337,13 +338,14 @@ function M.render_output(output)
 
     if has_image then
       -- Image will be rendered inline if snacks.nvim available
-      if images_mod.is_available() then
+      local replacement = images_mod.get_replacement()
+      if not replacement then
         -- Show text/plain as caption above image (split by newlines)
         if output.data and output.data['text/plain'] then
           add_text_plain_lines(lines, output.data['text/plain'], nil, 'IpynbOutput')
         end
       else
-        table.insert(lines, { { '[Image output - install snacks.nvim to view]', 'Comment' } })
+        table.insert(lines, { { replacement, 'Comment' } })
       end
     else
       if output.data and output.data['text/plain'] then
@@ -373,8 +375,9 @@ function M.build_output_text(cell)
       vim.list_extend(lines, to_rows(output.text))
     elseif output.output_type == 'execute_result' then
       local has_image = images_mod.get_image_data(output)
-      if has_image and not images_mod.is_available() then
-        table.insert(lines, '[Image output - install snacks.nvim to view]')
+      local replacement = has_image and images_mod.get_replacement()
+      if replacement then
+        table.insert(lines, replacement)
       else
         local text = output.data and output.data['text/plain']
         vim.list_extend(lines, to_rows(text or vim.inspect(output.data)))
@@ -388,8 +391,9 @@ function M.build_output_text(cell)
       end
     elseif output.output_type == 'display_data' then
       local has_image = images_mod.get_image_data(output)
-      if has_image and not images_mod.is_available() then
-        table.insert(lines, '[Image output - install snacks.nvim to view]')
+      local replacement = has_image and images_mod.get_replacement()
+      if replacement then
+        table.insert(lines, replacement)
       elseif output.data and output.data['text/plain'] then
         vim.list_extend(lines, to_rows(output.data['text/plain']))
       else
@@ -561,6 +565,10 @@ function M.clear_outputs(state, cell_idx)
   end
   cell.outputs = {}
   cell._stream_state = nil
+  -- What a thread of a finished run still prints does not come back
+  if cell.execution_state ~= 'busy' and cell.execution_state ~= 'queued' then
+    cell.run = nil
+  end
   -- What has arrived but is not in the cell yet
   for _, msg in ipairs(state.kernel and state.kernel.waiting_outputs or {}) do
     msg.cleared = msg.cleared or msg.cell_id == cell.id

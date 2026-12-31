@@ -85,21 +85,59 @@ local function check_python()
     })
   end
 
-  -- Check for Python
-  local python_path = vim.fn.exepath('python3')
-  if python_path == '' then
-    python_path = vim.fn.exepath('python')
+  -- :checkhealth has its own buffer, so the notebook is the one it was called from.
+  -- Without one, check for a Python notebook in the current folder.
+  local states = require('ipynb.state')
+  local buf = vim.fn.bufnr('#')
+  local state = states.get(buf) or states.get_from_edit_buf(buf)
+  local kernel = require('ipynb.kernel')
+  local python, source = kernel.get_python_info(state and state.source_path or vim.fn.getcwd() .. '/')
+  local current = state and state.kernel
+  if current and current.job_id and not current.lost then
+    python, source = current.python_path, 'in use' -- :NotebookKernelStart can be given another one
   end
 
-  if python_path ~= '' then
-    health.ok('Python found: ' .. python_path)
-  else
-    health.warn('Python not found in PATH', {
-      'Set kernel.python_path in your config to specify Python location',
+  if not python then
+    health.error('No kernel can start: Python not found', {
+      'Install Python, or set kernel.python_path in your config',
     })
+    return
+  elseif vim.fn.executable(python) ~= 1 then
+    health.error(('No kernel can start: %s (%s) is not executable'):format(python, source), {
+      'Correct kernel.python_path in your config',
+    })
+    return
+  end
+  health.ok(('Python for kernels: %s (%s)'):format(python, source))
+
+  if source == 'in use' and current.connected then
+    health.ok('A kernel is running')
+    return
+  elseif not state and source == 'venv' then
+    -- It can have come with a downloaded folder, in which somebody only wants to read a file
+    health.info('This Python was not run. To see whether a kernel can start with it, open a notebook and run '
+      .. '`:checkhealth ipynb` there')
+    return
   end
 
-  health.info('Kernel execution requires jupyter_client (pip install jupyter_client)')
+  local name = kernel.get_kernel_name(state or {})
+  local cmd = { python, plugin_root .. '/python/check_kernel.py', name }
+  local result = { stdout = '', stderr = '' }
+  -- In a process group of its own, so that everything it has started can be stopped too
+  local started, process = pcall(vim.system, cmd, { text = true, detach = true }, function(r) result = r end)
+  if started and not vim.wait(10000, function() return result.code ~= nil end, nil, true) then
+    vim.uv.kill(-process.pid, 'sigkill')
+  end
+  if result.code == 0 then
+    health.ok(('jupyter_client and the kernel %s are installed'):format(name))
+    return
+  end
+  local problem, advice = result.stdout:match('^([^\n]+)\n([^\n]+)')
+  problem = problem or result.stderr:match('([^\n]+)%s*$')
+    or (started and 'Python gave no answer' or "Python can't be run")
+  health.error('No kernel can start: ' .. problem, {
+    advice or 'Choose another Python with kernel.python_path in your config',
+  })
 end
 
 ---Check optional dependencies
@@ -114,27 +152,29 @@ local function check_optional()
     health.info('nvim-web-devicons not installed (optional, for language icons)')
   end
 
-  -- snacks.nvim for images
-  local snacks_ok, Snacks = pcall(require, 'snacks')
-  if snacks_ok then
-    local has_image = Snacks.image and Snacks.image.placement
-    if has_image then
-      -- Check terminal support
-      local terminal_supported = true
-      if Snacks.image.supports_terminal then
-        terminal_supported = Snacks.image.supports_terminal()
-      end
+  -- snacks.nvim and ImageMagick for figures
+  if require('ipynb.config').get().images.enabled == false then
+    health.info('Figures are not shown, because images.enabled is false')
+    return
+  end
 
-      if terminal_supported then
-        health.ok('snacks.nvim image support available')
-      else
-        health.info('snacks.nvim installed but terminal does not support images (requires kitty graphics protocol)')
-      end
-    else
-      health.info('snacks.nvim installed but image module not available')
-    end
+  local images = require('ipynb.images')
+  local available, reason = images.is_available()
+  if available and images.supports_placeholders() then
+    health.ok('snacks.nvim and this terminal can show figures')
   else
-    health.info('snacks.nvim not installed (optional, for inline images)')
+    health.warn('No figures: ' .. (reason or 'this terminal supports the kitty graphics protocol only in part'), {
+      'Use snacks.nvim in a terminal that fully supports the kitty graphics protocol (e.g., kitty, Ghostty)',
+    })
+  end
+
+  -- snacks.nvim runs one of these on every image, to get its size
+  if vim.fn.executable('magick') == 1 or vim.fn.executable('identify') == 1 then
+    health.ok('ImageMagick is installed (needed for figures)')
+  else
+    health.warn('No figures: ImageMagick is not installed. PNG figures need it too', {
+      'Install ImageMagick (e.g., `sudo apt install imagemagick` or `brew install imagemagick`) and restart Neovim',
+    })
   end
 end
 
@@ -151,16 +191,6 @@ local function check_config()
   local cfg = config.get()
   if cfg then
     health.ok('Configuration loaded')
-
-    -- Check custom python path if set
-    local custom_python = cfg.kernel and cfg.kernel.python_path
-    if custom_python then
-      if vim.fn.executable(custom_python) == 1 then
-        health.ok('kernel.python_path: ' .. custom_python)
-      else
-        health.error('kernel.python_path not executable: ' .. custom_python)
-      end
-    end
   else
     health.warn('Configuration not initialized', {
       'Call require("ipynb").setup() in your config',

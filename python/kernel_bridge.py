@@ -48,6 +48,9 @@ class KernelBridge:
         self.execution_count: int = 0
         self.pending_executions: Dict[str, Dict[str, Any]] = {}
         self.executions_lock = threading.Lock()
+        # The last run of each cell that has ended: a thread or task that it started can still print.
+        self.ended_executions: Dict[str, Dict[str, Any]] = {}
+        self.last_executed: Dict[str, Any] = {}
         # Re-entrant: SIGTERM can stop the main thread while it holds the lock,
         # and shutdown() then sends one more message.
         self.send_lock = threading.RLock()
@@ -222,6 +225,7 @@ class KernelBridge:
                 self.lost_since = self.lost_since or time.monotonic()
                 self.quiet_answers = 0
                 self.ask_again = None
+                self.last_executed = {}  # Another cell may run without us hearing of it.
                 with self.executions_lock:
                     for info in self.pending_executions.values():
                         info["in_break"] = info["output_missing"] = True
@@ -248,6 +252,7 @@ class KernelBridge:
             self.send_message({
                 "type": "output",
                 "cell_id": info["cell_id"],
+                "run": info.get("run"),
                 "output": {
                     "output_type": "stream",
                     "name": "stderr",
@@ -282,7 +287,7 @@ class KernelBridge:
             for info in self._executions_before(msg_id).values():
                 if "in_break" in info and not info.get("ended"):
                     info["ended"] = True
-                    self.send_message({"type": "status", "state": "idle", "cell_id": info["cell_id"]})
+                    self.send_message({"type": "status", "state": "idle", "cell_id": info["cell_id"], "run": info.get("run")})
         if busy:
             exec_info.pop("output_missing", None)
         elif exec_info.get("settles"):
@@ -290,7 +295,7 @@ class KernelBridge:
                 self._settle(msg_id, msg["header"].get("session"))
         elif exec_info.get("output_missing"):
             if "started_at" not in exec_info:  # It started during the break.
-                self.send_message({"type": "status", "state": "busy", "cell_id": exec_info["cell_id"]})
+                self.send_message({"type": "status", "state": "busy", "cell_id": exec_info["cell_id"], "run": exec_info.get("run")})
             self._say_output_is_missing(exec_info)
 
     def _executions_before(self, msg_id: str) -> Dict[str, Dict[str, Any]]:
@@ -313,17 +318,50 @@ class KernelBridge:
         }
         with self.executions_lock:
             for key in over:
-                del self.pending_executions[key]
+                self._end_execution(key)
             waiting = any("in_break" in info for info in self.pending_executions.values())
         if restarted:  # by its owner
+            self.ended_executions.clear()
             self.pending_input_requests.clear()
             self.send_message({"type": "restarted"})
         for info in over.values():
             if not (restarted and "in_break" in info):
                 self._say_output_is_missing(info)
-                self.send_message({"type": "status", "state": "idle", "cell_id": info["cell_id"]})
+                self.send_message({"type": "status", "state": "idle", "cell_id": info["cell_id"], "run": info.get("run")})
         if waiting:
             self._ask_to_settle()
+
+    def _end_execution(self, msg_id: str):
+        """Stop tracking an execution, but keep the cell for what a thread or task of it prints later."""
+        info = self.pending_executions.pop(msg_id)
+        if not info["cell_id"]:
+            return
+        if "started_at" in info and not info.get("executed") and "in_break" not in info:
+            info = self.last_executed  # The kernel skipped it, so see _find_execution.
+        # What an earlier run of the same cell prints is not shown any more.
+        self.ended_executions = {
+            key: ended for key, ended in self.ended_executions.items()
+            if ended is info or ended.get("cell_id") != info.get("cell_id")
+        }
+        self.ended_executions[msg_id] = info
+
+    def _find_execution(self, parent_header: Dict[str, Any]) -> Dict[str, Any]:
+        """Find the execution that an output belongs to.
+
+        Since ipykernel 7.1, the output of a thread names the latest request of
+        any kind, unless the thread itself has chosen one. If that request ran no
+        cell, an inspection for example, the output goes to the last cell that ran.
+        """
+        msg_id = parent_header.get("msg_id", "")
+        with self.executions_lock:
+            info = self.pending_executions.get(msg_id) or self.ended_executions.get(msg_id, {})
+        if (
+            not info.get("cell_id")
+            and parent_header.get("msg_type") != "execute_request"
+            and parent_header.get("session") == self.kernel_client.session.session
+        ):
+            return self.last_executed
+        return info
 
     def _start_iopub_listener(self):
         """Start a thread to listen for iopub messages."""
@@ -389,14 +427,18 @@ class KernelBridge:
         # Find the cell this message belongs to
         with self.executions_lock:
             exec_info = self.pending_executions.get(msg_id, {})
-        cell_id = exec_info.get("cell_id")
 
         if exec_info and not self.owns_kernel and not self.lost_since:
             self._catch_up(msg, msg_id, exec_info)
 
+        if msg_type not in ("status", "execute_input"):
+            exec_info = self._find_execution(parent_header)
+        cell_id = exec_info.get("cell_id")
+        run = exec_info.get("run")
+
         if msg_type == "status":
             execution_state = content.get("execution_state", "")
-            status = {"type": "status", "state": execution_state, "cell_id": cell_id}
+            status = {"type": "status", "state": execution_state, "cell_id": cell_id, "run": run}
             timestamp = msg.get("header", {}).get("date")
             if cell_id and isinstance(timestamp, datetime):
                 if execution_state == "busy":
@@ -407,15 +449,16 @@ class KernelBridge:
                         status["duration_ms"] = round(duration * 1000)
             self.send_message(status)
             if execution_state == "idle":
-                # Execution is complete, drop tracking to prevent unbounded growth.
                 with self.executions_lock:
-                    self.pending_executions.pop(msg_id, None)
+                    if msg_id in self.pending_executions:
+                        self._end_execution(msg_id)
                 self._clear_input_requests_for_msg(msg_id)
 
         elif msg_type == "stream":
             self.send_message({
                 "type": "output",
                 "cell_id": cell_id,
+                "run": run,
                 "output": {
                     "output_type": "stream",
                     "name": content.get("name", "stdout"),
@@ -427,6 +470,7 @@ class KernelBridge:
             self.send_message({
                 "type": "output",
                 "cell_id": cell_id,
+                "run": run,
                 "output": {
                     "output_type": "execute_result",
                     "execution_count": content.get("execution_count"),
@@ -439,6 +483,7 @@ class KernelBridge:
             self.send_message({
                 "type": "output",
                 "cell_id": cell_id,
+                "run": run,
                 "output": {
                     "output_type": "display_data",
                     "data": content.get("data", {}),
@@ -450,6 +495,7 @@ class KernelBridge:
             self.send_message({
                 "type": "output",
                 "cell_id": cell_id,
+                "run": run,
                 "output": {
                     "output_type": "error",
                     "ename": content.get("ename", "Error"),
@@ -462,9 +508,11 @@ class KernelBridge:
             # Execution started. A request that the kernel skips, because an earlier one
             # failed, gets busy and idle too, but never this.
             exec_info["executed"] = True
+            self.last_executed = exec_info
             self.send_message({
                 "type": "execute_input",
                 "cell_id": cell_id,
+                "run": run,
                 "execution_count": content.get("execution_count")
             })
 
@@ -500,8 +548,14 @@ class KernelBridge:
         code: str,
         cell_id: str,
         user_expressions: Optional[Dict[str, str]] = None,
+        run: Optional[int] = None,
+        stop_on_error: bool = True,
     ) -> Optional[str]:
-        """Execute code in the kernel with optional user_expressions for namespace capture."""
+        """Execute code in the kernel with optional user_expressions for namespace capture.
+
+        The messages about it repeat run, because the same cell can be sent again
+        before this execution has ended.
+        """
         if not self.kernel_client:
             self.send_message({
                 "type": "error",
@@ -513,9 +567,12 @@ class KernelBridge:
         try:
             # A fast reply can reach either listener before execute() returns its ID.
             with self.executions_lock:
-                msg_id = self.kernel_client.execute(code, user_expressions=user_expressions or {})
+                msg_id = self.kernel_client.execute(
+                    code, user_expressions=user_expressions or {}, stop_on_error=stop_on_error
+                )
                 self.pending_executions[msg_id] = {
                     "cell_id": cell_id,
+                    "run": run,
                     "code": code,
                     "has_user_expressions": bool(user_expressions)
                 }
@@ -579,6 +636,9 @@ class KernelBridge:
         if self.kernel_manager:
             try:
                 self.kernel_manager.interrupt_kernel()
+                # A cell that waits in a top-level await notices the interrupt only when
+                # something else happens in its event loop, such as a request that arrives.
+                self.kernel_client.kernel_info()
                 self.pending_input_requests.clear()
                 self.send_message({"type": "interrupted"})
             except Exception as e:
@@ -613,6 +673,8 @@ class KernelBridge:
                 self.execution_count = 0
                 with self.executions_lock:
                     self.pending_executions.clear()
+                self.ended_executions.clear()
+                self.last_executed = {}
                 self.pending_input_requests.clear()
                 self.send_message({"type": "restarted"})
             except Exception as e:
@@ -857,7 +919,9 @@ def main():
                     })
                     continue
                 user_expressions = cmd.get("user_expressions")
-                bridge.execute(code, cell_id, user_expressions)
+                bridge.execute(
+                    code, cell_id, user_expressions, cmd.get("run"), cmd.get("stop_on_error", True)
+                )
 
             elif action == "settle":
                 bridge.settle_executions()

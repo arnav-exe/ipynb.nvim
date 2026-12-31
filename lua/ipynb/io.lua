@@ -770,23 +770,36 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
     end
   end
 
+  local kernel_mod = require('ipynb.kernel')
+  local any_dropped = false
   for _, cell in ipairs(cells) do
     local old = cell.id and old_by_id[cell.id]
-    if old then
-      cell.execution_state = old.execution_state
-      if old.source == cell.source and old.execution_count == cell.execution_count then
+    if old and old.type == cell.type then
+      old_by_id[cell.id] = nil
+      local shown, dropped = kernel_mod.hand_over_runs(state, old, cell)
+      any_dropped = any_dropped or dropped
+      local same_run = old.source == cell.source and old.execution_count == cell.execution_count
+      if same_run then
         cell.execution_duration_ms = old.execution_duration_ms
       end
       -- Outputs produced since the last save exist only in memory: keep them
       -- while the code that produced them is unchanged. Otherwise disk wins.
-      if old.outputs_unsaved and old.source == cell.source then
+      local keep = shown or (old.outputs_unsaved and old.source == cell.source)
+      if keep then
         cell.outputs = old.outputs
         cell.execution_count = old.execution_count
         cell.execution_duration_ms = old.execution_duration_ms
-        cell.outputs_unsaved = true
+        cell.outputs_unsaved = old.outputs_unsaved or old.source ~= cell.source
         cell._stream_state = old._stream_state
       end
+      -- A finished run that is still on display can print more
+      if not cell.run and (keep or same_run) then
+        cell.run, cell.last_run, cell.run_sources = old.run, old.last_run, old.run_sources
+      end
     end
+  end
+  for _, old in pairs(old_by_id) do
+    any_dropped = select(2, kernel_mod.hand_over_runs(state, old)) or any_dropped
   end
 
   state.cells = cells
@@ -803,6 +816,9 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
   end
 
   show_notebook(state)
+  if any_dropped then
+    vim.notify('Dropped the output of a run: its code is not in the file any more', vim.log.levels.WARN)
+  end
 end
 
 ---Show why a notebook was not read or written. Unlike error(), this adds no stack

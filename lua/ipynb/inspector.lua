@@ -54,6 +54,16 @@ local function parse_cell(state, cell)
 	return ok and root or nil
 end
 
+---Get the reason why no variable was found in a cell, if it is a missing parser
+---@param state NotebookState
+---@return string|nil reason
+local function missing_parser(state)
+	local lang = state.shadow_lang or "python"
+	if not pcall(vim.treesitter.language.inspect, lang) then
+		return ("Can't find variables without a treesitter parser for %s (:TSInstall)"):format(lang)
+	end
+end
+
 ---Get the identifier at cursor using treesitter
 ---@param state NotebookState
 ---@return string|nil identifier, number|nil cell_idx
@@ -187,7 +197,7 @@ function M.show_variable_at_cursor(state)
 		if cell.type ~= "code" then
 			vim.notify("Not a code cell", vim.log.levels.INFO)
 		else
-			vim.notify("No identifier at cursor", vim.log.levels.INFO)
+			vim.notify(missing_parser(state) or "No identifier at cursor", vim.log.levels.INFO)
 		end
 		return
 	end
@@ -250,7 +260,7 @@ function M.show_cell_variables(state)
 	local identifiers = M.get_cell_identifiers(state, cell_idx)
 
 	if #identifiers == 0 then
-		vim.notify("No identifiers in cell", vim.log.levels.INFO)
+		vim.notify(missing_parser(state) or "No identifiers in cell", vim.log.levels.INFO)
 		return
 	end
 
