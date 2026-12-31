@@ -529,12 +529,17 @@ Kernel: ~
                                    is starting run when it is ready
                                    Optional: path to Python interpreter
     `:NotebookKernelConnect` {file}
-                                   Connect to existing kernel via connection file
+                                   Connect to existing kernel via connection
+                                   file. An interrupt works with ipykernel, and
+                                   with others that support it by message
+                                   (`interrupt_request`). The notebook does not
+                                   restart it, and a shutdown only disconnects
     `:NotebookKernelInterrupt`     Interrupt current execution
     `:NotebookKernelRestart`       Restart kernel (clears outputs)
     `:NotebookKernelShutdown`      Shutdown kernel
     `:NotebookKernelStatus`        Show kernel connection status
-    `:NotebookSetKernel` {name}    Set kernel name in metadata
+    `:NotebookSetKernel` {name}    Set kernel name in metadata. A running kernel
+                                   stays until you restart, which starts this one
                                    Example: julia-1.10, ir, python3
     `:NotebookListKernels`         List available Jupyter kernels
 
@@ -645,6 +650,10 @@ Kernel won't start ~
     Ensure `jupyter_client` and, for Python, `ipykernel` are installed there:
     `pip install jupyter_client ipykernel`
     For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
+
+    If Python does not answer within a minute, for example because it is on a
+    network drive that hangs, the start is given up. `:NotebookKernelStart`
+    tries again.
 
 Kernel died ~
 

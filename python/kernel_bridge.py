@@ -40,6 +40,8 @@ class KernelBridge:
 
     # Say so when a kernel that we only connected to is out of reach for longer.
     MAX_SECONDS_SILENT = 10
+    # How long a kernel that we only connected to may take to confirm an interrupt
+    MAX_SECONDS_TO_INTERRUPT = 2
 
     # These are sent in this order, so they wait behind output that Neovim is not ready for.
     IN_ORDER = {"output", "status", "execute_input", "restarted", "kernel_died"}
@@ -87,12 +89,41 @@ class KernelBridge:
         self.kernel_stderr = bytearray()
         self.stderr_thread: Optional[threading.Thread] = None
         self.output_queue = queue.Queue()
+        self.commands: "queue.Queue[Optional[str]]" = queue.Queue()
+        self.inspection: Optional[tuple] = None  # msg_id, request_id and deadline of the one that has no answer yet
+        self.interrupt_request: Optional[tuple] = None  # the same for an interrupt of a kernel that is not ours
         self.waiting: deque = deque()
         self.waiting_changed = threading.Condition()
         self.waiting_size: Counter = Counter()  # by run
         self.sent_ahead = 0
         self.cut_runs: set = set()
         threading.Thread(target=self._send_waiting, daemon=True).start()
+
+    def read_commands(self):
+        """Read what Neovim sends in a thread, so that a command is noticed while the kernel has yet to answer another."""
+        def reader():
+            try:
+                # Not sys.stdin itself: Python closes it at exit, and would fail while this thread reads it.
+                with open(sys.stdin.fileno(), encoding=sys.stdin.encoding, errors=sys.stdin.errors, closefd=False) as stdin:
+                    for line in stdin:
+                        self.commands.put(line)
+            finally:
+                self.commands.put(None)
+
+        threading.Thread(target=reader, daemon=True).start()
+
+    def next_command(self) -> Optional[str]:
+        """Wait for a command, or None at the end. Meanwhile, look for the answers of the kernel."""
+        while self.inspection or self.interrupt_request:
+            try:
+                return self.commands.get_nowait()
+            except queue.Empty:
+                pass
+            if self.interrupt_request:
+                self._poll_interrupt()
+            if self.inspection:
+                self._poll_inspection()
+        return self.commands.get()
 
     def send_message(self, msg: Dict[str, Any]):
         """Send a message to Neovim, after the output before it if it has to stay in order."""
@@ -548,6 +579,9 @@ class KernelBridge:
         with self.executions_lock:
             exec_info = self.pending_executions.get(msg_id, {})
 
+        if msg_type == "status" and parent_header.get("msg_type") == "interrupt_request":
+            return  # The kernel answers it beside a running cell, so this does not say that it is idle.
+
         if exec_info and not self.owns_kernel and not self.lost_since:
             self._catch_up(msg, msg_id, exec_info)
 
@@ -754,23 +788,67 @@ class KernelBridge:
 
     def interrupt(self):
         """Interrupt the kernel."""
+        self.inspection = None
         if self.kernel_manager:
             try:
-                self.kernel_manager.interrupt_kernel()
-                # A cell that waits in a top-level await notices the interrupt only when
-                # something else happens in its event loop, such as a request that arrives.
-                self.kernel_client.kernel_info()
-                self.pending_input_requests.clear()
-                self.send_message({"type": "interrupted"})
+                if self.owns_kernel:
+                    self.kernel_manager.interrupt_kernel()
+                    self._interrupted()
+                elif self.lost_since:
+                    raise RuntimeError("there is no connection to the kernel")
+                else:
+                    # Only the kernel itself knows its process: the one that listens on its port can be a
+                    # tunnel, or a fork of a kernel that has died. So ask it, and never send a signal.
+                    # Its kernelspec would not tell whether it can: ipykernel's says nothing about it.
+                    msg = self.kernel_client.session.msg("interrupt_request", {})
+                    self.kernel_client.control_channel.send(msg)
+                    self.interrupt_request = (msg["header"]["msg_id"], time.monotonic() + self.MAX_SECONDS_TO_INTERRUPT)
             except Exception as e:
                 self.send_message({
                     "type": "error",
                     "error": f"Failed to interrupt: {str(e)}"
                 })
 
+    def _poll_interrupt(self):
+        """Look for the answer of a kernel that is not ours to an interrupt."""
+        msg_id, deadline = self.interrupt_request
+        error = None
+        try:
+            reply = self.kernel_client.get_control_msg(timeout=0.05)
+            if reply["parent_header"].get("msg_id") != msg_id:
+                return
+            if reply["content"].get("status") == "error":
+                error = reply["content"].get("evalue")
+        except queue.Empty:
+            if time.monotonic() < deadline:
+                return
+            error = "the kernel does not answer. Try it where the kernel was started"
+        except Exception as e:
+            error = str(e)
+        self.interrupt_request = None
+        if error is None:
+            self._interrupted()
+        else:
+            self.send_message({"type": "error", "error": f"Failed to interrupt: {error}"})
+
+    def _interrupted(self):
+        # A cell that waits in a top-level await notices the interrupt only when
+        # something else happens in its event loop, such as a request that arrives.
+        self.kernel_client.kernel_info()
+        self.pending_input_requests.clear()
+        self.send_message({"type": "interrupted"})
+
     def restart(self):
         """Restart the kernel."""
-        if self.kernel_manager:
+        self.inspection = None
+        if not self.owns_kernel:
+            # jupyter_client would end it, or start a second one beside it.
+            self.send_message({
+                "type": "error",
+                "error": "Failed to restart: the kernel was started elsewhere",
+                "action": "restart"
+            })
+        elif self.kernel_manager:
             try:
                 # wait_for_ready reads IOPub as well as shell. Give it the
                 # channel exclusively until the new kernel has answered.
@@ -800,7 +878,7 @@ class KernelBridge:
                 self.send_message({"type": "restarted"})
             except Exception as e:
                 self.send_message({
-                    "type": "kernel_died" if self.owns_kernel else "error",
+                    "type": "kernel_died",
                     "error": f"Failed to restart: {str(e)}",
                     "action": "restart"
                 })
@@ -911,13 +989,11 @@ class KernelBridge:
                 "error": f"Completion failed: {str(e)}"
             })
 
-    def _is_running_a_cell(self) -> bool:
-        """Whether the kernel has started a cell of ours and not finished it."""
-        with self.executions_lock:
-            return any("started_at" in info and "ended" not in info for info in self.pending_executions.values())
-
     def inspect(self, code: str, cursor_pos: int, detail_level: int = 0, request_id: Optional[str] = None):
-        """Request variable/object inspection using Jupyter's inspect_request protocol."""
+        """Request variable/object inspection using Jupyter's inspect_request protocol.
+
+        The answer is passed on by _poll_inspection, so that an interrupt does not wait for it.
+        """
         if not self.kernel_client:
             self.send_message({
                 "type": "error",
@@ -926,57 +1002,57 @@ class KernelBridge:
             return
 
         try:
-            msg_id = self.kernel_client.inspect(code, cursor_pos, detail_level)
-            # Inspection reply comes back on shell channel - wait for OUR reply.
-            # Not while a cell runs: the kernel answers after it, and meanwhile
-            # nobody would read an interrupt from Neovim.
-            deadline = time.monotonic() + 5
-            while not self._is_running_a_cell():
-                try:
-                    reply = self.kernel_client.get_shell_msg(timeout=0.2)
-                except queue.Empty:
-                    if time.monotonic() > deadline:
-                        raise RuntimeError("the kernel does not answer")
-                    continue
-                if not reply:
-                    break
-                # Check if this reply is for our request
-                parent_msg_id = reply.get("parent_header", {}).get("msg_id")
-                if parent_msg_id != msg_id:
-                    # Not our reply, keep waiting
-                    continue
-                if reply.get("msg_type") == "inspect_reply":
-                    content = reply.get("content", {})
-                    data = content.get("data", {})
-                    sections = {}
-                    # Return raw text/plain for now; no custom parsing
-                    parser = get_parser(self.kernel_language, self.kernel_name)
-                    sections = parser(data)
-                    self.send_message({
-                        "type": "inspect_reply",
-                        "request_id": request_id,
-                        "found": content.get("found", False),
-                        "sections": sections,
-                        "data": data,
-                        "metadata": content.get("metadata", {})
-                    })
-                    return
-                break
-            # No valid reply found
-            self.send_message({
-                "type": "inspect_reply",
-                "request_id": request_id,
-                "found": False,
-                "busy": self._is_running_a_cell(),
-                "sections": {},
-                "data": {},
-                "metadata": {}
-            })
+            with self.executions_lock:
+                # The kernel would answer only after the cell, or after an inspection that we gave up waiting for.
+                busy = any("ended" not in info for info in self.pending_executions.values())
+                if not busy:
+                    msg_id = self.kernel_client.inspect(code, cursor_pos, detail_level)
+                    self.pending_executions[msg_id] = {"cell_id": None}
         except Exception as e:
-            self.send_message({
-                "type": "error",
-                "error": f"Inspection failed: {str(e)}"
-            })
+            self._answer_inspection(request_id, error=f"Inspection failed: {str(e)}")
+            return
+        if busy:
+            self._answer_inspection(request_id, busy=True)
+        else:
+            self.inspection = (msg_id, request_id, time.monotonic() + 5)
+
+    def _poll_inspection(self):
+        """Look for the answer to the inspection."""
+        msg_id, request_id, deadline = self.inspection
+        try:
+            reply = self.kernel_client.get_shell_msg(timeout=0.05)
+            if reply["parent_header"].get("msg_id") != msg_id:
+                return
+            with self.executions_lock:
+                self.pending_executions.pop(msg_id, None)  # Its end can arrive after the next inspection.
+            content = reply["content"]
+            data = content.get("data", {})
+            answer = {
+                "found": content.get("found", False),
+                # Return raw text/plain for now; no custom parsing
+                "sections": get_parser(self.kernel_language, self.kernel_name)(data),
+                "data": data,
+                "metadata": content.get("metadata", {})
+            }
+        except queue.Empty:
+            if time.monotonic() < deadline:
+                return
+            answer = {"error": "Inspection failed: the kernel does not answer"}
+        except Exception as e:
+            answer = {"error": f"Inspection failed: {str(e)}"}
+        self.inspection = None
+        self._answer_inspection(request_id, **answer)
+
+    def _answer_inspection(self, request_id: Optional[str], **answer):
+        self.send_message({
+            "type": "inspect_reply",
+            "request_id": request_id,
+            "found": False,
+            "sections": {},
+            "data": {},
+            "metadata": {},
+            **answer
+        })
 
 
 def main():
@@ -1000,7 +1076,8 @@ def main():
     bridge.send_message({"type": "ready"})
 
     try:
-        for line in sys.stdin:
+        bridge.read_commands()
+        while (line := bridge.next_command()) is not None:
             line = line.strip()
             if not line:
                 continue

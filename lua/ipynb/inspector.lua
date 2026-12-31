@@ -208,7 +208,7 @@ function M.show_variable_at_cursor(state)
 		return
 	end
 
-	if kernel.is_busy(state) then
+	if not kernel.can_inspect(state) then
 		vim.notify(KERNEL_BUSY, vim.log.levels.INFO)
 		return
 	end
@@ -217,7 +217,8 @@ function M.show_variable_at_cursor(state)
 	kernel.inspect(state, identifier, #identifier, function(reply)
 		vim.schedule(function()
 			if not reply.found then
-				vim.notify(reply.busy and KERNEL_BUSY or string.format("'%s': not found", identifier), vim.log.levels.INFO)
+				local text = reply.error or reply.busy and KERNEL_BUSY or string.format("'%s': not found", identifier)
+				vim.notify(text, reply.error and vim.log.levels.ERROR or vim.log.levels.INFO)
 				return
 			end
 
@@ -251,7 +252,7 @@ function M.show_cell_variables(state)
 		return
 	end
 
-	if kernel.is_busy(state) then
+	if not kernel.can_inspect(state) then
 		vim.notify(KERNEL_BUSY, vim.log.levels.INFO)
 		return
 	end
@@ -272,7 +273,7 @@ function M.show_cell_variables(state)
 			-- Build display lines from inspect results
 			local lines = {}
 			local found_vars = {} -- Store for hover lookup
-			local busy = false
+			local busy, err = false, nil
 
 			-- Sort identifiers alphabetically
 			local sorted_idents = vim.tbl_keys(results)
@@ -303,10 +304,16 @@ function M.show_cell_variables(state)
 					found_vars[ident] = sections
 				end
 				busy = busy or info.busy
+				err = err or info.error
 			end
 
+			if err then
+				vim.notify(err, vim.log.levels.ERROR)
+			end
 			if #lines == 0 then
-				vim.notify(busy and KERNEL_BUSY or "No defined variables found", vim.log.levels.INFO)
+				if not err then
+					vim.notify(busy and KERNEL_BUSY or "No defined variables found", vim.log.levels.INFO)
+				end
 				return
 			end
 
@@ -692,7 +699,8 @@ function M.show_hover_silent(state)
 		return
 	end
 
-	if not kernel.is_connected(state) or kernel.is_busy(state) then
+	-- An automatic inspection does not wait, and does not take the place of one that does
+	if not kernel.is_connected(state) or kernel.is_busy(state) or state.kernel.inspecting then
 		return
 	end
 

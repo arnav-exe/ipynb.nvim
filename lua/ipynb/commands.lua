@@ -9,6 +9,7 @@ local kernel = require('ipynb.kernel')
 ---@param state NotebookState
 ---@param kernel_name string
 local function validate_and_set_kernel(state, kernel_name)
+  state.choosing_kernel = kernel_name
   kernel.list_kernels(state.source_path, function(kernels, err)
     if err then
       vim.notify(
@@ -371,7 +372,7 @@ function M.setup()
     if kernel_name then
       local state = require('ipynb.state').get()
       if state then
-        state.choosing_kernel = true
+        state.choosing_kernel = kernel_name
       end
       vim.schedule(function()
         if state then

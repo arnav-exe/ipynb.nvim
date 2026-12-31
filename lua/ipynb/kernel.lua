@@ -12,12 +12,15 @@ local M = {}
 ---@field python_path string|nil Python that runs the bridge
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
+---@field attached boolean|nil Whether somebody else started that kernel, and the notebook only connected to it
 ---@field language string|nil Language of that kernel, as its kernelspec spells it
 ---@field execution_state string Current state: "idle", "busy", "starting"
----@field pending_cells table<string, {cell_id: string, started_ns: number|nil, run: number|nil}> Cells waiting for execution, and the last run they wait for
+---@field pending_cells table<string, {cell_id: string, started_ns: number|nil, run: number|nil, ended: number|nil}> Cells waiting for execution, the last run they wait for, and the last one that has ended
 ---@field last_run number|nil Number of the run that was requested last. The numbers go on after a restart
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
 ---@field callbacks table Async operation callbacks
+---@field inspecting {request_id: string, callback: fun(reply: table)}|nil The inspection that has no answer yet
+---@field next_inspection fun()|nil Starts the inspection that waits for it
 ---@field waiting_outputs table[]|nil Messages with outputs that are not in their cells yet. cleared: they never will be
 ---@field received number|nil Size of the outputs that the bridge has not been told about yet
 ---@field lost boolean|nil Whether the connection to a kernel that somebody else started is broken
@@ -40,7 +43,6 @@ local function create_kernel_state()
     cell_index_by_id = {},
     callbacks = {
       complete = nil,
-      inspect = {},
       ping = nil,
       is_alive = nil,
     },
@@ -195,6 +197,13 @@ local function start_execution_clock(state, msg)
   vim.defer_fn(tick, 1000)
 end
 
+---Forget the inspections that have no answer yet
+---@param state NotebookState
+local function drop_inspections(state)
+  state.kernel.inspecting = nil
+  state.kernel.next_inspection = nil
+end
+
 local function redraw_execution(state)
   vim.schedule(function()
     if state.facade_buf and vim.api.nvim_buf_is_loaded(state.facade_buf) then
@@ -209,7 +218,7 @@ local function reset_execution(state, last_run)
   local waiting = {}
   for id, pending in pairs(state.kernel.pending_cells or {}) do
     if last_run and pending.run and pending.run > last_run then
-      waiting[id] = { cell_id = id, run = pending.run }
+      waiting[id] = { cell_id = id, run = pending.run, ended = last_run }
     end
   end
   state.kernel.execution_state = "idle"
@@ -394,6 +403,20 @@ local function send_waiting_cells(state)
   end
 end
 
+---Before a reload, forget the cells that wait for the kernel to start but were cut or converted.
+---The file can bring them back with other code.
+---@param state NotebookState
+function M.forget_cut_cells(state)
+  local kernel = state.kernel
+  if not kernel then return end
+  kernel.waiting_cells = vim.tbl_filter(function(run)
+    local _, cell = find_message_cell(state, run)
+    if cell and cell.execution_state == "queued" then return true end
+    kernel.pending_cells[run.cell_id] = nil
+    return false
+  end, kernel.waiting_cells)
+end
+
 ---Hand what a cell runs and waits for over to the cell that takes its place in a reload. Output
 ---belongs to the code that was run, so runs of other code are cut off, although the kernel goes on.
 ---@param state NotebookState
@@ -437,9 +460,8 @@ function M.hand_over_runs(state, old, cell)
   local shown = sources[old.run] ~= nil
   if last_run then
     cell.run, cell.last_run, cell.run_sources = old.run, last_run, sources
-    -- The run on display has ended if the cell waits for a later one
-    local ended = old.execution_state == "queued" and old.run < old.last_run
-    waits = last_run > old.run or not ended
+    local pending = kernel.pending_cells[old.id]
+    waits = last_run > (pending and pending.ended or 0)
   end
   if waits then
     cell.execution_state = shown and old.execution_state or "queued"
@@ -595,7 +617,8 @@ local function handle_message(state, msg)
       if msg.cell_id and type(msg.cell_id) == "string" then
         local pending = kernel.pending_cells[msg.cell_id]
         local run_again = pending and pending.run and type(msg.run) == "number" and msg.run < pending.run
-        kernel.pending_cells[msg.cell_id] = run_again and { cell_id = msg.cell_id, run = pending.run } or nil
+        kernel.pending_cells[msg.cell_id] = run_again
+          and { cell_id = msg.cell_id, run = pending.run, ended = msg.run } or nil
       end
     end
 
@@ -707,10 +730,8 @@ local function handle_message(state, msg)
     end
 
   elseif msg_type == "inspect_reply" then
-    local request_id = msg.request_id
-    if request_id and kernel.callbacks.inspect[request_id] then
-      kernel.callbacks.inspect[request_id](msg)
-      kernel.callbacks.inspect[request_id] = nil
+    if kernel.inspecting and kernel.inspecting.request_id == msg.request_id then
+      kernel.inspecting.callback(msg)
     end
 
   elseif msg_type == "pong" then
@@ -897,6 +918,7 @@ function M.start_bridge(state, python_path)
   state.kernel.restarting = nil
   state.kernel.restarts = nil
   state.kernel.lost = nil
+  drop_inspections(state)
   return true
 end
 
@@ -988,11 +1010,31 @@ function M.set_kernel_name(state, kernel_name, spec)
   -- Refresh visuals to update cell borders with new language
   require('ipynb.visuals').render_all(state)
 
-  vim.notify('Kernel set to: ' .. kernel_name .. ' (language: ' .. (lang or vim.b[state.facade_buf].ipynb_language) .. ')', vim.log.levels.INFO)
+  local text = 'Kernel set to: ' .. kernel_name .. ' (language: ' .. (lang or vim.b[state.facade_buf].ipynb_language) .. ')'
+  local kernel = state.kernel
+  if kernel and (kernel.connected or kernel.starting) then
+    if kernel.attached then
+      text = text .. '. The notebook stays connected to its present kernel until :NotebookKernelShutdown'
+    elseif kernel.kernel_name ~= kernel_name then
+      text = text .. ('. %s keeps running until :NotebookKernelRestart, which clears the variables'):format(kernel.kernel_name)
+    end
+  end
+  vim.notify(text, vim.log.levels.INFO)
 
   -- It waited for the kernel of a new notebook
   state.choosing_kernel = nil
   M.auto_connect(state)
+end
+
+-- The bridge waits up to 30 s for the kernel, but it can itself hang, for example if its Python is on
+-- a network drive that does not answer.
+local MAX_START_MS = 60000
+
+---Kernel that the next start gives, which :NotebookSetKernel may still be looking up
+---@param state NotebookState
+---@return string kernel_name
+local function chosen_kernel(state)
+  return state.choosing_kernel or M.get_kernel_name(state)
 end
 
 ---Connect to a Jupyter kernel
@@ -1028,9 +1070,14 @@ function M.connect(state, opts)
     return false
   end
   state.kernel.starting = true
+  state.kernel.attached = opts.connection_file ~= nil
 
   local job = state.kernel.job_id
-  local kernel_name = M.get_kernel_name(state)
+  local kernel_name = chosen_kernel(state)
+  if state.kernel.kernel_name ~= kernel_name then
+    state.kernel.kernel_name = kernel_name
+    state.kernel.language = nil
+  end
 
   vim.defer_fn(function()
     -- This start failed or was shut down; the current bridge may belong to a newer one.
@@ -1049,6 +1096,13 @@ function M.connect(state, opts)
       })
     end
   end, 100)
+
+  vim.defer_fn(function()
+    if state.kernel.job_id == job and state.kernel.starting then
+      start_failed(state, ("Kernel not started: no answer from %s after %d s"):format(state.kernel.python_path, MAX_START_MS / 1000))
+      M.shutdown(state)
+    end
+  end, MAX_START_MS)
 
   return true
 end
@@ -1154,6 +1208,7 @@ function M.interrupt(state)
   if state.kernel and state.kernel.starting then
     reset_execution(state) -- nothing runs yet, but cells may be waiting
   elseif state.kernel and state.kernel.job_id then
+    drop_inspections(state)
     send_command(state, { action = "interrupt" })
   end
 end
@@ -1162,6 +1217,11 @@ end
 ---@param state NotebookState
 ---@param clear_outputs boolean|nil Clear all outputs on restart
 function M.restart(state, clear_outputs)
+  local kernel = state.kernel
+  if kernel and kernel.attached and kernel.job_id and not kernel.lost then
+    vim.notify("Can't restart this kernel: it was started elsewhere. :NotebookKernelShutdown only disconnects from it", vim.log.levels.WARN)
+    return
+  end
   -- A kernel that is shut down while it waits for input() prints a long traceback.
   -- During a start, cells may be waiting. Like queued cells, they do not survive a restart.
   if state._input_state or (state.kernel and state.kernel.starting) then
@@ -1181,11 +1241,13 @@ function M.restart(state, clear_outputs)
       require("ipynb.state").mark_if_unsaved(state)
       require("ipynb.visuals").render_all(state)
     end
-    if state.kernel.job_id and not state.kernel.lost then
+    if state.kernel.job_id and not state.kernel.lost and state.kernel.kernel_name == chosen_kernel(state) then
+      drop_inspections(state)
       state.kernel.restarts = state.kernel.restarts or {}
       table.insert(state.kernel.restarts, state.kernel.last_run or 0)
       send_command(state, { action = "restart" })
-    else -- it died, was shut down or is out of reach
+    else -- it died, was shut down or is out of reach, or another kernel was chosen
+      M.shutdown(state)
       M.connect(state, { python_path = state.kernel.python_path })
     end
   end
@@ -1347,23 +1409,25 @@ function M.complete(state, code, cursor_pos, callback)
   })
 end
 
----Request variable/object inspection from kernel (language-agnostic)
+---Start an inspection as soon as the one before it has been answered. At most one waits, the newest:
+---the kernel would work through all of them, and each can take long.
 ---@param state NotebookState
----@param code string Code/identifier to inspect
----@param cursor_pos number|nil Cursor position (defaults to end of code)
----@param callback function Callback with inspect result
----@param request_id string|nil Optional request ID (auto-generated if not provided)
-function M.inspect(state, code, cursor_pos, callback, request_id)
-  if not state.kernel or not state.kernel.connected then
-    callback({ found = false, data = {}, metadata = {} })
-    return
+---@param start fun()
+local function inspect_in_turn(state, start)
+  if state.kernel.inspecting then
+    state.kernel.next_inspection = start
+  else
+    start()
   end
+end
 
-  cursor_pos = cursor_pos or #code
-  request_id = request_id or (code .. "_" .. tostring(vim.loop.hrtime()))
-
-  state.kernel.callbacks.inspect[request_id] = callback
-
+---@param state NotebookState
+---@param code string
+---@param cursor_pos number
+---@param callback fun(reply: table)
+local function send_inspection(state, code, cursor_pos, callback)
+  local request_id = code .. "_" .. tostring(vim.uv.hrtime())
+  state.kernel.inspecting = { request_id = request_id, callback = callback }
   send_command(state, {
     action = "inspect",
     code = code,
@@ -1373,63 +1437,76 @@ function M.inspect(state, code, cursor_pos, callback, request_id)
   })
 end
 
----Inspect multiple identifiers and collect results
+---@param state NotebookState
+local function end_inspection(state)
+  local start = state.kernel.next_inspection
+  drop_inspections(state)
+  if start then
+    start()
+  end
+end
+
+---Check if a variable can be inspected: a busy kernel answers later, unless it is busy with an inspection
+---@param state NotebookState
+---@return boolean
+function M.can_inspect(state)
+  return not M.is_busy(state) or state.kernel.inspecting ~= nil
+end
+
+---Request variable/object inspection from kernel (language-agnostic)
+---@param state NotebookState
+---@param code string Code/identifier to inspect
+---@param cursor_pos number|nil Cursor position (defaults to end of code)
+---@param callback function Callback with inspect result. Not called if a newer inspection or an interrupt comes first
+function M.inspect(state, code, cursor_pos, callback)
+  if not state.kernel or not state.kernel.connected then
+    callback({ found = false, data = {}, metadata = {} })
+    return
+  end
+
+  inspect_in_turn(state, function()
+    send_inspection(state, code, cursor_pos or #code, function(reply)
+      end_inspection(state)
+      callback(reply)
+    end)
+  end)
+end
+
+---Inspect multiple identifiers, one after the other, and collect results
 ---@param state NotebookState
 ---@param identifiers string[] List of identifiers to inspect
----@param callback function Callback with results
----@param timeout number|nil Timeout in ms (default 5000)
+---@param callback function Callback with results. Not called if a newer inspection or an interrupt comes first
+---@param timeout number|nil Time in ms after which no further identifier is inspected (default 5000)
 function M.inspect_batch(state, identifiers, callback, timeout)
-  if not state.kernel or not state.kernel.connected then
+  if not state.kernel or not state.kernel.connected or #identifiers == 0 then
     callback({})
     return
   end
 
-  if #identifiers == 0 then
-    callback({})
-    return
-  end
-
-  timeout = timeout or 5000
-  local results = {}
-  local pending = #identifiers
-  local completed = false
-
-  local timer = vim.uv.new_timer()
-  if timer then
-    timer:start(timeout, 0, vim.schedule_wrap(function()
-      if not completed then
-        completed = true
-        timer:stop()
-        timer:close()
-        callback(results)
-      end
-    end))
-  end
-
-  for _, ident in ipairs(identifiers) do
-    local request_id = ident .. "_" .. vim.loop.hrtime()
-    M.inspect(state, ident, #ident, function(reply)
-      if completed then return end
-
-      results[ident] = {
-        found = reply.found,
-        sections = reply.sections or {},
-        data = reply.data or {},
-        metadata = reply.metadata or {},
-        busy = reply.busy,
-      }
-
-      pending = pending - 1
-      if pending == 0 then
-        completed = true
-        if timer then
-          timer:stop()
-          timer:close()
+  inspect_in_turn(state, function()
+    local results = {}
+    local last_start = vim.uv.now() + (timeout or 5000)
+    local function inspect_next(i)
+      local ident = identifiers[i]
+      send_inspection(state, ident, #ident, function(reply)
+        results[ident] = {
+          found = reply.found,
+          sections = reply.sections or {},
+          data = reply.data or {},
+          metadata = reply.metadata or {},
+          busy = reply.busy,
+          error = reply.error,
+        }
+        if i < #identifiers and not reply.busy and not reply.error and vim.uv.now() < last_start then
+          inspect_next(i + 1)
+        else
+          end_inspection(state)
+          callback(results)
         end
-        callback(results)
-      end
-    end, request_id)
-  end
+      end)
+    end
+    inspect_next(1)
+  end)
 end
 
 ---Ping the kernel bridge to check responsiveness

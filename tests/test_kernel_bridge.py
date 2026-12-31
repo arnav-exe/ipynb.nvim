@@ -14,7 +14,7 @@ import queue
 import sys
 import threading
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 # Get the path to the bridge script
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -205,12 +205,65 @@ def test_failed_restart_says_which_command_failed():
         bridge = new_bridge()
         messages = []
         bridge.send_message = messages.append
+        bridge.owns_kernel = True
         bridge.kernel_manager, bridge.kernel_client, bridge.stderr_thread = manager, client, Mock()
         bridge._launch_kernel = lambda launch: launch()
         bridge._start_iopub_listener = Mock()
         bridge.restart()
         failing.side_effect = None
         assert [msg.get("action") for msg in messages] == ["restart"], messages
+
+
+def attached_bridge():
+    """A bridge with a kernel that it only connected to, and the messages that it sends."""
+    bridge = new_bridge()
+    messages = []
+    bridge.send_message = messages.append
+    bridge.kernel_manager, bridge.kernel_client = Mock(), Mock()
+    bridge.kernel_client.session.msg.side_effect = lambda *_: {"header": {"msg_id": "interrupt"}}
+    bridge.kernel_client.get_shell_msg.side_effect = bridge.kernel_client.get_iopub_msg.side_effect = queue.Empty
+    bridge._start_iopub_listener = Mock()
+    return bridge, messages
+
+
+def test_a_kernel_that_was_started_elsewhere_is_never_restarted():
+    bridge, messages = attached_bridge()
+    bridge.restart()
+    assert not bridge.kernel_manager.mock_calls, bridge.kernel_manager.mock_calls
+    assert [(msg["type"], msg["action"]) for msg in messages] == [("error", "restart")], messages
+
+
+@patch("os.killpg")
+@patch("os.kill")
+def test_a_connected_kernel_is_asked_to_interrupt_and_need_not_answer(kill, killpg):
+    """The process that seems to be the kernel can be a tunnel or a fork, so no process gets a signal."""
+    bridge, messages = attached_bridge()
+    bridge.commands.put("next")
+
+    def answer(*replies):
+        bridge.kernel_client.get_control_msg.side_effect = [
+            queue.Empty if reply is None else {"parent_header": {"msg_id": reply}, "content": content}
+            for reply, content in replies
+        ]
+        bridge.interrupt()
+        assert bridge.next_command() == "next", "A command should not wait for the kernel"
+        while bridge.interrupt_request:
+            bridge._poll_interrupt()
+        bridge.commands.put("next")
+        return messages.pop()
+
+    assert answer((None, {}), ("an earlier one", {}), ("interrupt", {"status": "ok"})) == {"type": "interrupted"}
+    assert "no such process" in answer(("interrupt", {"status": "error", "evalue": "no such process"}))["error"]
+    bridge.MAX_SECONDS_TO_INTERRUPT = 0
+    assert "the kernel does not answer" in answer((None, {}))["error"]
+    assert not messages, messages
+
+    # It would be sent when the connection is back, and could stop another cell.
+    bridge.lost_since = time.monotonic()
+    bridge.kernel_client.control_channel.send.reset_mock()
+    bridge.interrupt()
+    assert "no connection" in messages[0]["error"] and not bridge.kernel_client.control_channel.send.called, messages
+    assert not kill.called and not killpg.called and not bridge.kernel_manager.mock_calls
 
 
 def test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it():
@@ -861,6 +914,50 @@ def test_inspect_does_not_wait_for_a_cell_that_just_started():
         bridge.stop()
 
 
+def test_commands_do_not_wait_for_an_inspection():
+    """An object can take long to show itself."""
+    bridge = KernelBridgeTest()
+    try:
+        bridge.start()
+        bridge.wait_for_message("ready", timeout=5)
+        bridge.send({"action": "start", "kernel_name": "python3"})
+        bridge.wait_for_message("kernel_started", timeout=30)
+        bridge.send({
+            "action": "execute",
+            "code": "import time\nclass Slow:\n    def __repr__(self):\n        for _ in range(100): time.sleep(0.1)\nslow, x = Slow(), 5",
+            "cell_id": "cell-0",
+        })
+        while bridge.wait_for_message("status", timeout=10).get("duration_ms") is None:
+            pass
+        time.sleep(0.2)
+
+        def inspect(name):
+            bridge.send({"action": "inspect", "code": name, "cursor_pos": len(name), "request_id": name})
+
+        inspect("slow")
+        time.sleep(0.5)
+        started = time.time()
+        bridge.send({"action": "ping"})
+        assert bridge.wait_for_message("pong", timeout=10)
+        inspect("x")  # The kernel is not asked, so an interrupt leaves nothing behind.
+        reply = bridge.wait_for_message("inspect_reply", timeout=10)
+        assert reply["request_id"] == "x" and reply["busy"], reply
+        bridge.send({"action": "interrupt"})
+        assert bridge.wait_for_message("interrupted", timeout=10)
+        bridge.send({"action": "execute", "code": "print('next')", "cell_id": "cell-1"})
+        assert bridge.wait_for_message("output", timeout=10)["output"]["text"] == "next\n"
+        assert time.time() - started < 3, f"This took {time.time() - started:.1f} s"
+        while bridge.wait_for_message("status", timeout=10).get("duration_ms") is None:
+            pass
+        time.sleep(0.2)
+        inspect("x")
+        reply = bridge.wait_for_message("inspect_reply", timeout=10)
+        assert reply["request_id"] == "x" and reply["found"], reply
+        print("PASS: Commands do not wait for an inspection")
+    finally:
+        bridge.stop()
+
+
 def test_restart():
     """Test kernel restart."""
     bridge = KernelBridgeTest()
@@ -958,6 +1055,8 @@ def run_all_tests():
         test_shutdown_while_the_same_thread_is_sending,
         test_large_stderr_is_read_and_only_its_end_kept,
         test_failed_restart_says_which_command_failed,
+        test_a_kernel_that_was_started_elsewhere_is_never_restarted,
+        test_a_connected_kernel_is_asked_to_interrupt_and_need_not_answer,
         test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it,
         test_after_a_break_the_bridge_asks_until_it_hears_an_answer,
         test_late_output_finds_its_run,
@@ -980,6 +1079,7 @@ def run_all_tests():
         test_interrupt,
         test_interrupt_ends_a_top_level_await,
         test_inspect_does_not_wait_for_a_cell_that_just_started,
+        test_commands_do_not_wait_for_an_inspection,
         test_restart,
     ]
 

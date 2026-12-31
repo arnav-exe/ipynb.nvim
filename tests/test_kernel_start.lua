@@ -135,6 +135,45 @@ h.run_test('a_python_that_exits_gives_one_error_and_can_be_retried', function()
   wait_connected(state)
 end)
 
+h.run_test('a_start_without_an_answer_is_given_up', function()
+  local hangs = vim.fn.tempname()
+  vim.fn.writefile({ '#!/bin/sh', 'exec sleep 1000' }, hangs)
+  vim.fn.setfperm(hangs, 'rwx------')
+  local defer_fn, limits = vim.defer_fn, 0
+  vim.defer_fn = function(fn, ms) -- a minute takes two seconds
+    limits = limits + (ms == 60000 and 1 or 0)
+    return defer_fn(fn, ms == 60000 and 2000 or ms)
+  end
+  local passed, err = pcall(function()
+    local state = open()
+    vim.cmd('NotebookKernelStart ' .. hangs)
+    local bridge = vim.fn.jobpid(state.kernel.job_id)
+    vim.cmd('NotebookExecuteAll')
+    local text = wait_error()
+    assert(text:find('^%d cells not run%. Kernel not started: no answer from ' .. vim.pesc(hangs) .. ' after 60 s$'), text)
+    for i, cell in ipairs(state.cells) do
+      h.assert_true(cell.execution_state ~= 'queued', 'Cell ' .. i .. ' should not wait')
+    end
+
+    -- The limit of a start that was cancelled does not end the next one, and neither does its own once it has succeeded.
+    vim.cmd('NotebookKernelStart ' .. fake_python(STARTED))
+    vim.cmd('NotebookKernelShutdown')
+    vim.wait(1200)
+    local slow = fake_python(STARTED, true)
+    vim.cmd('NotebookKernelStart ' .. slow)
+    vim.wait(1200)
+    answer(slow)
+    wait_connected(state)
+    vim.wait(1200)
+    h.assert_true(state.kernel.connected, 'The kernel should go on')
+    h.assert_eq(#errors(), 1, vim.inspect(errors()))
+    h.assert_eq(limits, 3)
+    assert(vim.wait(5000, function() return vim.uv.kill(bridge, 0) ~= 0 end, 50), 'The Python that hangs should be stopped')
+  end)
+  vim.defer_fn = defer_fn
+  assert(passed, err)
+end)
+
 h.run_test('a_python_path_that_cannot_run_gives_an_error_message', function()
   for _, path in ipairs({ '/nope/python', vim.fn.fnamemodify(vim.fn.tempname(), ':h') }) do
     local state = open()

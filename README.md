@@ -233,7 +233,7 @@ Or change an existing notebook's kernel with `:NotebookSetKernel`:
 :NotebookSetKernel python3
 ```
 
-This updates the notebook metadata and re-attaches the appropriate LSP.
+This updates the notebook metadata and re-attaches the appropriate LSP. A kernel that is running keeps running, with its variables, until you restart: `:NotebookKernelRestart` ends it and starts the one you chose.
 
 **Requirements per language:**
 
@@ -518,6 +518,18 @@ If you see diagnostics like `Import "numpy" could not be resolved` while noteboo
 Run `:checkhealth ipynb` in the notebook. It shows the Python path being used and what is missing.
 Ensure `jupyter_client` and, for Python, `ipykernel` are installed there: `pip install jupyter_client ipykernel`
 For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
+
+If Python does not answer within a minute, for example because it is on a network drive that hangs, the start is given up. `:NotebookKernelStart` tries again.
+
+**Kernels that were started elsewhere**
+
+`:NotebookKernelConnect` attaches the notebook to a kernel that is already running, for example one of JupyterLab. It is not the notebook's own:
+
+- Connecting to a kernel that is busy fails. Wait until it is idle.
+- `:NotebookKernelInterrupt` asks the kernel to interrupt itself, which ipykernel understands. If a kernel does not answer, a message says so, and you have to interrupt it where it was started.
+- If a cell prints without a pause, ipykernel can hang when it is asked, in about 1 of 5 cases. This is a fault in ipykernel. Such a kernel has to be restarted where it was started, and its variables are lost.
+- `:NotebookKernelRestart` is refused, because the kernel could not be started again. Restart it where it was started; the notebook stays connected.
+- `:NotebookKernelShutdown` and closing the notebook only disconnect from it.
 
 **Kernel died**
 

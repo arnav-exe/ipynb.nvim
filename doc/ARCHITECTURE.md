@@ -1412,7 +1412,8 @@ Each notebook has its own independent kernel connection stored in `state.kernel`
 ---@field kernel_name string Kernel name (e.g., "python3", "julia-1.9")
 ---@field execution_state string Current state: "idle", "busy", "starting"
 ---@field pending_cells table<string, {cell_idx: number}> Cells waiting for execution (keyed by msg_id)
----@field callbacks table Async operation callbacks (complete, inspect, ping, is_alive)
+---@field callbacks table Async operation callbacks (complete, ping, is_alive)
+---@field inspecting table|nil The inspection that has no answer yet
 
 -- Kernel state is created per-notebook
 function M.start_bridge(state, python_path)
@@ -1433,7 +1434,7 @@ end
 │  │   ├─ connected: true/false                                  ││
 │  │   ├─ execution_state: "idle" | "busy"                       ││
 │  │   ├─ pending_cells: { [msg_id]: {...} }                     ││
-│  │   └─ callbacks: { complete, inspect, ping, is_alive }       ││
+│  │   └─ callbacks: { complete, ping, is_alive }                ││
 │  └─────────────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────────────┘
          │
@@ -1459,7 +1460,7 @@ end
 
 2. **Python discovery**: The bridge Python is discovered in order: explicit path → config → venv (walks up from notebook) → system python3/python.
 
-3. **Async callbacks**: Operations like completion and inspection use callbacks stored in `state.kernel.callbacks`. Request IDs prevent callback overwrites during rapid operations.
+3. **Async callbacks**: Operations like completion use callbacks stored in `state.kernel.callbacks`. The kernel gets one inspection at a time, and at most one more waits for it, the newest. So an interrupt never has to stop several.
 
 4. **Statusline integration**: `M.statusline(state)` returns both the status string and highlight state, enabling lualine color integration without module-level state.
 
@@ -1492,8 +1493,8 @@ The variable inspector uses Jupyter's `inspect_request` protocol to query variab
 def inspect(self, code: str, cursor_pos: int, detail_level: int = 0):
     """Request variable/object inspection using Jupyter's inspect_request protocol."""
     msg_id = self.kernel_client.inspect(code, cursor_pos, detail_level)
-    # Wait for inspect_reply, route to per-kernel parser
-    # Returns a normalized InspectSections dict for the Lua UI
+    # next_command() looks for the inspect_reply while it waits for commands from Neovim,
+    # routes it to the per-kernel parser, and sends a normalized InspectSections dict to the Lua UI
 ```
 
 **How it works:**
