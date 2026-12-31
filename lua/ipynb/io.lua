@@ -389,7 +389,97 @@ local function split_source(source)
   return source_lines:match(source)
 end
 
----Write cells back to .ipynb format
+---@param path string
+---@return string|nil contents nil if the file cannot be read
+local function read_all(path)
+  local file = io.open(path, 'rb')
+  local contents = file and file:read('*a')
+  if file then
+    file:close()
+  end
+  return contents
+end
+
+---Copy a file next to itself, or to Neovim's own backup folder if there is no write permission. Raises an error.
+---@param file string
+---@return string backup
+local function back_up(file)
+  local name = ('/%s.%d~'):format(vim.fn.strcharpart(vim.fs.basename(file), 0, 50), vim.uv.hrtime())
+  local copied, err
+  for _, dir in ipairs({ vim.fs.dirname(file), vim.fn.stdpath('state') .. '/backup' }) do
+    pcall(vim.fn.mkdir, dir, 'p')
+    copied, err = vim.uv.fs_copyfile(file, dir .. name, { excl = true, ficlone = true })
+    if copied then
+      return dir .. name
+    end
+  end
+  error((err:match('^[^:]*: ([^:]+)') or err) .. ' for a backup. The file on disk is unchanged', 0)
+end
+
+---Bring back the old version of a file after a failed write
+---@param backup string
+---@param file string
+---@return boolean success
+local function restore(backup, file)
+  local contents = read_all(backup)
+  local function is_restored()
+    return contents ~= nil and read_all(file) == contents
+  end
+  if not is_restored() then
+    vim.uv.fs_copyfile(backup, file)
+  end
+  -- Renaming needs no space, which other programs may have used up in the meantime
+  if not is_restored() then
+    vim.uv.fs_rename(backup, file)
+  end
+  return is_restored()
+end
+
+---Write a file, and keep a backup of the old version until that has succeeded: a full disk or a lost connection can
+---end a write halfway. The file is not replaced by a new one, because that loses hard links, the owner and access
+---rights, and programs that watch the file lose sight of it. Raises an error without a stack trace.
+---@param path string
+---@param lines string[]
+local function write_file(path, lines)
+  local target = vim.uv.fs_realpath(path) or vim.fn.resolve(path) -- realpath fails for a link to a missing file
+  local old, stat_err, stat_name = vim.uv.fs_stat(target)
+  if not old and stat_name ~= 'ENOENT' then
+    error(stat_err, 0)
+  end
+  local backup = old and old.type == 'file' and back_up(target)
+
+  -- Like Neovim, :write! makes a read-only file writable for a moment, if it belongs to the user
+  local made_writable = old
+    and vim.v.cmdbang == 1
+    and vim.fn.filewritable(target) == 0
+    and vim.uv.fs_chmod(target, bit.bor(old.mode, 128))
+
+  local ok, result = pcall(vim.fn.writefile, lines, path, 'b')
+  local err
+  if not ok or result ~= 0 then -- under :silent! it returns -1 instead of raising an error
+    err = vim.trim((ok and vim.v.errmsg or result):match('[^:]*$'))
+    if not old then
+      vim.uv.fs_unlink(target)
+    elseif backup and restore(backup, target) then
+      err = err .. '. The file on disk is unchanged'
+    elseif backup then
+      err = ('%s. %s is damaged, its old version is in %s'):format(err, target, backup)
+      backup = nil
+    end
+  end
+
+  if made_writable then
+    vim.uv.fs_chmod(target, old.mode)
+  end
+  if backup then
+    vim.uv.fs_unlink(backup)
+  end
+  if err then
+    error(err, 0)
+  end
+end
+
+---Write cells back to .ipynb format. Raises an error if that fails.
 ---@param path string Path to write to
 ---@param cells Cell[]
 ---@param metadata table|nil Notebook metadata
@@ -468,7 +558,7 @@ function M.write_ipynb(path, cells, metadata)
   key_ranks[notebook] = style.rank
   local json_str = encode_json(notebook, style.newline, style) .. style.eof
 
-  vim.fn.writefile(vim.split(json_str, '\n'), path, 'b')
+  write_file(path, vim.split(json_str, '\n'))
   return vim.fn.sha256(json_str)
 end
 
@@ -826,7 +916,25 @@ function M.save_notebook(buf, path)
 
   -- Write to file
   require('ipynb.kernel').fill_language(state)
-  local hash = M.write_ipynb(path, state.cells, state.metadata)
+  local ok, hash = pcall(M.write_ipynb, path, state.cells, state.metadata)
+  if not ok then
+    if source_file then
+      -- Otherwise :wq would close a notebook without changes, even if its file is gone
+      vim.bo[buf].modified = true
+      -- Restoring the file changed its time, so Neovim would ask whether to load it. With this autocommand it only
+      -- notes the new time. Later, because no autocommand runs inside this one.
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_loaded(buf) then
+          local autocmd = vim.api.nvim_create_autocmd('FileChangedShell', { buffer = buf, callback = function() end })
+          vim.cmd.checktime(buf)
+          vim.api.nvim_del_autocmd(autocmd)
+        end
+      end)
+    end
+    -- libuv has no text for EDQUOT
+    show_error('Not saved: ' .. hash:gsub('Unknown system error %-122', 'disk quota exceeded'))
+    return
+  end
   vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
 
   -- After writing a copy (:w other.ipynb) the notebook itself is still unsaved
