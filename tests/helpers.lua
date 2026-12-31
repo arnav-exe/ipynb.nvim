@@ -312,6 +312,28 @@ function M.append_line_to_edit(line)
 	vim.wait(50)
 end
 
+-- How many calls of vim.defer_fn() by output.lua and images.lua are still to come
+local deferred, defer_fn = 0, vim.defer_fn
+vim.defer_fn = function(fn, timeout)
+	local source = debug.getinfo(2, "S").source
+	if not source:match("lua/ipynb/output%.lua$") and not source:match("lua/ipynb/images%.lua$") then
+		return defer_fn(fn, timeout)
+	end
+	deferred = deferred + 1
+	return defer_fn(function()
+		deferred = deferred - 1
+		fn()
+	end, timeout)
+end
+
+---Wait until outputs are drawn and old figures are freed, which happens a moment after they arrive
+function M.wait_until_settled()
+	vim.wait(0) -- handles what has just arrived
+	assert(vim.wait(10000, function()
+		return deferred == 0
+	end, 5), "Outputs are still being drawn")
+end
+
 ---Press a key in the notebook or in the cell editor, whichever has the cursor
 ---@param key string
 local function press(key)

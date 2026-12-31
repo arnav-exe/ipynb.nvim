@@ -393,7 +393,7 @@ def bridge_to_a_busy_neovim():
 
     def settle():
         count = -1
-        while count != len(sent):
+        while count != len(sent) or (bridge.waiting and bridge.sent_ahead < bridge.END_WAITING):
             count = len(sent)
             time.sleep(0.05)
         return sent

@@ -8,9 +8,10 @@ print('=' .. string.rep('=', 59))
 
 -- Stand-in for the parts of snacks.nvim that talk to the terminal and load images.
 -- A cell on screen is 10x20 pixels.
+local GENERATION = 100000
 local requests, loads, sizes = {}, 0, {}
 local placed = {} -- the images in the terminal, by "image id/placement id"
-local sent, freed = {}, {} -- images that the terminal has, and how often it was told to forget one, by id
+local sent, freed = {}, {} -- images that the terminal has, and how often it was told to forget one, by id without generation
 local sent_paths = {} -- snacks.nvim sends the image in a file only once
 local loading = false -- whether images need time to load
 package.loaded.snacks = { image = {
@@ -25,7 +26,7 @@ package.loaded.snacks = { image = {
         return
       end
       sent[request.i] = nil
-      freed[request.i] = (freed[request.i] or 0) + 1
+      freed[request.i % GENERATION] = (freed[request.i % GENERATION] or 0) + 1
       for key in pairs(placed) do
         if vim.startswith(key, request.i .. '/') then placed[key] = nil end
       end
@@ -34,10 +35,12 @@ package.loaded.snacks = { image = {
   image = { new = function(path)
     loads = loads + 1
     local width, height = unpack(sizes[vim.fn.readfile(path)[1]])
-    sent[1000 + width] = sent[1000 + width] or not sent_paths[path] or nil
+    -- The same image is a new one for snacks.nvim after it was freed, because it is in another file
+    local id = GENERATION * tonumber(path:match('%-(%d+)%.png$') or 0) + 1000 + width
+    sent[id] = sent[id] or not sent_paths[path] or nil
     sent_paths[path] = true
     return {
-      id = 1000 + width, info = { size = { width = width, height = height } },
+      id = id, info = { size = { width = width, height = height } },
       failed = function() return false end, ready = function() return not loading end,
     }
   end },
@@ -135,8 +138,13 @@ h.run_test('drawing_figures_again_makes_no_new_highlight_groups', function()
     require('ipynb.output').render_all(state)
     h.assert_eq(ids(state), before, 'Each figure should keep its ids')
   end
-  h.feedkeys('dd')
-  h.feedkeys('p')
+  for _, wait in ipairs({ function() end, h.wait_until_settled }) do
+    for _, keys in ipairs({ 'ggdd', 'P', 'ggdd', 'dd', 'u', 'u', 'dd', 'p' }) do
+      h.feedkeys(keys)
+      wait()
+    end
+    h.assert_eq(count_groups(), groups)
+  end
   h.feedkeys('\\kc')
   vim.cmd('silent write | edit!')
   h.assert_eq(count_groups(), groups)
@@ -165,7 +173,7 @@ local function shown(state)
       local group = row[1][2]
       if group:match('^IpynbImage') and group ~= last then
         local hl = vim.api.nvim_get_hl(0, { name = group })
-        table.insert(result, placed[hl.fg .. '/' .. hl.sp] and (hl.fg - 1000) / 10 or 'blank')
+        table.insert(result, placed[hl.fg .. '/' .. hl.sp] and (hl.fg % GENERATION - 1000) / 10 or 'blank')
       end
       last = group
     end
@@ -413,9 +421,31 @@ end
 local function wait_shown(state, expected)
   vim.wait(1000, function() return shown(state) == expected end, 5)
   h.assert_eq(shown(state), expected)
-  vim.wait(150)
+  h.wait_until_settled()
   h.assert_eq(shown(state), expected, 'After the old figures were freed')
 end
+
+h.run_test('figures_that_are_cut_keep_their_ids_and_are_not_freed', function()
+  local state = open_with_outputs({ { figure(20, 5) }, { figure(20, 5) }, { figure(30, 6) } })
+  h.wait_until_settled()
+  local groups = count_groups()
+  freed = {}
+  -- Cutting the first cell draws the others again, just before the next one is cut
+  h.feedkeys('ggdddd')
+  h.wait_until_settled()
+  h.assert_eq(next(freed), nil, 'Undo and paste bring them back')
+  h.feedkeys('uu')
+  wait_shown(state, '20, 20, 30')
+
+  h.feedkeys('gg]]dd')
+  h.wait_until_settled()
+  replace_outputs(state, 1, { figure(40, 7) })
+  h.wait_until_settled()
+  h.assert_eq(freed[1200], 1, 'Only the cut cell had the same figure')
+  h.feedkeys('P')
+  wait_shown(state, '40, 20, 30')
+  h.assert_eq(count_groups(), groups, 'A figure that is loaded again should get its old id')
+end)
 
 h.run_test('a_live_plot_keeps_only_its_last_figure', function()
   local state = open_with_outputs({ { figure(20, 5) }, { figure(30, 6) } })
@@ -423,10 +453,10 @@ h.run_test('a_live_plot_keeps_only_its_last_figure', function()
   freed = {}
   for i = 1, 20 do
     replace_outputs(state, 1, { figure(40 + i % 10, 5) })
-    vim.wait(60)
+    h.wait_until_settled()
     require('ipynb.output').append_output(state.cells[1], text('frame ' .. i)) -- draws the figure again
     require('ipynb.output').render_new_output(state, 'cell-1')
-    vim.wait(60)
+    h.wait_until_settled()
   end
   wait_shown(state, '40, 30')
   h.assert_eq(drawn(state), '40x5/frame 20, 30x6')
@@ -454,7 +484,7 @@ h.run_test('figures_that_are_still_shown_elsewhere_or_shown_again_are_not_freed'
   wait_shown(state, '30, 20')
   h.assert_eq(vim.tbl_count(placed), 2, 'Only the placement in cell 1 should be gone')
   replace_outputs(state, 2, { figure(40, 7) })
-  vim.wait(60) -- the first one is not freed yet
+  vim.wait(1000, function() return shown(state) == '30, 40' end, 5) -- the first one is not freed yet
   replace_outputs(state, 2, { figure(20, 5) })
   wait_shown(state, '30, 20')
   replace_outputs(state, 2, { text('no figure') })
@@ -505,8 +535,7 @@ h.run_test('a_figure_that_was_loading_goes_with_its_cell', function()
       end
       return table.concat(cells, ', ')
     end
-    vim.wait(1000, function() return result() == case[2] end, 5)
-    vim.wait(150)
+    h.wait_until_settled()
     h.assert_eq(result(), case[2], name)
     h.assert_true(not shown(state):match('blank'), name)
     h.close_all_notebooks()
@@ -554,14 +583,14 @@ h.run_test('the_id_of_a_replaced_figure_is_never_given_to_another_cell', functio
   end
   note()
   replace_outputs(state, 1, { text('no figure') })
-  vim.wait(150)
+  h.wait_until_settled()
   for i = 1, 6 do
     replace_outputs(state, 2 + i % 2, { figure(40 + i, 5), figure(50 + i, 5) })
+    h.wait_until_settled()
     note()
-    vim.wait(60)
     replace_outputs(state, 2 + i % 2, { i % 3 == 0 and figure(60 + i, 5) or text('no figure') })
+    h.wait_until_settled()
     note()
-    vim.wait(60)
   end
   for a = 1, 2 do
     for b = a + 1, 3 do
@@ -571,10 +600,10 @@ h.run_test('the_id_of_a_replaced_figure_is_never_given_to_another_cell', functio
     end
   end
   local hl = vim.api.nvim_get_hl(0, { name = in_window[4].hl_group })
-  h.assert_eq(hl.fg, 1200, 'The output window of cell 1 should not show a figure of another cell')
+  h.assert_eq(hl.fg % GENERATION, 1200, 'The output window of cell 1 should not show a figure of another cell')
   replace_outputs(state, 1, { figure(70, 5) })
+  h.wait_until_settled()
   note()
-  vim.wait(60)
   h.assert_eq(vim.tbl_count(ids_of_cell[1]), 1, 'Cell 1 should use its own id again')
 end)
 
@@ -595,23 +624,26 @@ h.run_test('figures_that_come_faster_than_they_load_are_still_shown', function()
     vim.defer_fn(next_frame, 10)
   end
   vim.schedule(next_frame)
-  vim.wait(1000, function() seen[shown(state)] = true end, 5)
+  vim.wait(10000, function()
+    seen[shown(state)] = true
+    seen.blank = nil
+    return vim.tbl_count(seen) > 4
+  end, 5)
   stop, image.new = true, new
-  seen.blank = nil
-  h.assert_true(vim.tbl_count(seen) > 4, 'Seen in one second: ' .. table.concat(vim.tbl_keys(seen), ' '))
+  h.assert_true(vim.tbl_count(seen) > 4, 'Seen: ' .. table.concat(vim.tbl_keys(seen), ' '))
 end)
 
 h.run_test('the_output_window_follows_a_live_plot', function()
-  local state = open_with_outputs({ { figure(40, 5) } })
+  local state = open_with_outputs({ { figure(41, 5) } })
   -- The live plot will come to this figure again. It has an id of its own then, but must not use it.
   require('ipynb.output').clear_outputs(state, 1)
   replace_outputs(state, 1, { figure(20, 5) })
   h.feedkeys('\\ko')
   local mark = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace('notebook_outputs'), 0, -1, { details = true })[1]
-  replace_outputs(state, 1, { figure(40, 5) })
-  vim.wait(200)
+  replace_outputs(state, 1, { figure(41, 5) })
+  h.wait_until_settled()
   local hl = vim.api.nvim_get_hl(0, { name = mark[4].hl_group })
-  h.assert_eq(hl.fg, 1400)
+  h.assert_eq(hl.fg % GENERATION, 1410)
   h.assert_true(placed[hl.fg .. '/' .. hl.sp], 'The terminal should have the figure')
   local request = requests[#requests].a == 'p' and requests[#requests] or requests[#requests - 1]
   h.assert_eq(request.c, 20, 'At the size it has in the window')

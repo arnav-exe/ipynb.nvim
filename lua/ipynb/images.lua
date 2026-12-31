@@ -51,19 +51,20 @@ setmetatable(positions, {
 -- Counter for generating unique placement IDs
 local placement_id_counter = 100
 
--- IDs of cleared images, by image. Each ID has its own highlight group, and Neovim has room for
+-- IDs of cleared images, by image. That is its `base`, because an image that is loaded again after it
+-- was freed is a new one for snacks. Each ID has its own highlight group, and Neovim has room for
 -- about 20,000 groups and never frees one, so IDs are used again. Only for the same image: rows of
 -- a cleared image can still be on screen, and must not show another one. But if the kernel replaces
 -- the image of a cell, the next images of that cell get its ID, which is then listed by cell.id.
 -- While a cell is drawn again, the IDs of the images that it keeps are listed by both.
----@type table<number|string, number[]>
+---@type table<string, number[]>
 local free_placement_ids = {}
 
 -- The size each ID was last placed at
 ---@type table<number, { width: number, height: number }>
 local placed_sizes = {}
 
----@param key number|string
+---@param key string
 ---@param placement_id number
 local function free_placement_id(key, placement_id)
 	free_placement_ids[key] = free_placement_ids[key] or {}
@@ -71,11 +72,11 @@ local function free_placement_id(key, placement_id)
 end
 
 ---Generate a unique placement ID
----@param img_id number The snacks Image ID
+---@param base string LoadedImage.base
 ---@param cell_id string
 ---@return number
-local function next_placement_id(img_id, cell_id)
-	for _, key in ipairs({ cell_id .. "/" .. img_id, cell_id, img_id }) do
+local function next_placement_id(base, cell_id)
+	for _, key in ipairs({ cell_id .. "/" .. base, cell_id, base }) do
 		local free = free_placement_ids[key]
 		if free then
 			local placement_id = table.remove(free)
@@ -611,7 +612,7 @@ function M.get_image_virt_lines(state, cell, output, image_index, image)
 		return nil, 0
 	end
 
-	local entry = { img = img, placement_id = next_placement_id(img.id, cell_id), image = image }
+	local entry = { img = img, placement_id = next_placement_id(image.base, cell_id), image = image }
 	local width, height = fit_image(img, get_max_size(state))
 	local size = placed_sizes[entry.placement_id]
 	-- The output window may show the image by this ID. Keep the size until it is closed, as refit_images does.
@@ -672,7 +673,7 @@ function M.clear_images(state, cell_id)
 					i = entry.img.id,
 					p = entry.placement_id,
 				})
-				free_placement_id(entry.img.id, entry.placement_id)
+				free_placement_id(entry.image.base, entry.placement_id)
 			end
 		end
 	end
@@ -699,15 +700,16 @@ function M.replace_images(state, cell_id, loaded)
 	local shown = {}
 	for _, image in pairs(loaded) do
 		if image.img then
-			shown[image.img.id] = (shown[image.img.id] or 0) + 1
+			shown[image.base] = (shown[image.base] or 0) + 1
 		end
 	end
 	-- Backwards, as in clear_images()
 	for i = #entries, 1, -1 do
-		local img_id = entries[i].img.id
-		local count = shown[img_id] or 0
-		shown[img_id] = count - 1
-		free_placement_id(count > 0 and cell_id .. "/" .. img_id or cell_id, entries[i].placement_id)
+		local base = entries[i].image.base
+		local count = shown[base] or 0
+		shown[base] = count - 1
+		entries[i].replaced = count <= 0
+		free_placement_id(count > 0 and cell_id .. "/" .. base or cell_id, entries[i].placement_id)
 	end
 
 	local request = require("snacks").image.terminal.request
@@ -723,10 +725,9 @@ function M.replace_images(state, cell_id, loaded)
 		end
 		for _, entry in ipairs(entries) do
 			local img_id = entry.img.id
-			if not used[img_id] and M.is_current(entry.image) then
+			if not used[img_id] and entry.replaced and M.is_current(entry.image) then
 				-- A capital I frees the image too
 				pcall(request, { a = "d", d = "I", i = img_id })
-				free_placement_ids[img_id] = nil
 				generations[entry.image.base] = entry.image.generation + 1
 				vim.uv.fs_unlink(entry.image.path)
 				-- snacks.nvim would keep this for good, in files and in memory
