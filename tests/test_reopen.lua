@@ -137,6 +137,32 @@ h.run_test('keys_of_a_cell_act_on_the_reopened_notebook', function()
   assert_saved(state, path, (original:gsub('^[^\n]*', '%0 # typed')))
 end)
 
+for _, close in ipairs({ 'bdelete', 'bwipeout' }) do
+  h.run_test('closed_notebooks_do_not_stay_in_memory :' .. close, function()
+    local path, state = open_copy()
+    local closed = setmetatable({}, { __mode = 'k' })
+    local autocmds
+    for round = 1, 10 do
+      local count = #vim.api.nvim_get_autocmds({ buffer = state.facade_buf })
+      -- Neovim adds one of its own when it first shows diagnostics in the buffer
+      if round <= 2 then autocmds = count end
+      h.assert_eq(count, autocmds, 'Autocommands in round ' .. round)
+      h.enter_cell(round % #state.cells + 1)
+      press('A;<Esc>')
+      vim.cmd('silent write')
+      press('<Esc>')
+      for _, cell in ipairs(state.cells) do closed[cell] = true end
+      vim.cmd(close)
+      vim.wait(20)
+      state = nil
+      collectgarbage()
+      collectgarbage()
+      h.assert_eq(vim.tbl_count(closed), 0, 'Cells of closed notebooks in round ' .. round)
+      state = h.open_notebook_path(path)
+    end
+  end)
+end
+
 h.run_test('two_notebooks_reopened_in_another_order_keep_their_own_edits', function()
   local first, state = open_copy()
   local original = state.cells[CELL].source

@@ -19,7 +19,8 @@ end
 ---the user changed in that window before. Neovim would also bring them back, but not in every window, and it can copy
 ---what a picker set in its preview. [0] sets them like :setlocal, so that Neovim gives other files the user's own.
 ---@param buf number Facade buffer
-local function setup_window_options(buf)
+---@param group number
+local function setup_window_options(buf, group)
   -- Not in the filetype plugin: a plugin that FileType loads can take what it finds in this window for the user's
   local options = {
     conceallevel = 2, -- Enable concealment for rounded borders
@@ -29,6 +30,7 @@ local function setup_window_options(buf)
   local last = {} -- What each window had when the notebook was last in it
 
   vim.api.nvim_create_autocmd('FileType', {
+    group = group,
     buffer = buf,
     callback = function()
       -- This can be a temporary window, for example with bufload()
@@ -39,6 +41,7 @@ local function setup_window_options(buf)
   })
 
   vim.api.nvim_create_autocmd('BufWinEnter', {
+    group = group,
     buffer = buf,
     callback = function()
       -- :vimgrep loads files without the FileType event
@@ -54,6 +57,7 @@ local function setup_window_options(buf)
 
   -- BufUnload comes before a reload, which leaves the notebook in its windows
   vim.api.nvim_create_autocmd({ 'BufLeave', 'BufUnload' }, {
+    group = group,
     buffer = buf,
     callback = function()
       for _, win in ipairs(vim.fn.win_findbuf(buf)) do
@@ -66,6 +70,7 @@ local function setup_window_options(buf)
   -- After the picker of snacks.nvim has opened a notebook, it repeats `:set foldmethod=expr`, and other files would get
   -- that value. So put the user's back. The price: their own `:set foldmethod=expr` in a notebook does not count elsewhere.
   vim.api.nvim_create_autocmd('OptionSet', {
+    group = group,
     pattern = 'foldmethod',
     callback = function()
       if vim.api.nvim_get_current_buf() == buf and vim.v.option_command == 'set' and vim.v.option_new == 'expr' then
@@ -133,7 +138,9 @@ function M.create(state, buf)
   vim.bo[buf].modified = false
   require('ipynb.cells').record_cells(state)
 
-  setup_window_options(buf)
+  -- Closing the notebook removes them (see state.remove), and opening it again adds new ones
+  local group = vim.api.nvim_create_augroup('NotebookFacade' .. buf, { clear = true })
+  setup_window_options(buf, group)
 
   -- Configure buffer options
   -- NOTE: filetype is NOT python - we don't want LSP to attach to facade
@@ -163,6 +170,7 @@ function M.create(state, buf)
   -- :saveas and :file make another file the notebook. Every later save must go
   -- there and leave the original alone.
   vim.api.nvim_create_autocmd('BufFilePost', {
+    group = group,
     buffer = buf,
     callback = function()
       local old_path = state.source_path
@@ -175,6 +183,7 @@ function M.create(state, buf)
 
   -- Scheduled, to not slow down opening, and because a notebook can be entered only for a moment.
   vim.api.nvim_create_autocmd('BufEnter', {
+    group = group,
     buffer = buf,
     callback = vim.schedule_wrap(function()
       local current = require('ipynb.state').get(buf)
@@ -188,6 +197,7 @@ function M.create(state, buf)
   -- notebook, and InsertEnter does not fire then. Scheduled, because :stopinsert has no effect during InsertEnter, and
   -- because a preview can also show the notebook while the user is typing elsewhere.
   vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter', 'InsertEnter' }, {
+    group = group,
     buffer = buf,
     callback = function()
       vim.schedule(function()
@@ -203,6 +213,7 @@ function M.create(state, buf)
   -- Uses WinEnter because BufWinEnter only fires for new windows, not when
   -- focus returns to an existing window after a floating picker closes
   vim.api.nvim_create_autocmd('WinEnter', {
+    group = group,
     buffer = buf,
     callback = function()
       lsp_mod.cleanup_preview_buffers(state)
@@ -212,6 +223,7 @@ function M.create(state, buf)
   -- After a reload (see io.open_notebook) Neovim resets 'modified', but outputs
   -- that are only in memory survive the reload.
   vim.api.nvim_create_autocmd('FileChangedShellPost', {
+    group = group,
     buffer = buf,
     callback = function()
       require('ipynb.state').mark_if_unsaved(state)
@@ -220,6 +232,7 @@ function M.create(state, buf)
 
   -- g-, g+, :earlier and :later change the text although 'modifiable' is off
   vim.api.nvim_create_autocmd('TextChanged', {
+    group = group,
     buffer = buf,
     callback = function()
       -- After :bdelete and reopening, this can be the autocmd of an older state
@@ -232,6 +245,7 @@ function M.create(state, buf)
 
   -- g-, :earlier and a reload change the text before the plugin knows, so note the folds whenever Neovim is idle
   vim.api.nvim_create_autocmd('SafeState', {
+    group = group,
     buffer = buf,
     callback = function()
       local current = require('ipynb.state').get(buf)
@@ -245,6 +259,7 @@ function M.create(state, buf)
   -- notebook, and the state must survive that (see io.open_notebook). Exit is
   -- covered by the VimLeavePre handler in init.lua.
   vim.api.nvim_create_autocmd({ 'BufDelete', 'BufWipeout' }, {
+    group = group,
     buffer = buf,
     callback = function(args)
       -- BufDelete also fires for :set nobuflisted, which leaves the notebook open
@@ -258,6 +273,7 @@ function M.create(state, buf)
   -- :bdelete of an unlisted notebook fires only BufUnload. Unlike :edit! and
   -- :bunload, it also clears the variables of the buffer.
   vim.api.nvim_create_autocmd('BufUnload', {
+    group = group,
     buffer = buf,
     callback = vim.schedule_wrap(function()
       if vim.api.nvim_buf_is_valid(buf) and not vim.b[buf].ipynb_language then
@@ -269,6 +285,7 @@ function M.create(state, buf)
   -- The plugin sets these diagnostics itself, so Neovim does not remove them with the buffer. They are
   -- shown again if the notebook is loaded again.
   vim.api.nvim_create_autocmd('BufUnload', {
+    group = group,
     buffer = buf,
     callback = function()
       vim.diagnostic.reset(require('ipynb.lsp.diagnostics').diag_ns, buf)
