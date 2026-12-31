@@ -772,10 +772,16 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
 
   for _, cell in ipairs(cells) do
     local old = cell.id and old_by_id[cell.id]
-    if old then
+    if old and old.type == cell.type then
       cell.execution_state = old.execution_state
+      cell.last_run = old.last_run
+      -- Later output belongs here if this still is the run on display
+      if cell.execution_state == 'busy' or cell.execution_state == 'queued' then
+        cell.run = old.run
+      end
       if old.source == cell.source and old.execution_count == cell.execution_count then
         cell.execution_duration_ms = old.execution_duration_ms
+        cell.run = old.run
       end
       -- Outputs produced since the last save exist only in memory: keep them
       -- while the code that produced them is unchanged. Otherwise disk wins.
@@ -785,6 +791,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
         cell.execution_duration_ms = old.execution_duration_ms
         cell.outputs_unsaved = true
         cell._stream_state = old._stream_state
+        cell.run = old.run
       end
     end
   end

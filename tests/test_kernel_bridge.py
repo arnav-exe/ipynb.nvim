@@ -13,6 +13,7 @@ import os
 import queue
 import sys
 import threading
+from datetime import datetime
 from unittest.mock import Mock
 
 # Get the path to the bridge script
@@ -279,8 +280,56 @@ def test_after_a_break_the_bridge_asks_until_it_hears_an_answer():
             })
         if msg_id == "second":
             assert ask("third", 2)
-    assert {"type": "status", "state": "idle", "cell_id": "ended"} in messages, messages
+    assert {"type": "status", "state": "idle", "cell_id": "ended", "run": None} in messages, messages
     assert bridge.ask_again is None and not bridge.pending_executions, bridge.pending_executions
+
+
+def test_late_output_finds_its_run():
+    """What a thread or task prints after its cell has ended still belongs to that run of the cell."""
+    bridge = new_bridge()
+    messages = []
+    bridge.send_message = messages.append
+    bridge.owns_kernel = True
+    bridge.kernel_client = Mock()
+    bridge.kernel_client.session.session = "ours"
+
+    def receive(msg_id, msg_type, request="execute_request", session="ours", **content):
+        bridge._handle_iopub_message({
+            "msg_type": msg_type, "content": content, "header": {"date": datetime.now()},
+            "parent_header": {"msg_id": msg_id, "msg_type": request, "session": session},
+        })
+
+    def run(msg_id, cell_id, number, skipped=False):
+        bridge.kernel_client.execute.return_value = msg_id
+        bridge.execute("pass", cell_id, run=number)
+        receive(msg_id, "status", execution_state="busy")
+        if not skipped:
+            receive(msg_id, "execute_input", execution_count=1)
+        receive(msg_id, "status", execution_state="idle")
+
+    def printed(*args, **kwargs):
+        """Which cell and run an output with this parent is sent to."""
+        messages.clear()
+        receive(*args, "stream", name="stdout", text="late", **kwargs)
+        output, = messages
+        return output["cell_id"], output["run"]
+
+    run("first", "a", 1)
+    run("second", "b", 2)
+    assert printed("first") == ("a", 1)
+    assert printed("second") == ("b", 2)
+    # A thread names the latest request, also if that ran no cell.
+    assert printed("inspection", request="inspect_request") == ("b", 2)
+    assert printed("inspection", request="inspect_request", session="of another program") == (None, None)
+    run("skipped", "c", 3, skipped=True)
+    assert printed("skipped") == ("b", 2)
+    # Of each cell, only the last run counts.
+    run("again", "a", 4)
+    assert printed("first") == (None, None)
+    assert printed("again") == ("a", 4)
+    run("once more", "b", 5)
+    assert printed("skipped") == (None, None)
+    assert sorted(bridge.ended_executions) == ["again", "once more"], bridge.ended_executions
 
 
 def test_bridge_ready():
@@ -763,6 +812,7 @@ def run_all_tests():
         test_failed_restart_says_which_command_failed,
         test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it,
         test_after_a_break_the_bridge_asks_until_it_hears_an_answer,
+        test_late_output_finds_its_run,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

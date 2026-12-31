@@ -104,9 +104,12 @@ The plugin compiles its treesitter parser with `cc` when you open the first note
 
 The cell header shows elapsed seconds while the kernel runs the cell. When it finishes, the header shows the measured duration beside the execution count (for example, `[3] 1.25 s`). Timings are kept for the current notebook session. If a cell fails or is interrupted, the kernel skips the cells queued after it: they lose their old output and show no execution count, as in JupyterLab. They still run if the failed cell has the tag `raises-exception`.
 
+If you run a cell again while it is running, it runs once more after that. The output of the first run stays until the second one starts. If the first run fails, its error stays, because the kernel skips the second.
+
 ### 5. View outputs
 
 - Outputs render inline as virtual lines below the cell
+- What a thread or an asyncio task prints after its cell has finished still appears below that cell, until you run, clear, cut or convert it. Since ipykernel 7.1, the kernel assigns the output of a thread to the cell that ran last, so there it appears below that one, as in JupyterLab
 - Use `:NotebookOutput` (default keymap: `<leader>ko`) to open a scrollable window with text and figures in output order. Use `j` and `k` to move through tall figures and `Y` to copy the text
 
 ### 6. Inspect variables

@@ -29,6 +29,8 @@ local M = {}
 ---@field execution_duration_ms number|nil Duration of the last completed run in this session
 ---@field execution_count number|nil
 ---@field execution_state string|nil Current execution state: "idle", "busy", "queued"
+---@field run number|nil Number of the run whose output the cell shows, nil if later output of that run no longer belongs here
+---@field last_run number|nil Number of the run that was requested last. Until it starts, the cell shows the one before
 ---@field namespace_state table|nil Kernel namespace state for variable tracking
 ---@field extmark_id number|nil Tracks cell start line
 ---@field bg_extmark number|nil Background highlight extmark
@@ -355,6 +357,10 @@ function M.set_cell_type(state, cell_idx, cell_type)
       cell.outputs = nil
       cell.execution_count = nil
       cell.execution_duration_ms = nil
+      -- Its run may go on, but is not about this cell any more
+      cell.execution_state = nil
+      cell.run = nil
+      cell.last_run = nil
     end
   end
 end
