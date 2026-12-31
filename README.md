@@ -112,6 +112,7 @@ If you reload the notebook with `:e!` while a cell runs or waits, it goes on, un
 
 - Outputs render inline as virtual lines below the cell
 - What a thread or an asyncio task prints after its cell has finished still appears below that cell, until you run, clear, cut or convert it. Since ipykernel 7.1, the kernel assigns the output of a thread to the cell that ran last, so there it appears below that one, as in JupyterLab
+- `clear_output()` and the `update()` of a display with an id work as in Jupyter, so a progress display or a live plot changes in place, also from another cell. Widgets (ipywidgets, and with them `tqdm.notebook`) are not supported, plain `tqdm` is
 - Use `:NotebookOutput` (default keymap: `<leader>ko`) to open a scrollable window with text and figures in output order. Use `j` and `k` to move through tall figures and `Y` to copy the text
 - Of a text with more than 60 lines, the notebook shows the first 20 and the last 20, and how many are hidden. The output window shows all of them
 - A cell keeps up to 24 MB or 1,000,000 lines of printed text, 100 MB of figures and other results, and 10,000 outputs. If there is more, it keeps the start and the latest output, and a line between them says how much is missing (`[Too much output. Missing here: ...]`, also in the saved file). So a cell that prints without end does not use up the memory, and you can stop it with `<C-c>`
