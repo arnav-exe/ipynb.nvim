@@ -119,7 +119,7 @@ def test_fast_output_finds_requesting_cell():
 
     listener = threading.Thread(target=receive)
 
-    def send(code, user_expressions):
+    def send(code, **options):
         listener.start()
         assert receiving.wait(2)
         delivered.wait(0.1)

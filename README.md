@@ -102,7 +102,7 @@ The plugin compiles its treesitter parser with `cc` when you open the first note
 
 - Execute a cell with `:NotebookExecuteCell` (default keymap: `<leader>kx`)
 
-The cell header shows elapsed seconds while the kernel runs the cell. When it finishes, the header shows the measured duration beside the execution count (for example, `[3] 1.25 s`). Timings are kept for the current notebook session. If a cell fails or is interrupted, the kernel skips the cells queued after it: they lose their old output and show no execution count, as in JupyterLab.
+The cell header shows elapsed seconds while the kernel runs the cell. When it finishes, the header shows the measured duration beside the execution count (for example, `[3] 1.25 s`). Timings are kept for the current notebook session. If a cell fails or is interrupted, the kernel skips the cells queued after it: they lose their old output and show no execution count, as in JupyterLab. They still run if the failed cell has the tag `raises-exception`.
 
 ### 5. View outputs
 

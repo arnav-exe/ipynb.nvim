@@ -500,6 +500,7 @@ class KernelBridge:
         code: str,
         cell_id: str,
         user_expressions: Optional[Dict[str, str]] = None,
+        stop_on_error: bool = True,
     ) -> Optional[str]:
         """Execute code in the kernel with optional user_expressions for namespace capture."""
         if not self.kernel_client:
@@ -513,7 +514,9 @@ class KernelBridge:
         try:
             # A fast reply can reach either listener before execute() returns its ID.
             with self.executions_lock:
-                msg_id = self.kernel_client.execute(code, user_expressions=user_expressions or {})
+                msg_id = self.kernel_client.execute(
+                    code, user_expressions=user_expressions or {}, stop_on_error=stop_on_error
+                )
                 self.pending_executions[msg_id] = {
                     "cell_id": cell_id,
                     "code": code,
@@ -860,7 +863,7 @@ def main():
                     })
                     continue
                 user_expressions = cmd.get("user_expressions")
-                bridge.execute(code, cell_id, user_expressions)
+                bridge.execute(code, cell_id, user_expressions, cmd.get("stop_on_error", True))
 
             elif action == "settle":
                 bridge.settle_executions()

@@ -308,10 +308,13 @@ local function send_cell(state, cell_idx, code)
 
   require("ipynb.visuals").render_all(state)
 
+  local tags = cell.metadata and cell.metadata.tags
   return send_command(state, {
     action = "execute",
     code = code,
     cell_id = cell.id,
+    -- As in Jupyter, the cells after an expected error still run
+    stop_on_error = not (type(tags) == "table" and vim.list_contains(tags, "raises-exception")),
   })
 end
 
