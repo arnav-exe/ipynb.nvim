@@ -290,10 +290,13 @@ function M.sync_cells_from_facade(state)
 
   for i, cell in ipairs(state.cells) do
     cell.source = parsed[i].source
-    -- A cell that undo brings back may have been running, and have finished since
-    local running = state.kernel and state.kernel.pending_cells[cell.id]
-    if cell.execution_state and not running and not vim.list_contains(previous, cell) then
+    -- A cell that undo brings back may have been running, and have finished since. What it
+    -- printed meanwhile is lost, so don't go on with what comes later.
+    local pending = state.kernel and state.kernel.pending_cells[cell.id]
+    local running = pending and pending.run == cell.last_run
+    if (cell.execution_state or cell.run) and not running and not vim.list_contains(previous, cell) then
       cell.execution_state = nil
+      cell.run = nil
     end
   end
 

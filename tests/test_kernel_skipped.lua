@@ -106,8 +106,8 @@ h.run_test('cells_after_an_error_do_not_look_executed', function()
   assert_shown(state, { '[1] time|1|a', '[4] time|4|ZeroDivisionError', SKIPPED, SKIPPED })
 end)
 
--- The cell ran once and failed, so its second run was skipped. That took no time, but the first did.
-h.run_test('a_cell_queued_twice_does_not_show_the_time_of_the_skipped_run', function()
+-- The cell ran once and failed, so its second run was skipped, and the first stays on display.
+h.run_test('a_cell_queued_twice_shows_the_run_that_failed', function()
   local state = open({ 'import time; time.sleep(1)', FAIL })
   h.feedkeys('<C-CR>')
   goto_cell(state, 2)
@@ -116,7 +116,7 @@ h.run_test('a_cell_queued_twice_does_not_show_the_time_of_the_skipped_run', func
   wait_state(state, 1, 'idle')
   assert(vim.wait(10000, function() return #state.cells[2].outputs > 0 end, 10), 'Cell 2 should fail')
   vim.wait(500) -- let the kernel skip the second run
-  assert_shown(state, { '[1] time|1|', '[2]|2|ZeroDivisionError' })
+  assert_shown(state, { '[1] time|1|', '[2] time|2|ZeroDivisionError' })
 end)
 
 h.run_test('cells_queued_at_an_interrupt_or_restart_do_not_look_executed', function()

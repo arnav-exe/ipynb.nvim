@@ -561,6 +561,10 @@ function M.clear_outputs(state, cell_idx)
   end
   cell.outputs = {}
   cell._stream_state = nil
+  -- What a thread of a finished run still prints does not come back
+  if cell.execution_state ~= 'busy' and cell.execution_state ~= 'queued' then
+    cell.run = nil
+  end
   -- What has arrived but is not in the cell yet
   for _, msg in ipairs(state.kernel and state.kernel.waiting_outputs or {}) do
     msg.cleared = msg.cleared or msg.cell_id == cell.id
