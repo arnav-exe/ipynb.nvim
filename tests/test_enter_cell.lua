@@ -463,6 +463,46 @@ for keys, still_open in pairs({
   end)
 end
 
+-- Converting a cell sets its keys again
+
+run_test('converted_cell_keeps_its_keys_and_gets_nothing_twice', function()
+  local function count()
+    return lua([[
+      local buf, result = vim.api.nvim_get_current_buf(), { autocmds = {} }
+      for _, mode in ipairs({ 'n', 'i', 'x', 's' }) do result[mode] = #vim.api.nvim_buf_get_keymap(buf, mode) end
+      for _, autocmd in ipairs(vim.api.nvim_get_autocmds({ buffer = buf })) do
+        result.autocmds[autocmd.event] = (result.autocmds[autocmd.event] or 0) + 1
+      end
+      return result
+    ]])
+  end
+  for _, keys in ipairs({ ':x<CR>', 'ZZ', ':up<CR>' }) do
+    start({ 'a', 'b' })
+    press('gg<CR>')
+    press(leader .. 'km' .. leader .. 'ky')
+    local once = count()
+    h.assert_eq(once.autocmds.CmdlineLeave, 1)
+    for _ = 1, 5 do press(leader .. 'km' .. leader .. 'ky') end
+    assert_same(count(), once, 'after ten more conversions')
+
+    for _, key in ipairs({ 'i', 'I', 'a', 'A', 'o', 'O' }) do
+      press('<Esc>gg' .. key .. 'Q<Esc>')
+      h.assert_eq(where().cell, 1, key)
+      h.assert_eq(select(2, cells()[1]:gsub('Q', '')), 1, 'text typed with ' .. key)
+      press('u')
+      h.assert_eq(cells()[1], 'a', 'one undo after ' .. key)
+    end
+
+    press(':w<CR>')
+    -- A filetype plugin that is switched off removes its keys with `silent!`
+    lua([[_G.notices, vim.v.errmsg = {}, '']])
+    add_output()
+    press(keys)
+    assert_saved('outputs', 1, keys .. ' in a converted cell')
+    vim.fn.jobstop(child)
+  end
+end)
+
 run_test('own_mapping_of_ZZ_works_in_a_cell', function()
   start({ 'a', 'b' })
   lua([[vim.keymap.set('n', 'ZZ', '<Cmd>let g:own = 1<CR>')]])
