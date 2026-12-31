@@ -65,7 +65,7 @@ local function open_and_run()
   end, 50), 'Kernel should connect')
   h.feedkeys('<S-CR>')
   assert(vim.wait(10000, function()
-    return type(state.cells[1].execution_count) == 'number'
+    return type(state.cells[1].execution_count) == 'number' and state.cells[1].execution_state == 'idle'
   end, 50), 'Cell 1 should run')
 
   local first_row = cells_mod.get_content_range(state, 2) + 1
