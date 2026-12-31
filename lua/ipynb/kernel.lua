@@ -12,6 +12,7 @@ local M = {}
 ---@field python_path string|nil Python that runs the bridge
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
+---@field language string|nil Language of that kernel, as its kernelspec spells it
 ---@field execution_state string Current state: "idle", "busy", "starting"
 ---@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
@@ -271,7 +272,7 @@ local function start_failed(state, text)
   end
   -- Nobody asked for an automatic start, so it must not stop Neovim at a hit-enter prompt.
   if state.kernel.automatic and (text:find("\n") or vim.fn.strdisplaywidth(text) > vim.v.echospace) then
-    local more = "… See :NotebookKernelStart"
+    local more = "… Run :NotebookKernelStart for details"
     local width = math.max(vim.v.echospace - vim.fn.strdisplaywidth(more), 0)
     text = vim.fn.printf("%.*S", width, text:match("^[^\n]*")) .. more
   end
@@ -390,23 +391,21 @@ local function handle_message(state, msg)
     kernel.starting = false
     kernel.kernel_id = msg.kernel_id
     kernel.kernel_name = msg.kernel_name
+    kernel.language = type(msg.language) == "string" and msg.language ~= "" and msg.language or nil
     kernel.execution_state = "idle"
     redraw_execution(state)
 
     local text = "Kernel started: " .. msg.kernel_name
 
     -- Update language from kernelspec if provided and different.
-    -- Not if another kernel was chosen while this one started.
-    if type(msg.language) == "string" and msg.language ~= "" and msg.kernel_name == M.get_kernel_name(state) then
-      local lang = msg.language:lower()  -- treesitter needs lowercase
-      if vim.b[state.facade_buf].ipynb_language ~= lang then
-        text = text .. " (language: " .. lang .. ")"
-        vim.schedule(function()
-          -- The metadata of a file stays as it is. A new notebook has only the default language.
-          local update = state.disk_hash and show_language or set_language
-          update(state, lang)
-        end)
-      end
+    local lang = M.get_language(state)
+    if vim.b[state.facade_buf].ipynb_language ~= lang then
+      text = text .. " (language: " .. lang .. ")"
+      vim.schedule(function()
+        -- The metadata of a file stays as it is. A new notebook has only the default language.
+        local update = state.disk_hash and show_language or set_language
+        update(state, lang)
+      end)
     end
 
     vim.schedule(function()
@@ -714,6 +713,34 @@ function M.get_kernel_name(state)
   return "python3"
 end
 
+---Get the language of the notebook's kernel, known since it was first started
+---@param state NotebookState
+---@return string|nil language as the kernelspec spells it (e.g., "R")
+local function kernel_language(state)
+  local kernel = state.kernel
+  -- Another kernel can have been chosen since
+  return kernel and kernel.kernel_name == M.get_kernel_name(state) and kernel.language or nil
+end
+
+---Get the language to show the notebook in. The kernel knows it better than the file.
+---@param state NotebookState
+---@return string language in lowercase, for treesitter and filetypes
+function M.get_language(state)
+  local info = state.metadata and state.metadata.language_info
+  return (kernel_language(state) or info and info.name or "python"):lower()
+end
+
+---Before saving, add the language of the kernel if the file names none
+---@param state NotebookState
+function M.fill_language(state)
+  local lang = kernel_language(state)
+  if lang then
+    local info = state.metadata.language_info or {}
+    info.name = info.name or lang
+    state.metadata.language_info = info
+  end
+end
+
 ---Guess the language of a kernel from its name
 ---@param kernel_name string Kernel name (e.g., "python3", "julia-1.9")
 ---@return string|nil language name for treesitter (e.g., "python", "julia"), nil if the name does not tell
@@ -736,7 +763,7 @@ function M.set_kernel_name(state, kernel_name, spec)
   if not lang or lang == '' then
     local info = state.metadata and state.metadata.language_info
     -- A notebook that was never saved has only the default language, so there the name says more.
-    lang = not state.disk_hash and kernel_to_language(kernel_name) or info and info.name or 'python'
+    lang = not state.disk_hash and kernel_to_language(kernel_name) or info and info.name or kernel_language(state)
   end
 
   -- Update kernelspec metadata
@@ -757,12 +784,14 @@ function M.set_kernel_name(state, kernel_name, spec)
   require("ipynb.state").mark_if_unsaved(state)
 
   -- Update language (metadata, treesitter, LSP)
-  set_language(state, lang)
+  if lang then
+    set_language(state, lang)
+  end
 
   -- Refresh visuals to update cell borders with new language
   require('ipynb.visuals').render_all(state)
 
-  vim.notify('Kernel set to: ' .. kernel_name .. ' (language: ' .. lang .. ')', vim.log.levels.INFO)
+  vim.notify('Kernel set to: ' .. kernel_name .. ' (language: ' .. (lang or vim.b[state.facade_buf].ipynb_language) .. ')', vim.log.levels.INFO)
 
   -- It waited for the kernel of a new notebook
   state.choosing_kernel = nil

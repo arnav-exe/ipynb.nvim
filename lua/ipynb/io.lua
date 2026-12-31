@@ -351,8 +351,11 @@ function M.read_ipynb(path, json_str)
     error('its metadata is damaged', 0)
   end
   local kernelspec = nb_meta.kernelspec
-  if type(kernelspec) == 'table' and type(kernelspec.language) == 'string' and kernelspec.language ~= '' then
-    default.language_info.name = kernelspec.language
+  if type(kernelspec) == 'table' and kernelspec.name then
+    -- The default language is that of the default kernel. For another one it would be a guess.
+    local name = kernelspec.language
+    default.kernelspec.language = nil
+    default.language_info = type(name) == 'string' and name ~= '' and { name = name } or nil
   end
 
   -- Start with all original metadata, then ensure required fields have defaults
@@ -363,7 +366,9 @@ function M.read_ipynb(path, json_str)
   styles[metadata] = style
   copy_layout(nb_meta, metadata)
   copy_layout(nb_meta.kernelspec, metadata.kernelspec)
-  copy_layout(nb_meta.language_info, metadata.language_info)
+  if metadata.language_info then
+    copy_layout(nb_meta.language_info, metadata.language_info)
+  end
 
   -- Auto-upgrade to nbformat 4.5 (cell IDs required per JEP 62)
   metadata.nbformat = notebook.nbformat or default.nbformat
@@ -447,8 +452,10 @@ function M.write_ipynb(path, cells, metadata)
   end
 
   -- Ensure required fields have defaults
-  nb_metadata.kernelspec = nb_metadata.kernelspec or default.kernelspec
-  nb_metadata.language_info = nb_metadata.language_info or default.language_info
+  if not nb_metadata.kernelspec then
+    nb_metadata.kernelspec = default.kernelspec
+    nb_metadata.language_info = nb_metadata.language_info or default.language_info
+  end
 
   local notebook = {
     cells = nb_cells,
@@ -641,7 +648,7 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
   state.metadata_unsaved = nil
   state.cell_ids = cell_ids
 
-  local language = (metadata.language_info and metadata.language_info.name or 'python'):lower()
+  local language = require('ipynb.kernel').get_language(state)
   vim.b[state.facade_buf].ipynb_language = language
   if language ~= state.shadow_lang then
     local shadow = require('ipynb.lsp.shadow')
@@ -800,6 +807,7 @@ function M.save_notebook(buf, path)
   cells_mod.place_markers(state)  -- Refresh extmarks after sync
 
   -- Write to file
+  require('ipynb.kernel').fill_language(state)
   local hash = M.write_ipynb(path, state.cells, state.metadata)
   vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
 

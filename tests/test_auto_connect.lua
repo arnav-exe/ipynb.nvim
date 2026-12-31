@@ -172,7 +172,7 @@ run_test('a_failed_start_gives_one_short_message', { 'a.ipynb' }, { reply = NOT_
   assert_starts(1)
   h.assert_eq(#notices(), 1, vim.inspect(notices()))
   local text = notices()[1]
-  assert(text:find('^Kernel not started: ipykernel is not .*… See :NotebookKernelStart$'), text)
+  assert(text:find('^Kernel not started: ipykernel.*… Run :NotebookKernelStart for details$'), text)
 end)
 
 run_test('cells_run_right_after_opening_wait_for_the_kernel', { 'a.ipynb', '+NotebookExecuteAll' }, { waiting = true }, function()

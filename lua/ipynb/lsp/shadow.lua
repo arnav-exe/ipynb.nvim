@@ -64,10 +64,7 @@ end
 ---@return string language (e.g., "python", "julia", "r")
 ---@return string extension (e.g., ".py", ".jl", ".r")
 local function get_language_info(state)
-  local lang = 'python' -- default
-  if state.metadata and state.metadata.language_info and state.metadata.language_info.name then
-    lang = state.metadata.language_info.name:lower() -- filetypes are lowercase
-  end
+  local lang = require('ipynb.kernel').get_language(state)
 
   -- Map language to file extension
   local ext_map = {

@@ -256,45 +256,95 @@ h.run_test('an_error_after_a_successful_start_does_not_stop_the_kernel', functio
   h.assert_true(state.kernel.connected and state.kernel.job_id, 'The kernel should still be there')
 end)
 
-h.run_test('a_start_does_not_change_the_metadata_of_the_file', function()
-  local r = { kernelspec = { name = 'python3', display_name = 'R', language = 'R' }, language_info = { name = 'R', file_extension = '.r' } }
-  for _, case in ipairs({
-    { metadata = r, language = 'R', shown = 'r' },
-    { metadata = r, language = '', shown = 'r' },
-    { metadata = r, language = 'julia', shown = 'julia' },
-    -- Without language_info, a saved notebook gets the language of its kernelspec
-    { metadata = { kernelspec = r.kernelspec }, language = 'R', shown = 'r', saved = 'R' },
-  }) do
-    local path = vim.fn.tempname() .. '.ipynb'
-    local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('simple.ipynb')), '\n'))
-    notebook.metadata = case.metadata
-    vim.fn.writefile({ vim.json.encode(notebook) }, path)
-    h.close_all_notebooks()
-    local state = h.open_notebook_path(path)
-    h.assert_eq(vim.b.ipynb_language, 'r', 'Highlighting before the start')
-    h.assert_eq(vim.bo[state.shadow_buf].filetype, 'r', 'Language server before the start')
+---Open a notebook with this metadata
+local function open_with(metadata)
+  local path = vim.fn.tempname() .. '.ipynb'
+  local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('simple.ipynb')), '\n'))
+  notebook.metadata = metadata
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  h.close_all_notebooks()
+  return h.open_notebook_path(path)
+end
 
-    vim.cmd('NotebookKernelStart ' .. fake_python((STARTED:gsub('"python"', '"' .. case.language .. '"'))))
-    wait_connected(state)
-    vim.wait(100)
-    h.assert_false(vim.bo.modified)
-    h.assert_eq(vim.b.ipynb_language, case.shown, 'Highlighting')
-    h.assert_eq(vim.bo[state.shadow_buf].filetype, case.shown, 'Language server')
+local function start_kernel(state, language)
+  vim.cmd('NotebookKernelStart ' .. fake_python((STARTED:gsub('"python"', '"' .. language .. '"'))))
+  wait_connected(state)
+  vim.wait(100)
+  h.assert_false(vim.bo.modified, 'A start should not modify the notebook')
+end
 
-    vim.cmd('write')
-    local saved = vim.json.decode(table.concat(vim.fn.readfile(path), '\n')).metadata
-    local expected = vim.tbl_extend('keep', case.metadata, { language_info = { name = case.saved } })
-    h.assert_true(vim.deep_equal(saved, expected), case.language .. ': ' .. vim.inspect(saved))
-  end
+local function assert_shown(state, language, msg)
+  h.assert_eq(vim.b.ipynb_language, language, msg .. ': highlighting')
+  h.assert_eq(vim.bo[state.shadow_buf].filetype, language, msg .. ': language server')
+end
+
+local function assert_saved(state, metadata, msg)
+  vim.cmd('write')
+  local saved = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).metadata
+  h.assert_true(vim.deep_equal(saved, metadata), msg .. ': ' .. vim.inspect(saved))
+end
+
+local R_SPEC = { name = 'python3', display_name = 'R', language = 'R' }
+local COLAB_SPEC = { name = 'python3', display_name = 'R' } -- the language is optional
+local R_INFO = { name = 'R', file_extension = '.r' }
+
+for name, case in pairs({
+  ['the same'] = { { kernelspec = R_SPEC, language_info = R_INFO }, starts = 'R', before = 'r', after = 'r' },
+  ['kernel without language'] = { { kernelspec = R_SPEC, language_info = R_INFO }, starts = '', before = 'r', after = 'r' },
+  ['wrong in the file'] = { { kernelspec = R_SPEC, language_info = { name = 'python' } }, starts = 'R', before = 'python', after = 'r' },
+  ['not in the kernelspec'] = { { kernelspec = COLAB_SPEC, language_info = R_INFO }, starts = 'R', before = 'r', after = 'r' },
+  -- Saving adds a language_info, but only with a language that is known
+  ['only in the kernelspec'] = { { kernelspec = R_SPEC }, starts = 'R', before = 'r', after = 'r', adds = { name = 'R' }, at_once = true },
+  ['not in the file'] = { { kernelspec = COLAB_SPEC }, starts = 'R', before = 'python', after = 'r', adds = { name = 'R' } },
+  ['nowhere'] = { { kernelspec = COLAB_SPEC }, starts = '', before = 'python', after = 'python' },
+}) do
+  h.run_test('a_start_shows_the_language_and_keeps_the_metadata: ' .. name, function()
+    local metadata = case[1]
+    local with_language = vim.tbl_extend('keep', metadata, { language_info = case.adds })
+    local state = open_with(metadata)
+    assert_shown(state, case.before, 'opened')
+    assert_saved(state, case.at_once and with_language or metadata, 'saved before the start')
+    vim.cmd('edit!')
+    assert_shown(state, case.before, 'reloaded before the start')
+
+    start_kernel(state, case.starts)
+    assert_shown(state, case.after, 'started')
+    vim.cmd('edit!')
+    assert_shown(state, case.after, 'reloaded')
+    assert_saved(state, with_language, 'saved')
+    vim.cmd('edit!')
+    assert_shown(state, case.after, 'saved and reloaded')
+  end)
+end
+
+h.run_test('a_language_that_is_not_known_is_not_saved_by_set_kernel', function()
+  local state = open_with({ kernelspec = COLAB_SPEC })
+  require('ipynb.kernel').set_kernel_name(state, 'other', nil) -- not installed
+  assert_saved(state, { kernelspec = { name = 'other', display_name = 'other' } }, 'saved')
 end)
 
-h.run_test('python_path_in_the_config_can_start_with_a_tilde', function()
+h.run_test('python_path_in_the_config_expands_home_and_variables_and_nothing_else', function()
   local config = require('ipynb.config')
-  local before = config.config
-  config.setup({ kernel = { python_path = '~/venv/bin/python' } })
-  local python = require('ipynb.kernel').get_python_info('x.ipynb')
-  config.config = before
-  h.assert_eq(python, vim.env.HOME .. '/venv/bin/python')
+  local before, wildignore, home = config.config, vim.o.wildignore, vim.env.HOME
+  vim.o.wildignore = '*/venv/*,*python*'
+  vim.env.IPYNB_TEST_VENV = '/my venvs'
+  local got = {}
+  local cases = {
+    ['~/venv/bin/python'] = home .. '/venv/bin/python',
+    ['$HOME/venv/bin/python'] = home .. '/venv/bin/python',
+    ['${IPYNB_TEST_VENV}/a/bin/python'] = '/my venvs/a/bin/python',
+    ['/opt/venv/bin/python'] = '/opt/venv/bin/python',
+    ['~/my [new] venv*/{a,b}/python'] = home .. '/my [new] venv*/{a,b}/python',
+    ['/data/$IPYNB_TEST_UNSET/~/%/python'] = '/data/$IPYNB_TEST_UNSET/~/%/python',
+    ['./python'] = './python',
+    python3 = 'python3',
+  }
+  for path in pairs(cases) do
+    config.setup({ kernel = { python_path = path } })
+    got[path] = require('ipynb.kernel').get_python_info('x.ipynb')
+  end
+  config.config, vim.o.wildignore, vim.env.IPYNB_TEST_VENV = before, wildignore, nil
+  h.assert_true(vim.deep_equal(got, cases), vim.inspect(got))
 end)
 
 -- What the cell borders show, e.g. "╰──[▶ \\kx]──[▶↓ \\kX]──"
