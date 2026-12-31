@@ -258,6 +258,8 @@ function M.remove(buf)
     require('ipynb.lsp.util').detach_clients(buf)
     require('ipynb.lsp.shadow').remove(state)
     M.notebooks[buf] = nil
+    -- The plugin sets these itself, so Neovim does not remove them with the client
+    vim.diagnostic.reset(require('ipynb.lsp.diagnostics').diag_ns, buf)
   end
 end
 
