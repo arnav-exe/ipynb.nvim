@@ -718,7 +718,7 @@ Saving automatically ~
     modes, also without `++nested`.
 
     A notebook of more than 200 KB is not saved after each key, but half
-    a second after you stop typing.
+    a second after you stop typing, and without a message.
 
     If a notebook cannot be saved, for example because another program has
     changed the file, it stays modified, and a message says why once.

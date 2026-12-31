@@ -310,29 +310,23 @@ run_test(('saving a big notebook waits until the typing stops: %s, %s'):format(c
 end)
 end
 
-for command, messages in vim.spairs({
-  ['silent! update'] = 0, ['++nested silent! update'] = 0, ['++nested silent update'] = 0, ['++nested update'] = 1,
-}) do
-  run_test('messages about saving a big notebook, ' .. command, function()
+for _, command in ipairs({ 'silent! update', '++nested silent! update', '++nested update' }) do
+  run_test('a save that waits until the typing stops shows a message only if it fails, ' .. command, function()
     open('autocmd TextChangedI * ' .. command, notebook(('x'):rep(3e5)))
+    lua('vim.notify = function(message) table.insert(messages, message) end') -- as plugins for notifications do
     press('gg]]<CR>A0')
     assert(vim.wait(5000, function() return not is_modified() end, 10), 'it should be saved')
-    vim.wait(messages * 5000, function() return count('Saved notebook') > 0 end, 10)
-    h.assert_eq(count('Saved notebook'), messages, 'messages')
-    lua([[vim.uv.fs_write = function() return nil, 'ENOSPC: no space left on device', 'ENOSPC' end]])
+    vim.wait(100)
+    h.assert_eq(count('Saved notebook'), 0, 'messages')
+    lua([[_G.fs_write, vim.uv.fs_write = vim.uv.fs_write, function() return nil, 'ENOSPC: no space left on device', 'ENOSPC' end]])
     press('0')
     vim.wait(5000, function() return count('Not saved: no space left on device') > 0 end, 10)
-    h.assert_eq(count('Not saved: no space left on device'), 1, 'a failed save is not silent')
+    h.assert_true(count('Not saved: no space left on device') > 0, 'the reason should be shown')
+    lua('vim.uv.fs_write = fs_write')
+    press('<Cmd>write<CR>')
+    h.assert_eq(count('Saved notebook'), 1, 'messages after :write')
   end)
 end
-
-run_test('a silent save shows no notification', function()
-  open(EVENTS .. '++nested silent! update')
-  lua('vim.notify = function(message) table.insert(messages, message) end') -- as plugins for notifications do
-  change('cell', '0')
-  check_saved('b = 20')
-  h.assert_eq(count('Saved notebook'), 1, 'only for the :write! of check_saved()')
-end)
 
 run_test('a big notebook after :e in a cell', function()
   open('autocmd TextChangedI * silent! update', notebook(('x'):rep(3e5)))

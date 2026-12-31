@@ -422,12 +422,12 @@ local function add_output()
   settle()
 end
 
----Check what the file has, how often it was written (`:silent` does not say it), and that nothing is left to save
+---Check what the file has, how often it was written, and that nothing is left to save
 local function assert_saved(key, expected, msg)
   local saved = vim.json.decode(table.concat(vim.fn.readfile(dir .. '/one.ipynb'), '\n')).cells[1][key]
   if key == 'outputs' then saved = #saved elseif type(saved) == 'table' then saved = table.concat(saved) end
   h.assert_eq(saved, expected, msg)
-  h.assert_eq(#lua([[return vim.tbl_filter(function(text) return text:find('Saved') ~= nil end, notices)]]), msg:find(':silent', 1, true) and 0 or 1, msg)
+  h.assert_eq(#lua([[return vim.tbl_filter(function(text) return text:find('Saved') ~= nil end, notices)]]), 1, msg)
   h.assert_false(lua('return vim.bo[state.facade_buf].modified'), msg .. ': the notebook is still marked as changed')
   no_error(msg)
 end
