@@ -291,6 +291,23 @@ for _, location in ipairs({ 'temp', 'workspace' }) do
   end)
 end
 
+h.run_test('closing_an_unlisted_notebook_with_all_buffers_starts_nothing', function()
+  for _, unlist in ipairs({ 'bdelete | buffer %d', 'set nobuflisted' }) do
+    for _, command in ipairs({ '%bdelete', '%bdelete!', '%bwipeout!' }) do
+      local state = open('unlisted')
+      vim.cmd(unlist:format(state.facade_buf))
+      vim.wait(50)
+      wait_for_server(require('ipynb.state').get())
+      local attached = 0
+      local autocmd = vim.api.nvim_create_autocmd('LspAttach', { callback = function() attached = attached + 1 end })
+      vim.cmd(command)
+      assert_hidden_buffers({}, ('after :%s, :%s'):format(unlist, command))
+      vim.api.nvim_del_autocmd(autocmd)
+      h.assert_eq(attached, 0, 'Buffers given to the server while the notebook was closed')
+    end
+  end
+end)
+
 -- Plugins such as snacks.nvim ask for highlights a moment after the last cursor move, for the buffer
 -- that the cursor was in then.
 local function assert_silent(cell_buf)

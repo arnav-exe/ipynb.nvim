@@ -198,11 +198,11 @@ function M.create_shadow(state)
   state.shadow_path = vim.api.nvim_buf_get_name(shadow_buf)
 
   -- `:%bdelete` also covers this buffer, and the notebook can stay open, for example because of unsaved changes.
-  -- Closing the notebook clears shadow_buf first.
+  -- Closing the notebook clears shadow_buf first, or, if it is not in the buffer list, only its variables (see facade.create).
   vim.api.nvim_create_autocmd('BufUnload', {
     buffer = shadow_buf,
     callback = vim.schedule_wrap(function()
-      if state.shadow_buf ~= shadow_buf then return end
+      if state.shadow_buf ~= shadow_buf or not vim.b[state.facade_buf].ipynb_language then return end
       M.remove(state)
       M.create_shadow(state)
     end),
