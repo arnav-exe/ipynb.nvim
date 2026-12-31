@@ -492,18 +492,16 @@ local function get_or_create_edit_buf(cell, lines)
         -- :saveas (or :file) gave the new name to this buffer, but it belongs to the notebook.
         -- Neovim has checked for an existing file after :saveas, but not after :file.
         if not cmd.bang and not vim.o.writeany and vim.fn.filereadable(name) == 1 then
-          error('E13: File exists (add ! to override)')
+          require('ipynb.io').show_error('E13: File exists (add ! to override)')
+          return
         end
         vim.api.nvim_buf_set_name(args.buf, vim.b[args.buf].ipynb_edit_name)
         cmd = { cmd = 'saveas', bang = true, args = { vim.fn.fnameescape(name) } }
       end
-      local ok, err
-      vim.api.nvim_buf_call(current_state.facade_buf, function() ok, err = pcall(vim.cmd, cmd) end)
-      -- Without the traces of the nested calls the message still fits on the screen
-      if not ok then error(err:gsub('\nstack traceback.*', ''), 0) end
+      require('ipynb.io').run_write(current_state.facade_buf, cmd)
 
-      -- Clear modified flag on the edit buffer too
-      if not to_other_file then vim.bo[args.buf].modified = false end
+      -- If the notebook was saved, clear the modified flag of the edit buffer too
+      if not to_other_file then vim.bo[args.buf].modified = vim.bo[current_state.facade_buf].modified end
     end,
   })
 

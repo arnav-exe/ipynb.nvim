@@ -665,6 +665,19 @@ end
 local function show_error(message)
   vim.api.nvim_echo({ { message } }, true, { err = true })
 end
+M.show_error = show_error
+
+---Run a write command in a buffer. If it fails, show only the reason, without stack traces and the names of
+---nested commands.
+---@param buf number
+---@param cmd table see nvim_cmd()
+function M.run_write(buf, cmd)
+  local ok, err
+  vim.api.nvim_buf_call(buf, function() ok, err = pcall(vim.cmd, cmd) end)
+  if not ok then
+    show_error((err:gsub('\nstack traceback.*', ''):gsub('^.*Vim%b():', ''):gsub('^Vim:', '')))
+  end
+end
 
 ---Read a notebook file, or create an empty notebook if there is none. Raises an error
 ---like M.read_ipynb().
