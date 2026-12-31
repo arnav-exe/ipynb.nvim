@@ -1214,17 +1214,25 @@ function M.setup_edit_keymaps(state)
     end
   end, vim.tbl_extend('force', opts, { desc = 'Execute cell (stay in edit)' }))
 
+  -- Keys that also close the cell end Insert mode first. Neovim then removes the automatic indentation of an empty
+  -- line, as for <Esc>. With :stopinsert that would come too late, and happen in the notebook.
+  local function set_closing_keymap(key, callback, desc)
+    set_keymap('n', key, callback, vim.tbl_extend('force', opts, { desc = desc }))
+    if execute_modes(key) ~= 'n' then
+      vim.keymap.set({ 'i', 's' }, key, function()
+        -- Both go in front of the keys that are already waiting, the second one first
+        vim.api.nvim_feedkeys(vim.keycode(key), 'mi', false)
+        vim.api.nvim_feedkeys(vim.keycode('<C-\\><C-n>'), 'ni', false)
+      end, vim.tbl_extend('force', opts, { desc = desc }))
+    end
+  end
+
   -- Execute cell and move to next (close float)
   local function execute_and_next()
     local edit = state.edit_state
     if not edit then return end
     local cell_idx = edit.cell_idx
     local cell = state.cells[cell_idx]
-
-    -- Exit insert mode if needed
-    if vim.fn.mode() == 'i' then
-      vim.cmd('stopinsert')
-    end
 
     -- Execute if code cell
     if cell and cell.type == 'code' then
@@ -1238,15 +1246,14 @@ function M.setup_edit_keymaps(state)
     end
   end
 
-  set_keymap(execute_modes(km.execute_and_next), km.execute_and_next, execute_and_next,
-    vim.tbl_extend('force', opts, { desc = 'Execute cell, move next' }))
+  set_closing_keymap(km.execute_and_next, execute_and_next, 'Execute cell, move next')
 
   -- Execute cell and edit a new one below it
-  set_keymap(execute_modes(km.execute_and_insert), km.execute_and_insert, function()
+  set_closing_keymap(km.execute_and_insert, function()
     if state.edit_state then
       require('ipynb.keymaps').execute_and_insert(state)
     end
-  end, vim.tbl_extend('force', opts, { desc = 'Execute + insert below' }))
+  end, 'Execute + insert below')
 
   -- Execute all below (only if configured)
   if km.execute_all_below and km.execute_all_below ~= '' then

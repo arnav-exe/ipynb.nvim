@@ -204,6 +204,31 @@ run_test('count_before_a_key_that_opens_a_cell', function()
   no_error()
 end)
 
+-- Keys that run a cell and close it while text is being typed (issue #130)
+
+for keys, expected in pairs({
+  ['<S-CR>'] = { 'a\nif a:\n', '    \nb' },
+  ['<M-CR>'] = { 'a\nif a:\n', '', '    \nb' },
+}) do
+  run_test('key_that_closes_a_cell_removes_automatic_indentation ' .. keys, function()
+    start({ 'a', '    \nb' })
+    press('ggjoif a:<CR>')
+    h.assert_eq(lua('return vim.api.nvim_get_current_line()'), '    ')
+    press(keys)
+    assert_same(cells(), expected)
+    h.assert_eq(where().mode, 'n')
+    no_error()
+
+    -- What is typed next goes where it belongs
+    press('<Esc>gg<CR>')
+    press('A # x' .. keys .. 'Ay<Esc>')
+    local text = cells()
+    h.assert_eq(text[1], 'a # x\nif a:\n')
+    h.assert_eq(text[2]:gsub('%s', '') .. text[#text]:gsub('%s', ''), keys == '<S-CR>' and 'ybyb' or 'yb')
+    no_error()
+  end)
+end
+
 -- Keys that follow at once (issue #66)
 
 for keys, expected in pairs({
