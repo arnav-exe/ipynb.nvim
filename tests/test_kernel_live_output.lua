@@ -57,7 +57,7 @@ local function wait_idle(state)
   assert(vim.wait(20000, function()
     return next(state.kernel.pending_cells) == nil and state.kernel.execution_state == 'idle'
   end, 10), 'The cells should end')
-  vim.wait(20) -- the last output is added a moment later
+  h.wait_until_settled() -- the last output is added and drawn a moment later
 end
 
 h.run_test('cells_show_the_last_state_of_a_live_output', function()
@@ -96,7 +96,6 @@ h.run_test('live_output_follows_its_cell', function()
   wait_idle(state)
   wait_held(state, "end | 'end' | C")
   local ns = vim.api.nvim_create_namespace('notebook_outputs')
-  vim.wait(200)
   for i, cell in ipairs(state.cells) do
     local _, last = require('ipynb.cells').get_cell_range(state, i)
     h.assert_eq(vim.api.nvim_buf_get_extmark_by_id(state.facade_buf, ns, cell.output_extmark, {})[1], last)
