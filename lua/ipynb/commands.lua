@@ -72,7 +72,6 @@ end
 ---@param buf number|nil Buffer of a cell being edited (default: the notebook)
 function M.setup_buffer(state, buf)
   buf = buf or state.facade_buf
-  local facade = require('ipynb.facade')
   local keymaps = require('ipynb.keymaps')
   local kernel = require('ipynb.kernel')
   local cells = require('ipynb.cells')
@@ -109,7 +108,7 @@ function M.setup_buffer(state, buf)
     keymaps.add_cell_above(state)
   end, { desc = 'Insert cell above current' })
 
-  -- Cell deletion (uses facade.delete_cell directly)
+  -- Cell deletion
   create_command('NotebookDeleteCell', function()
     if #state.cells <= 1 then
       vim.notify('Cannot delete the only cell', vim.log.levels.WARN)
@@ -118,7 +117,7 @@ function M.setup_buffer(state, buf)
     keymaps.leave_cell(state)
     local cell_idx = cells.get_current_cell(state)
     if cell_idx then
-      facade.delete_cell(state, cell_idx)
+      keymaps.delete_cell(state, cell_idx)
     end
   end, { desc = 'Delete current cell' })
 

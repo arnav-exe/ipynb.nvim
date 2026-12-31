@@ -613,7 +613,7 @@ end
 
 ---Open edit float for current cell
 ---@param state NotebookState
----@param mode string|nil "append" to position cursor at end
+---@param mode "i"|"I"|"a"|"A"|"o"|"O"|nil Key to press in the cell (default: stay in Normal mode)
 function M.open(state, mode)
   local cells_mod = require('ipynb.cells')
   local config = require('ipynb.config').get()
@@ -661,7 +661,15 @@ function M.open(state, mode)
     vim.api.nvim_win_set_cursor(parent_win, { nearest + 1, 0 })
     geometry = edit_geometry(parent_win, content_start, content_end, config.float.show_line_numbers)
   end
-  if not geometry then return end
+  if not geometry then
+    -- Output drawn above the cursor can push its line out of the window, and Neovim does not always scroll along.
+    vim.cmd('normal! zz')
+    geometry = edit_geometry(parent_win, content_start, content_end, config.float.show_line_numbers)
+  end
+  if not geometry then
+    vim.notify('The window is too small to open the cell', vim.log.levels.WARN)
+    return
+  end
   vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, geometry)
   vim.wo[win].scrolloff = 0
@@ -726,36 +734,16 @@ function M.open(state, mode)
   -- Position cursor and enter appropriate mode
   vim.api.nvim_win_set_cursor(state.edit_state.win, { relative_line, target_col })
 
-  if mode == 'i' then
-    -- insert at cursor
-    vim.cmd('startinsert')
-  elseif mode == 'a' then
-    -- append after cursor
-    vim.cmd('normal! l')
-    vim.cmd('startinsert')
-  elseif mode == 'A' then
-    -- append at end of line
-    vim.cmd('startinsert!')
-  elseif mode == 'I' then
-    -- insert at beginning of line (first non-blank)
-    vim.cmd('normal! ^')
-    vim.cmd('startinsert')
-  elseif mode == 'o' then
-    -- open line below (but if cursor was on top border, open above to insert at top)
-    if was_before_content then
-      vim.cmd('normal! O')
-    else
-      vim.cmd('normal! o')
-    end
-    vim.cmd('startinsert')
-  elseif mode == 'O' then
-    -- open line above (but if cursor was on bottom border, open below to insert at bottom)
-    if was_after_content then
-      vim.cmd('normal! o')
-    else
-      vim.cmd('normal! O')
-    end
-    vim.cmd('startinsert')
+  -- On a border, 'o' and 'O' must stay inside the cell
+  if mode == 'o' and was_before_content then
+    mode = 'O'
+  elseif mode == 'O' and was_after_content then
+    mode = 'o'
+  end
+  -- Press the real key, before the keys that are already waiting. `normal!` would end Insert mode, and with it
+  -- the undo step and the automatic indentation of the new line.
+  if mode then
+    vim.api.nvim_feedkeys(mode, 'ni', false)
   end
   -- mode == nil: stay in normal mode at cursor position
 end
@@ -839,6 +827,24 @@ function M.setup_sync(state, buf)
     callback = function(ev)
       if state.edit_state and state.edit_state.buf == buf then
         M.sync_edit(state, ev.event == 'TextChangedI')
+      end
+    end,
+  })
+  -- `:x` and `:up` only write a modified buffer. Here that is the cell's, but new outputs and changes in other cells mark
+  -- only the notebook's. Mark the cell's as well, but just for this command: `:bd` refuses a modified buffer.
+  vim.api.nvim_create_autocmd('CmdlineLeave', {
+    group = group,
+    buffer = buf,
+    callback = function()
+      if vim.v.event.cmdtype ~= ':' or vim.v.event.abort then return end
+      local ok, parsed = pcall(vim.api.nvim_parse_cmd, vim.fn.getcmdline(), {})
+      if not ok or not vim.list_contains({ 'xit', 'exit', 'update' }, parsed.cmd) then return end
+      if state.edit_state and state.edit_state.buf == buf and not vim.bo[buf].modified
+          and vim.api.nvim_buf_is_valid(state.facade_buf) and vim.bo[state.facade_buf].modified then
+        vim.bo[buf].modified = true
+        vim.schedule(function()
+          if vim.api.nvim_buf_is_valid(buf) then vim.bo[buf].modified = false end
+        end)
       end
     end,
   })
@@ -991,11 +997,17 @@ function M.setup_edit_keymaps(state)
   local opts = { buffer = buf, silent = true }
   local config = require('ipynb.config').get()
   local km = config.keymaps
+  local set_keymap = require('ipynb.keymaps').set_keymap_if_configured
 
   -- Exit edit mode (Esc only, q reserved for macros)
   vim.keymap.set('n', '<Esc>', function()
     M.close(state)
   end, vim.tbl_extend('force', opts, { desc = 'Close edit float' }))
+
+  -- Neovim's own ZZ skips the command line, where M.setup_sync waits for `:x`
+  if vim.fn.maparg('ZZ', 'n') == '' then
+    vim.keymap.set('n', 'ZZ', ':<C-u>x<CR>', vim.tbl_extend('force', opts, { desc = 'Save and close edit float' }))
+  end
 
   -- Navigate to adjacent cells
   vim.keymap.set('n', '<C-j>', function()
@@ -1019,12 +1031,12 @@ function M.setup_edit_keymaps(state)
   -- a <leader> key, every space would wait for the rest of the mapping. The same goes for
   -- Select mode, where an unmapped key would replace the selected field of a snippet.
   local function execute_modes(key)
-    key = key:lower()
+    key = (key or ''):lower()
     return (key:match('^<%w%-') or key:match('^<f%d')) and { 'n', 'i', 's' } or 'n'
   end
 
   -- Execute cell and stay in edit mode
-  vim.keymap.set(execute_modes(km.execute_cell), km.execute_cell, function()
+  set_keymap(execute_modes(km.execute_cell), km.execute_cell, function()
     local edit = state.edit_state
     if not edit then return end
     local cell = state.cells[edit.cell_idx]
@@ -1057,11 +1069,11 @@ function M.setup_edit_keymaps(state)
     end
   end
 
-  vim.keymap.set(execute_modes(km.execute_and_next), km.execute_and_next, execute_and_next,
+  set_keymap(execute_modes(km.execute_and_next), km.execute_and_next, execute_and_next,
     vim.tbl_extend('force', opts, { desc = 'Execute cell, move next' }))
 
   -- Execute cell and edit a new one below it
-  vim.keymap.set(execute_modes(km.execute_and_insert), km.execute_and_insert, function()
+  set_keymap(execute_modes(km.execute_and_insert), km.execute_and_insert, function()
     if state.edit_state then
       require('ipynb.keymaps').execute_and_insert(state)
     end
@@ -1077,11 +1089,11 @@ function M.setup_edit_keymaps(state)
   end
 
   -- Fallback for terminals without <S-CR> support
-  vim.keymap.set('n', km.menu_execute_and_next, execute_and_next,
+  set_keymap('n', km.menu_execute_and_next, execute_and_next,
     vim.tbl_extend('force', opts, { desc = 'Execute cell, move next' }))
 
   -- Execute cell (stay in edit) - menu key version
-  vim.keymap.set('n', km.menu_execute_cell, function()
+  set_keymap('n', km.menu_execute_cell, function()
     local edit = state.edit_state
     if not edit then return end
     local cell = state.cells[edit.cell_idx]
@@ -1091,31 +1103,31 @@ function M.setup_edit_keymaps(state)
   end, vim.tbl_extend('force', opts, { desc = 'Execute cell' }))
 
   -- Cell operations (close edit, perform action)
-  vim.keymap.set('n', km.add_cell_above, function()
+  set_keymap('n', km.add_cell_above, function()
     M.close(state)
     require('ipynb.keymaps').add_cell_above(state)
   end, vim.tbl_extend('force', opts, { desc = 'Cell add above' }))
 
-  vim.keymap.set('n', km.add_cell_below, function()
+  set_keymap('n', km.add_cell_below, function()
     M.close(state)
     require('ipynb.keymaps').add_cell_below(state)
   end, vim.tbl_extend('force', opts, { desc = 'Cell add below' }))
 
-  vim.keymap.set('n', km.make_markdown, function()
+  set_keymap('n', km.make_markdown, function()
     local edit = state.edit_state
     if edit then
       require('ipynb.facade').set_cell_type(state, edit.cell_idx, 'markdown')
     end
   end, vim.tbl_extend('force', opts, { desc = 'Cell type: markdown' }))
 
-  vim.keymap.set('n', km.make_code, function()
+  set_keymap('n', km.make_code, function()
     local edit = state.edit_state
     if edit then
       require('ipynb.facade').set_cell_type(state, edit.cell_idx, 'code')
     end
   end, vim.tbl_extend('force', opts, { desc = 'Cell type: code' }))
 
-  vim.keymap.set('n', km.make_raw, function()
+  set_keymap('n', km.make_raw, function()
     local edit = state.edit_state
     if edit then
       require('ipynb.facade').set_cell_type(state, edit.cell_idx, 'raw')
@@ -1123,63 +1135,63 @@ function M.setup_edit_keymaps(state)
   end, vim.tbl_extend('force', opts, { desc = 'Cell type: raw' }))
 
   -- Output operations
-  vim.keymap.set('n', km.open_output, function()
+  set_keymap('n', km.open_output, function()
     require('ipynb.output').open_output_float(state)
   end, vim.tbl_extend('force', opts, { desc = 'Output open' }))
 
-  vim.keymap.set('n', km.clear_output, function()
+  set_keymap('n', km.clear_output, function()
     local edit = state.edit_state
     if edit then
       require('ipynb.output').clear_outputs(state, edit.cell_idx)
     end
   end, vim.tbl_extend('force', opts, { desc = 'Output clear' }))
 
-  vim.keymap.set('n', km.clear_all_outputs, function()
+  set_keymap('n', km.clear_all_outputs, function()
     require('ipynb.keymaps').clear_all_outputs(state)
   end, vim.tbl_extend('force', opts, { desc = 'Output clear all' }))
 
   -- Kernel operations
   -- Not in Insert mode, where <C-c> only leaves it: that must never stop a running cell
-  vim.keymap.set('n', km.interrupt_kernel, function()
+  set_keymap('n', km.interrupt_kernel, function()
     require('ipynb.kernel').interrupt(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel interrupt' }))
 
-  vim.keymap.set('n', km.kernel_interrupt, function()
+  set_keymap('n', km.kernel_interrupt, function()
     require('ipynb.kernel').interrupt(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel interrupt' }))
 
-  vim.keymap.set('n', km.kernel_restart, function()
+  set_keymap('n', km.kernel_restart, function()
     require('ipynb.kernel').restart(state, true)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel restart' }))
 
-  vim.keymap.set('n', km.kernel_start, function()
+  set_keymap('n', km.kernel_start, function()
     require('ipynb.kernel').connect(state, {})
   end, vim.tbl_extend('force', opts, { desc = 'Kernel start' }))
 
-  vim.keymap.set('n', km.kernel_shutdown, function()
+  set_keymap('n', km.kernel_shutdown, function()
     require('ipynb.kernel').shutdown(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel shutdown' }))
 
-  vim.keymap.set('n', km.kernel_info, function()
+  set_keymap('n', km.kernel_info, function()
     require('ipynb.keymaps').kernel_info(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel info' }))
 
   -- Jump to cell (closes edit, opens picker)
-  vim.keymap.set('n', km.jump_to_cell, function()
+  set_keymap('n', km.jump_to_cell, function()
     M.close(state)
     require('ipynb.picker').jump_to_cell()
   end, vim.tbl_extend('force', opts, { desc = 'Jump to cell' }))
 
   -- Inspector (also available in edit mode)
-  vim.keymap.set('n', km.variable_inspect, function()
+  set_keymap('n', km.variable_inspect, function()
     require('ipynb.inspector').show_variable_at_cursor(state)
   end, vim.tbl_extend('force', opts, { desc = 'Inspect variable' }))
 
-  vim.keymap.set('n', km.cell_variables, function()
+  set_keymap('n', km.cell_variables, function()
     require('ipynb.inspector').show_cell_variables(state)
   end, vim.tbl_extend('force', opts, { desc = 'Inspect cell' }))
 
-  vim.keymap.set('n', km.toggle_auto_hover, function()
+  set_keymap('n', km.toggle_auto_hover, function()
     require('ipynb.inspector').toggle_auto_hover()
   end, vim.tbl_extend('force', opts, { desc = 'Inspect auto-hover toggle' }))
 
@@ -1353,6 +1365,13 @@ function M.close(state)
   local facade_valid = state.facade_buf and vim.api.nvim_buf_is_valid(state.facade_buf)
   local return_to_parent = vim.api.nvim_get_current_win() == edit.win
 
+  -- The notebook ends Insert mode too (see facade.lua), but later. Neovim would add keys that arrive before that to the
+  -- line under the cursor, although the notebook is not modifiable.
+  if (return_to_parent or vim.api.nvim_get_current_buf() == state.facade_buf)
+      and vim.api.nvim_get_mode().mode:find('[iR]') then
+    vim.cmd.stopinsert()
+  end
+
   if facade_valid and vim.api.nvim_buf_is_valid(edit.buf) then
     sync_pending_edit(state, edit)
     vim.bo[edit.buf].modified = false
@@ -1400,9 +1419,7 @@ local function edit_adjacent_cell(state, direction, count)
   if target_idx ~= cell_idx then
     M.close(state)
     require('ipynb.cells').jump_to(state, target_idx)
-    vim.schedule(function()
-      M.open(state)
-    end)
+    M.open(state)
   end
 end
 

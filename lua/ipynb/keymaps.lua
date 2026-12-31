@@ -58,7 +58,7 @@ local function register_which_key(buf)
   local km = config.keymaps
 
   -- Register with consistent naming (Category + action) for easy scanning
-  wk.add({
+  local specs = {
     buffer = buf, -- inherited by every spec below
     { "<leader>k", group = "notebook", icon = "󰠮" },
     -- Cell operations
@@ -98,15 +98,22 @@ local function register_which_key(buf)
     { km.fold_toggle, desc = "Fold toggle cell", icon = "󰡍" },
     -- Picker
     { km.jump_to_cell, desc = "Jump to cell", icon = "󰆿" },
-  })
+  }
+  -- which-key reports an entry without a key as an error
+  for i = #specs, 1, -1 do
+    if not specs[i][1] or specs[i][1] == '' then
+      table.remove(specs, i)
+    end
+  end
+  wk.add(specs)
 end
 
----Helper to set a keymap only if the key is configured (non-nil, non-empty)
+---Helper to set a keymap only if the key is configured (not nil, false or empty)
 ---@param mode string|string[]
----@param key string|nil
+---@param key string|false|nil
 ---@param callback function
 ---@param opts table
-local function set_keymap_if_configured(mode, key, callback, opts)
+function M.set_keymap_if_configured(mode, key, callback, opts)
   if key and key ~= '' then
     vim.keymap.set(mode, key, callback, opts)
   end
@@ -126,11 +133,11 @@ function M.setup_facade_keymaps(state)
   local interrupt_kernel_cb = function() M.interrupt_kernel(state) end
 
   -- Cell navigation
-  vim.keymap.set('n', km.next_cell, function()
+  M.set_keymap_if_configured('n', km.next_cell, function()
     require('ipynb.cells').goto_next_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Next cell' }))
 
-  vim.keymap.set('n', km.prev_cell, function()
+  M.set_keymap_if_configured('n', km.prev_cell, function()
     require('ipynb.cells').goto_prev_cell(state, vim.v.count1)
   end, vim.tbl_extend('force', opts, { desc = 'Previous cell' }))
 
@@ -164,102 +171,102 @@ function M.setup_facade_keymaps(state)
   end, vim.tbl_extend('force', opts, { desc = 'Edit cell (open line above)' }))
 
   -- Cell cut/paste
-  vim.keymap.set('n', km.cut_cell, function()
+  M.set_keymap_if_configured('n', km.cut_cell, function()
     M.cut_cell(state)
   end, vim.tbl_extend('force', opts, { desc = 'Cell cut' }))
 
-  vim.keymap.set('n', km.paste_cell_below, function()
+  M.set_keymap_if_configured('n', km.paste_cell_below, function()
     M.paste_cell(state, 'below')
   end, vim.tbl_extend('force', opts, { desc = 'Cell paste below' }))
 
-  vim.keymap.set('n', km.paste_cell_above, function()
+  M.set_keymap_if_configured('n', km.paste_cell_above, function()
     M.paste_cell(state, 'above')
   end, vim.tbl_extend('force', opts, { desc = 'Cell paste above' }))
 
   -- Cell movement
-  vim.keymap.set('n', km.move_cell_down, function()
+  M.set_keymap_if_configured('n', km.move_cell_down, function()
     M.move_cell(state, 1)
   end, vim.tbl_extend('force', opts, { desc = 'Cell move down' }))
 
-  vim.keymap.set('n', km.move_cell_up, function()
+  M.set_keymap_if_configured('n', km.move_cell_up, function()
     M.move_cell(state, -1)
   end, vim.tbl_extend('force', opts, { desc = 'Cell move up' }))
 
   -- Execution (direct keys) - use shared callbacks
-  vim.keymap.set('n', km.execute_cell, execute_cell_cb,
+  M.set_keymap_if_configured('n', km.execute_cell, execute_cell_cb,
     vim.tbl_extend('force', opts, { desc = 'Execute cell' }))
 
-  vim.keymap.set('n', km.execute_and_next, execute_and_next_cb,
+  M.set_keymap_if_configured('n', km.execute_and_next, execute_and_next_cb,
     vim.tbl_extend('force', opts, { desc = 'Execute + next' }))
 
-  vim.keymap.set('n', km.execute_and_insert, function()
+  M.set_keymap_if_configured('n', km.execute_and_insert, function()
     M.execute_and_insert(state)
   end, vim.tbl_extend('force', opts, { desc = 'Execute + insert below' }))
 
-  vim.keymap.set('n', km.interrupt_kernel, interrupt_kernel_cb,
+  M.set_keymap_if_configured('n', km.interrupt_kernel, interrupt_kernel_cb,
     vim.tbl_extend('force', opts, { desc = 'Kernel interrupt' }))
 
   -- <leader>k menu - notebook operations
-  vim.keymap.set('n', km.add_cell_above, function()
+  M.set_keymap_if_configured('n', km.add_cell_above, function()
     M.add_cell_above(state)
   end, vim.tbl_extend('force', opts, { desc = 'Cell add above' }))
 
-  vim.keymap.set('n', km.add_cell_below, function()
+  M.set_keymap_if_configured('n', km.add_cell_below, function()
     M.add_cell_below(state)
   end, vim.tbl_extend('force', opts, { desc = 'Cell add below' }))
 
-  vim.keymap.set('n', km.make_markdown, function()
+  M.set_keymap_if_configured('n', km.make_markdown, function()
     M.set_cell_type(state, 'markdown')
   end, vim.tbl_extend('force', opts, { desc = 'Cell type: markdown' }))
 
-  vim.keymap.set('n', km.make_code, function()
+  M.set_keymap_if_configured('n', km.make_code, function()
     M.set_cell_type(state, 'code')
   end, vim.tbl_extend('force', opts, { desc = 'Cell type: code' }))
 
-  vim.keymap.set('n', km.make_raw, function()
+  M.set_keymap_if_configured('n', km.make_raw, function()
     M.set_cell_type(state, 'raw')
   end, vim.tbl_extend('force', opts, { desc = 'Cell type: raw' }))
 
-  vim.keymap.set('n', km.open_output, function()
+  M.set_keymap_if_configured('n', km.open_output, function()
     require('ipynb.output').open_output_float(state)
   end, vim.tbl_extend('force', opts, { desc = 'Output open' }))
 
-  vim.keymap.set('n', km.clear_output, function()
+  M.set_keymap_if_configured('n', km.clear_output, function()
     M.clear_output(state)
   end, vim.tbl_extend('force', opts, { desc = 'Output clear' }))
 
-  vim.keymap.set('n', km.clear_all_outputs, function()
+  M.set_keymap_if_configured('n', km.clear_all_outputs, function()
     M.clear_all_outputs(state)
   end, vim.tbl_extend('force', opts, { desc = 'Output clear all' }))
 
   -- Menu execute keys - use shared callbacks
-  vim.keymap.set('n', km.menu_execute_cell, execute_cell_cb,
+  M.set_keymap_if_configured('n', km.menu_execute_cell, execute_cell_cb,
     vim.tbl_extend('force', opts, { desc = 'Execute cell' }))
 
-  vim.keymap.set('n', km.menu_execute_and_next, execute_and_next_cb,
+  M.set_keymap_if_configured('n', km.menu_execute_and_next, execute_and_next_cb,
     vim.tbl_extend('force', opts, { desc = 'Execute + next' }))
 
   -- Execute all below (only if configured)
-  set_keymap_if_configured('n', km.execute_all_below, function()
+  M.set_keymap_if_configured('n', km.execute_all_below, function()
     M.execute_all_below(state)
   end, vim.tbl_extend('force', opts, { desc = 'Execute all below' }))
 
-  vim.keymap.set('n', km.kernel_interrupt, interrupt_kernel_cb,
+  M.set_keymap_if_configured('n', km.kernel_interrupt, interrupt_kernel_cb,
     vim.tbl_extend('force', opts, { desc = 'Kernel interrupt' }))
 
-  vim.keymap.set('n', km.kernel_restart, function()
+  M.set_keymap_if_configured('n', km.kernel_restart, function()
     M.restart_kernel(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel restart' }))
 
-  vim.keymap.set('n', km.kernel_start, function()
+  M.set_keymap_if_configured('n', km.kernel_start, function()
     M.start_kernel(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel start' }))
 
-  vim.keymap.set('n', km.kernel_shutdown, function()
+  M.set_keymap_if_configured('n', km.kernel_shutdown, function()
     M.shutdown_kernel(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel shutdown' }))
 
-  vim.keymap.set('n', km.kernel_info, function()
+  M.set_keymap_if_configured('n', km.kernel_info, function()
     M.kernel_info(state)
   end, vim.tbl_extend('force', opts, { desc = 'Kernel info' }))
 
@@ -273,15 +280,15 @@ function M.setup_facade_keymaps(state)
   end, vim.tbl_extend('force', opts, { desc = 'Global redo' }))
 
   -- Inspector
-  vim.keymap.set('n', km.variable_inspect, function()
+  M.set_keymap_if_configured('n', km.variable_inspect, function()
     require('ipynb.inspector').show_variable_at_cursor(state)
   end, vim.tbl_extend('force', opts, { desc = 'Inspect variable' }))
 
-  vim.keymap.set('n', km.cell_variables, function()
+  M.set_keymap_if_configured('n', km.cell_variables, function()
     require('ipynb.inspector').show_cell_variables(state)
   end, vim.tbl_extend('force', opts, { desc = 'Inspect cell' }))
 
-  vim.keymap.set('n', km.toggle_auto_hover, function()
+  M.set_keymap_if_configured('n', km.toggle_auto_hover, function()
     require('ipynb.inspector').toggle_auto_hover()
   end, vim.tbl_extend('force', opts, { desc = 'Inspect auto-hover toggle' }))
 
@@ -289,12 +296,12 @@ function M.setup_facade_keymaps(state)
   require('ipynb.inspector').setup_auto_hover(state, buf)
 
   -- Cell folding
-  vim.keymap.set('n', km.fold_toggle, function()
+  M.set_keymap_if_configured('n', km.fold_toggle, function()
     require('ipynb.folding').toggle_cell_fold(state)
   end, vim.tbl_extend('force', opts, { desc = 'Fold toggle cell' }))
 
   -- Picker
-  vim.keymap.set('n', km.jump_to_cell, function()
+  M.set_keymap_if_configured('n', km.jump_to_cell, function()
     require('ipynb.picker').jump_to_cell()
   end, vim.tbl_extend('force', opts, { desc = 'Jump to cell' }))
 
@@ -315,6 +322,14 @@ function M.setup_facade_keymaps(state)
   register_which_key(buf)
 end
 
+---Delete a cell and move the cursor to the next one (or the previous one if it was the last)
+---@param state NotebookState
+---@param cell_idx number
+function M.delete_cell(state, cell_idx)
+  require('ipynb.facade').delete_cell(state, cell_idx)
+  move_cursor_to_cell(state, math.min(cell_idx, #state.cells))
+end
+
 ---Cut current cell to register
 ---@param state NotebookState
 function M.cut_cell(state)
@@ -325,7 +340,6 @@ function M.cut_cell(state)
   M.leave_cell(state)
 
   local cells_mod = require('ipynb.cells')
-  local facade_mod = require('ipynb.facade')
   local io_mod = require('ipynb.io')
 
   local cell_idx, cell = get_cell_at_cursor(state)
@@ -342,11 +356,7 @@ function M.cut_cell(state)
       folded = require('ipynb.folding').is_folded(state, cell),
     }
 
-    facade_mod.delete_cell(state, cell_idx)
-
-    -- Move cursor to next cell (or previous if at end)
-    local target_idx = math.min(cell_idx, #state.cells)
-    move_cursor_to_cell(state, target_idx)
+    M.delete_cell(state, cell_idx)
 
     vim.notify('Cell cut', vim.log.levels.INFO)
   end
@@ -401,9 +411,7 @@ function M.add_cell_above(state)
   -- Move cursor to new cell and enter edit mode
   move_cursor_to_cell(state, new_idx)
 
-  vim.schedule(function()
-    require('ipynb.edit').open(state)
-  end)
+  require('ipynb.edit').open(state)
 end
 
 ---Add a new cell below current
@@ -419,9 +427,7 @@ function M.add_cell_below(state)
   -- Move cursor to new cell and enter edit mode
   move_cursor_to_cell(state, new_idx)
 
-  vim.schedule(function()
-    require('ipynb.edit').open(state)
-  end)
+  require('ipynb.edit').open(state)
 end
 
 ---Set cell type
