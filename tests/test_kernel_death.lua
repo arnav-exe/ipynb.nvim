@@ -75,13 +75,13 @@ local function run(state, idx)
   h.feedkeys('<C-CR>')
 end
 
----What every cell shows as "state: outputs", for example "busy: one".
+---What every cell shows as "state: outputs", for example "busy: one". Several "-" in a row count as one.
 local function shown(state)
   return table.concat(vim.tbl_map(function(cell)
     local text = vim.tbl_map(function(output)
       return output.ename or output.text
     end, cell.outputs or {})
-    return (cell.execution_state or 'new') .. ': ' .. vim.trim((table.concat(text):gsub('\n', ' '):gsub('%d+ s%.', 'N s.')))
+    return (cell.execution_state or 'new') .. ': ' .. vim.trim((table.concat(text):gsub('\n', ' '):gsub('%d+ s%.', 'N s.'):gsub('%-+', '-')))
   end, state.cells), ', ')
 end
 
@@ -112,9 +112,14 @@ local function assert_recovers(state, message, command)
 end
 
 h.run_test('a_kernel_that_dies_in_a_cell_is_reported', function()
-  local state = open_and_start({ 'import time; time.sleep(0.5); import os; os._exit(3)', 'print("last")' })
+  local go = vim.fn.tempname()
+  local state = open_and_start({
+    ('import os, time\nwhile not os.path.exists(%q): time.sleep(0.05)\nos._exit(3)'):format(go),
+    'print("last")',
+  })
   vim.cmd('NotebookExecuteAll')
   wait_shown(state, 10, 'busy: , queued: ')
+  vim.fn.writefile({}, go)
   assert_recovers(state, 'Kernel died (exit code 3)', 'NotebookKernelRestart')
 end)
 
@@ -172,12 +177,29 @@ async def main():
 asyncio.run(main())
 ]=]
 
-local function free_port()
+---@return table|nil socket Listening on that port, or nil if it is taken
+local function listen(port)
   local socket = assert(vim.uv.new_tcp())
-  socket:bind('127.0.0.1', 0)
-  local port = socket:getsockname().port
+  if socket:bind('127.0.0.1', port) and socket:listen(1, function() end) then return socket end
   socket:close()
-  return port
+end
+
+-- A hundred ports for this process, whose first it keeps so that another run takes others. They are
+-- below those that the system hands out by itself: these can be taken while a kernel or the proxy is
+-- stopped, even by the notebook's own attempts to connect.
+local last_port
+repeat
+  last_port = 20000 + vim.uv.hrtime() % 120 * 100
+until listen(last_port)
+
+local function free_port()
+  local socket
+  repeat
+    last_port = last_port + 1
+    socket = listen(last_port)
+  until socket
+  socket:close()
+  return last_port
 end
 
 ---Run fn with a kernel that somebody else started, connected through PROXY.
@@ -197,25 +219,27 @@ local function with_connected_kernel(sources, fn)
   vim.fn.mkdir(dir)
   local owner = process({ procs.python, '-m', 'ipykernel_launcher', '-f', dir .. '/kernel.json' })
   local proxy = process({ procs.python, '-c', PROXY })
+  local connection = { ip = '127.0.0.1', transport = 'tcp', key = 'test', signature_scheme = 'hmac-sha256' }
+  local proxied = vim.deepcopy(connection)
+  for _, name in ipairs({ 'shell_port', 'iopub_port', 'stdin_port', 'control_port', 'hb_port' }) do
+    connection[name], proxied[name] = free_port(), free_port()
+    vim.list_extend(proxy.cmd, { tostring(proxied[name]), tostring(connection[name]) })
+  end
+  vim.fn.writefile({ vim.json.encode(connection) }, dir .. '/kernel.json')
+  vim.fn.writefile({ vim.json.encode(proxied) }, dir .. '/proxy.json')
   owner.start()
   proxy.start()
   local passed, err = pcall(function()
-    wait_for('a connection file', 30, function() return vim.fn.getfsize(dir .. '/kernel.json') > 0 end)
-    vim.wait(100)
-    local connection = vim.json.decode(table.concat(vim.fn.readfile(dir .. '/kernel.json')))
-    for _, name in ipairs({ 'shell_port', 'iopub_port', 'stdin_port', 'control_port', 'hb_port' }) do
-      local port = free_port()
-      vim.list_extend(proxy.cmd, { tostring(port), tostring(connection[name]) })
-      connection[name] = port
-    end
-    vim.fn.writefile({ vim.json.encode(connection) }, dir .. '/proxy.json')
-    proxy.kill('sigkill')
-    proxy.start()
-
     local state = open(sources)
     require('ipynb.config').get().kernel.python_path = procs.python
-    vim.cmd('NotebookKernelConnect ' .. dir .. '/proxy.json')
+    -- A kernel that needs more than a second to answer, here because it is still starting, is taken for dead.
+    for _ = 1, 10 do
+      vim.cmd('NotebookKernelConnect ' .. dir .. '/proxy.json')
+      wait_for('an answer', 40, function() return state.kernel.connected or not state.kernel.starting end)
+      if state.kernel.connected then break end
+    end
     wait_connected(state)
+    messages = {}
     fn(state, owner, proxy)
   end)
   require('ipynb.config').get().kernel.python_path = nil
@@ -224,71 +248,96 @@ local function with_connected_kernel(sources, fn)
   assert(passed, err)
 end
 
--- The line in the output of a cell that ran while the connection was broken, see shown().
+-- A cell that prints "-" until a file exists.
+local PRINT_UNTIL = 'import os, time\nwhile not os.path.exists(%q): print("-", end="", flush=True); time.sleep(0.1)\n'
+
+---Run all cells and return when the kernel has them: a request that is on its way when the kernel
+---or the connection goes is lost, or reaches the next kernel. What the first cell, a PRINT_UNTIL,
+---prints comes later and through the same proxy.
+local function run_all_and_wait(state)
+  vim.cmd('NotebookExecuteAll')
+  wait_for('output of the first cell', 20, function()
+    local output = (state.cells[1].outputs or {})[1]
+    return output ~= nil and #output.text >= 10
+  end)
+end
+
+-- The line in the output of a cell that ran while the connection was broken, as shown() returns it.
 local MISSING = '[No connection to the kernel for N s. Anything printed meanwhile is missing.]'
 
 h.run_test('a_connected_kernel_outlives_a_pause_and_a_broken_connection', function()
-  local go = vim.fn.tempname()
+  local go, ended = vim.fn.tempname(), vim.fn.tempname()
   with_connected_kernel({
-    ('import os, time\nx = 1\nwhile not os.path.exists(%q): time.sleep(0.1)\nprint("done")'):format(go),
+    'x = 1\n' .. PRINT_UNTIL:format(go) .. 'print("done")',
     'print(x)',
-    'print("last")',
+    ('print("last", flush=True); open(%q, "w").close()'):format(ended),
   }, function(state, owner, proxy)
-    local function break_connection(seconds, meanwhile)
+    local function break_connection(meanwhile)
       proxy.kill('sigkill')
-      vim.wait(seconds * 1000)
-      if meanwhile then meanwhile() end
+      meanwhile()
       proxy.start()
+    end
+
+    local function run_all()
+      vim.fn.delete(go)
+      vim.fn.delete(ended)
+      run_all_and_wait(state)
+      h.assert_eq(shown(state), 'busy: -, queued: , queued: ')
     end
 
     -- It misses heartbeats, as in a suspended machine or a kernel that answers them only between cells.
     owner.kill('sigstop')
     vim.wait(2500)
     owner.kill('sigcont')
-    break_connection(1)
-    vim.wait(1500)
-    run(state, 3)
-    wait_shown(state, 10, 'new: , new: , idle: last')
-    h.assert_eq(count_messages('onnect'), 1, 'Nothing should be said about it: ' .. vim.inspect(messages))
-
-    vim.cmd('NotebookExecuteAll')
-    wait_shown(state, 10, 'busy: , queued: , queued: ')
-    break_connection(11, function()
-      h.assert_eq(count_messages('Lost the connection to the kernel'), 1)
+    break_connection(function() vim.wait(1000) end)
+    -- A run that still meets the break says so. The next one does not.
+    wait_for('a run after the break', 20, function()
+      if shown(state) == 'new: , new: , idle: last' then return true end
+      local cell_state = state.cells[3].execution_state
+      if cell_state ~= 'busy' and cell_state ~= 'queued' then run(state, 3) end
     end)
-    wait_shown(state, 10, 'busy: ' .. MISSING .. ', queued: , queued: ')
-    h.assert_eq(count_messages('Connected to the kernel again'), 1)
+    h.assert_eq(count_messages('onnect'), 0, 'Nothing should be said about it: ' .. vim.inspect(messages))
+
+    run_all()
+    break_connection(function()
+      wait_for('the loss to be reported', 20, function()
+        return count_messages('Lost the connection to the kernel') == 1
+      end)
+    end)
+    wait_for('the connection to be back', 20, function()
+      return count_messages('Connected to the kernel again') == 1
+    end)
+    wait_shown(state, 10, 'busy: -' .. MISSING .. ' -, queued: , queued: ')
     vim.fn.writefile({}, go)
-    wait_shown(state, 10, 'idle: ' .. MISSING .. ' done, idle: 1, idle: last')
+    wait_shown(state, 10, 'idle: -' .. MISSING .. ' -done, idle: 1, idle: last')
 
-    -- Two cells end while nobody can hear it.
-    vim.fn.delete(go)
-    vim.cmd('NotebookExecuteAll')
-    wait_shown(state, 10, 'busy: , queued: , queued: ')
-    break_connection(1, function()
+    -- All cells end while nobody can hear it.
+    run_all()
+    break_connection(function()
       vim.fn.writefile({}, go)
-      vim.wait(1000)
+      wait_for('the last cell to end', 10, function() return vim.fn.filereadable(ended) == 1 end)
     end)
-    wait_shown(state, 10, ('idle: %s, idle: %s, idle: %s'):format(MISSING, MISSING, MISSING))
-    h.assert_false(require('ipynb.kernel').is_busy(state), 'The kernel should be shown as idle')
+    wait_shown(state, 20, ('idle: -%s, idle: %s, idle: %s'):format(MISSING, MISSING, MISSING))
+    wait_for('an idle kernel', 10, function() return not require('ipynb.kernel').is_busy(state) end)
+    h.assert_eq(count_messages('onnect'), 2, 'Each message should be shown once: ' .. vim.inspect(messages))
   end)
 end)
 
 h.run_test('a_connected_kernel_that_ends_is_reported', function()
-  with_connected_kernel({ 'import time; time.sleep(60)', 'print("last")' }, function(state, owner)
-    vim.cmd('NotebookExecuteAll')
-    wait_shown(state, 10, 'busy: , queued: ')
+  with_connected_kernel({ PRINT_UNTIL:format(''), 'print("last")' }, function(state, owner)
+    run_all_and_wait(state)
+    h.assert_eq(shown(state), 'busy: -, queued: ')
     owner.kill('sigkill')
     owner.start()
     wait_for('the restart to be reported', 20, function() return count_messages('Kernel restarted') == 1 end)
-    h.assert_eq(shown(state), 'idle: ' .. MISSING .. ', idle: ')
+    h.assert_eq(shown(state), 'idle: -' .. MISSING .. ', idle: ')
     run(state, 2)
-    wait_shown(state, 10, 'idle: ' .. MISSING .. ', idle: last')
+    wait_shown(state, 10, 'idle: -' .. MISSING .. ', idle: last')
 
     -- An owner removes the file of a kernel that ended.
-    vim.cmd('NotebookExecuteAll')
-    wait_shown(state, 10, 'busy: , queued: ')
+    run_all_and_wait(state)
     owner.kill('sigkill')
+    vim.wait(1000) -- the bridge notices the loss first, it looks every 0.5 s
     vim.fn.delete(vim.fs.dirname(owner.cmd[#owner.cmd]) .. '/proxy.json')
     assert_recovers(state, 'The kernel has ended', 'NotebookKernelRestart')
   end)
@@ -305,9 +354,17 @@ h.run_test('a_kernel_can_be_started_while_a_connected_one_is_out_of_reach', func
   end)
 end)
 
+-- Python can miss an interrupt that comes in the instant before a long sleep, so sleep in steps.
+local WAIT = [[
+import os, time
+def wait(file=""):
+    while not os.path.exists(file): time.sleep(0.05)
+]]
+
 h.run_test('a_cell_that_catches_an_interrupt_still_runs', function()
+  local go = vim.fn.tempname()
   local state = open_and_start({
-    'import time\ntry:\n    print("start", flush=True); time.sleep(60)\nexcept KeyboardInterrupt:\n    print("saving")\ntime.sleep(1.5)\nprint("saved")',
+    WAIT .. ('try:\n    print("start", flush=True); wait()\nexcept KeyboardInterrupt:\n    print("saving", flush=True)\nwait(%q)\nprint("saved")'):format(go),
     'print("last")',
   })
   vim.cmd('NotebookExecuteAll')
@@ -317,9 +374,11 @@ h.run_test('a_cell_that_catches_an_interrupt_still_runs', function()
   vim.wait(300)
   h.assert_eq(shown(state), 'busy: start saving, queued: ')
   h.assert_true(require('ipynb.kernel').is_busy(state), 'The kernel should be shown as busy')
+  vim.fn.writefile({}, go)
   wait_shown(state, 10, 'idle: start saving saved, idle: last')
 
   -- A second interrupt stops it, and the kernel skips the queued cell.
+  vim.fn.delete(go)
   vim.cmd('NotebookExecuteAll')
   wait_shown(state, 10, 'busy: start, queued: ')
   h.feedkeys('<C-c>')
@@ -329,7 +388,7 @@ h.run_test('a_cell_that_catches_an_interrupt_still_runs', function()
 end)
 
 h.run_test('inspecting_during_a_cell_does_not_delay_an_interrupt', function()
-  local state = open_and_start({ 'import time\na = b = c = 1\nprint("start", flush=True); time.sleep(60)' })
+  local state = open_and_start({ WAIT .. 'a = b = c = 1\nprint("start", flush=True); wait()' })
   -- Neovim comes without a treesitter parser for Python, so find the names without one.
   local inspector = require('ipynb.inspector')
   inspector.get_identifier_at_cursor = function() return 'a', 1 end
