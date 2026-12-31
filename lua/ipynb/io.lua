@@ -400,11 +400,72 @@ local function read_all(path)
   return contents
 end
 
----Copy a file next to itself, or to Neovim's own backup folder if there is no write permission. Raises an error.
+---Write a file and check every step. Not with writefile(): if closing the file fails, as with a full quota on a network
+---folder, it returns 0 all the same, and under :silent! it raises no error either.
+---@param path string
+---@param contents string
+---@return string|nil err
+---@return boolean|nil unopened true if the file could not even be opened, so that nothing has changed
+local function write_all(path, contents)
+  local fd, err = vim.uv.fs_open(path, 'w', 438) -- 0666
+  if not fd then
+    return err, true
+  end
+  local pos = 0
+  while not err and pos < #contents do
+    local count
+    count, err = vim.uv.fs_write(fd, contents:sub(pos + 1)) -- can write less than it was given
+    pos = pos + (count or 0)
+    err = count == 0 and 'EIO: i/o error' or err
+  end
+  if not err and vim.go.fsync then
+    local _, fsync_err, name = vim.uv.fs_fsync(fd)
+    if not vim.list_contains({ 'EINVAL', 'EROFS', 'ENOTSUP' }, name) then -- the file system does not have it
+      err = fsync_err
+    end
+  end
+  local _, close_err = vim.uv.fs_close(fd)
+  return err or close_err
+end
+
+---@param err string an error of vim.uv, like "ENOSPC: no space left on device: /path"
+---@return string
+local function reason_of(err)
+  local reason = err:match('^[^:]*: ([^:]+)') or err
+  return (reason:gsub('Unknown system error %-122', 'disk quota exceeded')) -- libuv has no text for EDQUOT
+end
+
+---How the names of all backups of a file begin
+---@param file string
+---@return string
+local function backup_prefix(file)
+  local name = vim.fs.basename(file)
+  -- With the number, a name must stay below 256 bytes
+  return (#name > 230 and vim.fn.strcharpart(name, 0, 50) or name) .. '.'
+end
+
+---Find the newest backup that is still next to a notebook, because Neovim was killed while saving
+---@param path string
+---@return string|nil backup
+local function find_backup(path)
+  local file = vim.uv.fs_realpath(path) or path
+  local dir, pattern = vim.fs.dirname(file), '^' .. vim.pesc(backup_prefix(file)) .. '%d+~$'
+  local backup, newest = nil, 0
+  for name in vim.fs.dir(dir) do
+    local stat = name:match(pattern) and vim.uv.fs_stat(dir .. '/' .. name)
+    -- An empty one is a backup of the emptied file
+    if stat and stat.size > 0 and stat.mtime.sec + stat.mtime.nsec / 1e9 > newest then
+      backup, newest = dir .. '/' .. name, stat.mtime.sec + stat.mtime.nsec / 1e9
+    end
+  end
+  return backup and vim.fn.fnamemodify(backup, ':~:.')
+end
+
+---Copy a file next to itself, or to Neovim's own backup folder if that fails. Raises an error.
 ---@param file string
 ---@return string backup
 local function back_up(file)
-  local name = ('/%s.%d~'):format(vim.fn.strcharpart(vim.fs.basename(file), 0, 50), vim.uv.hrtime())
+  local name = ('/%s%d~'):format(backup_prefix(file), vim.uv.hrtime())
   local copied, err
   for _, dir in ipairs({ vim.fs.dirname(file), vim.fn.stdpath('state') .. '/backup' }) do
     pcall(vim.fn.mkdir, dir, 'p')
@@ -413,38 +474,34 @@ local function back_up(file)
       return dir .. name
     end
   end
-  error((err:match('^[^:]*: ([^:]+)') or err) .. ' for a backup. The file on disk is unchanged', 0)
+  error(reason_of(err) .. ' for a backup. Free some space, or save elsewhere with :w /other/place.ipynb', 0)
 end
 
 ---Bring back the old version of a file after a failed write
 ---@param backup string
 ---@param file string
+---@param unopened boolean|nil see write_all()
 ---@return boolean success
-local function restore(backup, file)
+local function restore(backup, file, unopened)
   local contents = read_all(backup)
-  local function is_restored()
+  if not contents or unopened then
     return contents ~= nil and read_all(file) == contents
   end
-  if not is_restored() then
-    vim.uv.fs_copyfile(backup, file)
-  end
-  -- Renaming needs no space, which other programs may have used up in the meantime
-  if not is_restored() then
-    vim.uv.fs_rename(backup, file)
-  end
-  return is_restored()
+  -- Renaming comes second because it loses hard links and the owner. But it needs no space, which other programs may have
+  -- used up in the meantime.
+  return not write_all(file, contents) or vim.uv.fs_rename(backup, file) == true
 end
 
 ---Write a file, and keep a backup of the old version until that has succeeded: a full disk or a lost connection can
 ---end a write halfway. The file is not replaced by a new one, because that loses hard links, the owner and access
 ---rights, and programs that watch the file lose sight of it. Raises an error without a stack trace.
 ---@param path string
----@param lines string[]
-local function write_file(path, lines)
+---@param contents string
+local function write_file(path, contents)
   local target = vim.uv.fs_realpath(path) or vim.fn.resolve(path) -- realpath fails for a link to a missing file
   local old, stat_err, stat_name = vim.uv.fs_stat(target)
   if not old and stat_name ~= 'ENOENT' then
-    error(stat_err, 0)
+    error(reason_of(stat_err), 0)
   end
   local backup = old and old.type == 'file' and back_up(target)
 
@@ -454,13 +511,12 @@ local function write_file(path, lines)
     and vim.fn.filewritable(target) == 0
     and vim.uv.fs_chmod(target, bit.bor(old.mode, 128))
 
-  local ok, result = pcall(vim.fn.writefile, lines, path, 'b')
-  local err
-  if not ok or result ~= 0 then -- under :silent! it returns -1 instead of raising an error
-    err = vim.trim((ok and vim.v.errmsg or result):match('[^:]*$'))
-    if not old then
+  local err, unopened = write_all(path, contents)
+  if err then
+    err = reason_of(err)
+    if not old and not unopened then
       vim.uv.fs_unlink(target)
-    elseif backup and restore(backup, target) then
+    elseif backup and restore(backup, target, unopened) then
       err = err .. '. The file on disk is unchanged'
     elseif backup then
       err = ('%s. %s is damaged, its old version is in %s'):format(err, target, backup)
@@ -558,7 +614,7 @@ function M.write_ipynb(path, cells, metadata)
   key_ranks[notebook] = style.rank
   local json_str = encode_json(notebook, style.newline, style) .. style.eof
 
-  write_file(path, vim.split(json_str, '\n'))
+  write_file(path, json_str)
   return vim.fn.sha256(json_str)
 end
 
@@ -793,7 +849,14 @@ local function load_file(path, existing)
   if existing and disk_hash ~= existing.disk_hash then
     error(contents and 'it is empty' or 'it no longer exists', 0)
   end
-  vim.notify('New notebook: ' .. vim.fn.fnamemodify(path, ':t'), vim.log.levels.INFO)
+  local backup = contents and find_backup(path)
+  if backup then
+    -- Not with vim.notify(), because a notification can cut off the name of the backup
+    local message = ('%s is empty. An older version is in %s'):format(vim.fn.fnamemodify(path, ':t'), backup)
+    vim.api.nvim_echo({ { message, 'WarningMsg' } }, true, {})
+  else
+    vim.notify('New notebook: ' .. vim.fn.fnamemodify(path, ':t'), vim.log.levels.INFO)
+  end
   local cells, metadata, cell_ids = M.create_empty_notebook()
   return disk_hash, cells, metadata, cell_ids, vim.deepcopy(cell_ids)
 end
@@ -817,7 +880,8 @@ function M.open_notebook(buf, path)
     local reason = vim.fn.fnamemodify(path, ':t') .. (' was not %s: %s'):format(existing and 'reloaded' or 'opened', disk_hash)
     if not existing then
       vim.b[buf].ipynb_load_error = reason
-      show_error(reason)
+      local backup = find_backup(path)
+      show_error(backup and reason .. '. An older version is in ' .. backup or reason)
       return
     end
     -- Keep the notebook as it was. It counts as modified, because the file is different.
@@ -922,17 +986,20 @@ function M.save_notebook(buf, path)
       -- Otherwise :wq would close a notebook without changes, even if its file is gone
       vim.bo[buf].modified = true
       -- Restoring the file changed its time, so Neovim would ask whether to load it. With this autocommand it only
-      -- notes the new time. Later, because no autocommand runs inside this one.
+      -- notes the new time, also if another autocommand wants to reload every changed file. Later, because no
+      -- autocommand runs inside this one.
       vim.schedule(function()
         if vim.api.nvim_buf_is_loaded(buf) then
-          local autocmd = vim.api.nvim_create_autocmd('FileChangedShell', { buffer = buf, callback = function() end })
+          local autocmd = vim.api.nvim_create_autocmd('FileChangedShell', {
+            buffer = buf,
+            callback = function() vim.v.fcs_choice = '' end,
+          })
           vim.cmd.checktime(buf)
           vim.api.nvim_del_autocmd(autocmd)
         end
       end)
     end
-    -- libuv has no text for EDQUOT
-    show_error('Not saved: ' .. hash:gsub('Unknown system error %-122', 'disk quota exceeded'))
+    show_error('Not saved: ' .. hash)
     return
   end
   vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)

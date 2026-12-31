@@ -206,38 +206,74 @@ for _, case in ipairs({
   end)
 end
 
----Let the calls of a function of vim.uv fail as on a full disk
+---Let the first calls of a function of vim.uv fail, by default all of them and as on a full disk
 ---@param name string
----@param from number the first call that fails
-local function with_failing(name, from, fn)
+---@param fn function
+---@param count number|nil
+---@param fail function|nil gets the original function and its arguments
+local function with_failing(name, fn, count, fail)
   local original, calls = uv[name], 0
   uv[name] = function(...)
     calls = calls + 1
-    if calls >= from then return nil, 'ENOSPC: no space left on device: a -> b', 'ENOSPC' end
-    return original(...)
+    if calls > (count or math.huge) then return original(...) end
+    if fail then return fail(original, ...) end
+    return nil, 'ENOSPC: no space left on device: a -> b', 'ENOSPC'
   end
   local ok, err = pcall(fn)
   uv[name] = original
   assert(ok, err)
+  assert(calls > 0, name .. ' should be called')
 end
 
-h.run_test('nothing_is_written_without_a_backup', function()
-  local state, dir = open()
-  edit('notebook')
-  with_failing('fs_copyfile', 1, function()
-    command('w')
-    messages = {}
-    command('w!')
+for _, mode in ipairs({ 'notebook', 'cell' }) do
+  h.run_test(('nothing_is_written_without_a_backup: %s mode'):format(mode), function()
+    local state, dir = open()
+    local other = vim.fn.tempname()
+    vim.fn.mkdir(other)
+    edit(mode)
+    with_failing('fs_copyfile', function()
+      command('w')
+      messages = {}
+      command('w!')
+      assert_message(
+        'Not saved: no space left on device for a backup. Free some space, or save elsewhere with :w /other/place.ipynb'
+      )
+      h.assert_eq(read(dir .. '/n.ipynb'), OLD)
+      assert_unsaved(state, mode)
+      command('w ' .. other .. '/place.ipynb')
+    end)
+    h.assert_true(read(other .. '/place.ipynb'):find('newxxx', 1, true) ~= nil, 'Saving elsewhere should work')
+    h.assert_eq(files_in(other), 'place.ipynb', 'files')
+    assert_unsaved(state, mode)
   end)
-  assert_message('Not saved: no space left on device for a backup. The file on disk is unchanged')
-  h.assert_eq(read(dir .. '/n.ipynb'), OLD)
-  assert_unsaved(state, 'notebook')
-end)
+
+  -- On a network folder, a full quota is often reported only when the file is closed
+  for _, cmd in ipairs({ 'w', 'silent! w' }) do
+    for _, case in ipairs({ { step = 'fs_close', count = 1 }, { step = 'fs_close' }, { step = 'fs_fsync', count = 1 } }) do
+      local name = ('%s, %s mode, %s fails %s'):format(cmd, mode, case.step, case.count and 'once' or 'always')
+      h.run_test('late_error_keeps_old_file: ' .. name, function()
+        local state, dir = open()
+        local inode = uv.fs_stat(dir .. '/n.ipynb').ino
+        edit(mode)
+        with_failing(case.step, function() command(cmd) end, case.count, function(original, fd)
+          uv.fs_ftruncate(fd, 100)
+          original(fd)
+          return nil, 'Unknown system error -122: Unknown system error -122', 'Unknown system error -122'
+        end)
+        h.assert_eq(read(dir .. '/n.ipynb'), OLD)
+        h.assert_eq(files_in(dir), 'n.ipynb', 'files')
+        assert_unsaved(state, mode)
+        if case.count then h.assert_eq(uv.fs_stat(dir .. '/n.ipynb').ino, inode, 'It should be the same file') end
+        if cmd == 'w' then assert_message('Not saved: disk quota exceeded. The file on disk is unchanged') end
+      end)
+    end
+  end
+end
 
 h.run_test('old_file_comes_back_when_its_space_is_taken', function()
   local state, dir = open()
   edit('notebook')
-  with_failing('fs_copyfile', 2, function() run_limited('w') end)
+  with_failing('fs_write', function() command('w') end)
   h.assert_eq(read(dir .. '/n.ipynb'), OLD)
   h.assert_eq(files_in(dir), 'n.ipynb', 'files')
   assert_unsaved(state, 'notebook')
@@ -246,14 +282,64 @@ end)
 h.run_test('backup_stays_if_the_old_file_cannot_come_back', function()
   local state, dir = open()
   edit('notebook')
-  with_failing('fs_copyfile', 2, function()
-    with_failing('fs_rename', 1, function() run_limited('w') end)
+  with_failing('fs_write', function()
+    with_failing('fs_rename', function() command('w') end)
   end)
   local backup = vim.fn.glob(dir .. '/n.ipynb.*~')
   assert_message(('%s/n.ipynb is damaged, its old version is in %s'):format(dir, backup))
   h.assert_eq(read(backup), OLD)
   assert_unsaved(state, 'notebook')
 end)
+
+for _, mode in ipairs({ 'notebook', 'cell' }) do
+  h.run_test(('failed_write_keeps_edits_if_changed_files_are_reloaded: %s mode'):format(mode), function()
+    local autocmd = vim.api.nvim_create_autocmd('FileChangedShell', { command = "let v:fcs_choice = 'reload'" })
+    local state = open()
+    edit(mode)
+    run_limited('w')
+    vim.wait(20)
+    vim.api.nvim_del_autocmd(autocmd)
+    h.assert_eq(state.cells[1].source:sub(1, 6), 'newxxx', 'The change should still be there')
+    assert_unsaved(state, mode)
+  end)
+end
+
+-- What Neovim leaves behind when it is killed while saving
+for _, case in ipairs({
+  { name = 'empty', contents = '', message = 'n.ipynb is empty. An older version is in ' },
+  { name = 'cut off', contents = OLD:sub(1, 300), message = 'n.ipynb was not opened: it is not valid JSON' },
+}) do
+  h.run_test('opening_names_the_backup_after_a_kill: ' .. case.name, function()
+    h.close_all_notebooks()
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir)
+    dir = uv.fs_realpath(dir)
+    local file = assert(io.open(dir .. '/n.ipynb', 'wb'))
+    file:write(case.contents)
+    file:close()
+    local function open_again()
+      command('silent! bwipeout! ' .. dir .. '/n.ipynb')
+      messages = {}
+      command('edit ' .. dir .. '/n.ipynb')
+      return table.concat(messages, '\n')
+    end
+    write_old(dir .. '/other.ipynb.1~')
+    write_old(dir .. '/xn.ipynb.1~')
+    h.assert_eq(open_again():find('older version', 1, true), nil, 'Backups of other files do not count')
+
+    for i, name in ipairs({ 'n.ipynb.9~', 'n.ipynb.10~', 'n.ipynb.8~' }) do
+      write_old(dir .. '/' .. name)
+      uv.fs_utime(dir .. '/' .. name, i, i == 2 and 2000 or 1000)
+    end
+    vim.fn.writefile({}, dir .. '/n.ipynb.11~') -- newer, but a backup of the emptied file
+    local names = files_in(dir)
+    open_again()
+    assert_message(case.message)
+    assert_message('An older version is in ' .. vim.fn.fnamemodify(dir .. '/n.ipynb.10~', ':~:.'))
+    h.assert_eq(read(dir .. '/n.ipynb'), case.contents, 'Nothing should be restored')
+    h.assert_eq(files_in(dir), names, 'files')
+  end)
+end
 
 h.run_test('failed_write_without_changes_does_not_close_the_notebook', function()
   local state, dir = open(function(dir)
