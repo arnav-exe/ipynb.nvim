@@ -701,6 +701,11 @@ end
 function M.open_notebook(buf, path)
   require('ipynb').ensure_parser()
 
+  -- In `:bdelete | edit` the cleanup for an unlisted notebook has not run yet (see facade.create)
+  if not vim.b[buf].ipynb_language then
+    state_mod.remove(buf)
+  end
+
   -- BufReadCmd re-fires on an open notebook when it is reloaded from disk
   -- (:edit!, or autoread after an external change).
   local existing = state_mod.notebooks[buf]
