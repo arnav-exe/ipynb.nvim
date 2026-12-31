@@ -909,6 +909,7 @@ end
 ---Render all cell outputs
 ---@param state NotebookState
 function M.render_all(state)
+  local had_outputs = #vim.api.nvim_buf_get_extmarks(state.facade_buf, output_ns, 0, -1, { limit = 1 }) > 0
   vim.api.nvim_buf_clear_namespace(state.facade_buf, output_ns, 0, -1)
   -- Ids start again from 1 now, so an id from before can name another cell's new mark
   for _, cell in ipairs(state.cells) do
@@ -920,6 +921,10 @@ function M.render_all(state)
     if cell.type == 'code' and cell.outputs and #cell.outputs > 0 then
       M.render_outputs(state, i, false)  -- render images synchronously
     end
+  end
+  -- As in clear_outputs(), Neovim would leave the rows of outputs that are gone or shorter now on screen
+  if had_outputs then
+    require('ipynb.visuals').render_all(state)
   end
 end
 

@@ -76,6 +76,34 @@ local function setup_window_options(buf)
   })
 end
 
+---Fill the buffer of a notebook that is being opened or reloaded. Neovim has emptied it, but not forgotten the marks and
+---jumps to its lines. Without :lockmarks they would move down by the number of lines.
+---@param buf number Facade buffer
+---@param lines string[]
+local function fill(buf, lines)
+  M.fill_buffer = function() set_facade_lines(buf, 0, -1, lines) end
+  vim.cmd('lockmarks lua require("ipynb.facade").fill_buffer()')
+  M.fill_buffer = nil
+end
+
+---Replace only the lines that are different, so that marks, jumps and other windows stay with their text. The same then goes
+---for undoing it.
+---@param buf number Facade buffer
+---@param old string[] Its lines
+---@param new string[]
+local function replace_changed_lines(buf, old, new)
+  local top, bottom = 0, 0
+  local limit = math.min(#old, #new) - 1 -- Always replace a line, because undo needs a change, also if only outputs moved
+  while top < limit and old[top + 1] == new[top + 1] do top = top + 1 end
+  while bottom < limit - top and old[#old - bottom] == new[#new - bottom] do bottom = bottom + 1 end
+  if vim.api.nvim_get_current_buf() == buf then
+    -- Undo puts the cursor back only if it was in the lines that were replaced
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    top, bottom = math.min(top, line - 1), math.min(bottom, #old - line)
+  end
+  set_facade_lines(buf, top, #old - bottom, vim.list_slice(new, top + 1, #new - bottom))
+end
+
 ---Create and configure the facade buffer
 ---@param state NotebookState
 ---@param buf number|nil Existing buffer to use, or nil to create new
@@ -100,7 +128,7 @@ function M.create(state, buf)
   -- Setting undolevels=-1 before the change prevents it from being undoable
   local old_undolevels = vim.bo[buf].undolevels
   vim.bo[buf].undolevels = -1
-  set_facade_lines(buf, 0, -1, lines)
+  fill(buf, lines)
   vim.bo[buf].undolevels = old_undolevels
   vim.bo[buf].modified = false
   require('ipynb.cells').record_cells(state)
@@ -264,7 +292,12 @@ function M.refresh(state)
   local folding = require('ipynb.folding')
   folding.remember(state)
   vim.bo[buf].modifiable = true
-  set_facade_lines(buf, 0, -1, lines)
+  local old = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  if #old == 1 and old[1] == '' then
+    fill(buf, lines)
+  else
+    replace_changed_lines(buf, old, lines)
+  end
   -- Only lock facade if not in edit buffer
   if not state.edit_state then
     vim.bo[buf].modifiable = false
