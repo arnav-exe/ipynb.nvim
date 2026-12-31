@@ -29,8 +29,11 @@ function M.run(state, client, kind, mode, title, offered_tick)
   elseif state.shadow_lang == 'python' then
     -- A copy of the shadow buffer with a line of code between the cells. A server can answer with one edit
     -- for several cells, which could not be divided among them otherwise, and imports stay in their cell.
-    local path = state.shadow_path:gsub('%.%w+$', '-' .. scratch .. '%0')
-    docs[1] = { uri = vim.uri_from_fname(path), version = 1, lines = require('ipynb.lsp.action_edits').join_cells(state) }
+    if vim.iter(state.cells):any(function(cell) return cell.type == 'code' end) then
+      local path = state.shadow_path:gsub('%.%w+$', '-' .. scratch .. '%0')
+      local lines, border = require('ipynb.lsp.action_edits').join_cells(state)
+      docs[1] = { uri = vim.uri_from_fname(path), version = 1, lines = lines, border = border }
+    end
   else
     require('ipynb.lsp.shadow').flush_shadow_write(state)
     docs[1] = { uri = vim.uri_from_fname(state.shadow_path), version = vim.lsp.util.buf_versions[state.shadow_buf] }

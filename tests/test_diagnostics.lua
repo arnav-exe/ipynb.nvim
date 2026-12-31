@@ -440,24 +440,39 @@ h.run_test('answer_for_a_closed_notebook_is_dropped', function()
   h.assert_eq(#vim.diagnostic.get(), 0)
 end)
 
-for _, command in ipairs({ 'bdelete!', 'bwipeout!' }) do
+for _, command in ipairs({ 'bdelete!', 'bwipeout!', 'bunload!', 'quit!' }) do
   h.run_test('closed_notebook_leaves_the_lists_of_diagnostics, ' .. command, function()
-    for _, in_cell in ipairs({ false, true }) do
-      local other = open({ 'bad0' })
+    for _, in_cell in ipairs(command == 'quit!' and { false } or { false, true }) do
+      local what = in_cell and 'With an open cell' or 'In the notebook'
+      local function listed()
+        vim.wait(50)
+        vim.diagnostic.setqflist({ open = false })
+        return table.concat(vim.tbl_map(function(item) return item.text end, vim.fn.getqflist()), ' ')
+      end
+      open({ 'bad0' })
       settle()
       vim.cmd('vsplit')
       local state = open({ 'bad1', 'x = bad2' })
+      local path = state.facade_path
       settle()
-      h.assert_eq(#vim.diagnostic.get(), 3, 'Before closing')
+      if command == 'quit!' then
+        vim.cmd('split')
+        h.feedkeys(':quit!<CR>')
+        h.assert_eq(listed(), 'bad0 bad1 bad2', 'Still open in another window')
+      end
       if in_cell then
         goto_cell(state, 1)
         h.feedkeys('<CR>')
       end
-      h.feedkeys(':' .. command .. ' ' .. state.facade_buf .. '<CR>')
-      vim.wait(50)
-      vim.diagnostic.setqflist({ open = false })
-      local listed = vim.tbl_map(function(item) return item.bufnr .. ': ' .. item.text end, vim.fn.getqflist())
-      h.assert_eq(table.concat(listed, ', '), other.facade_buf .. ': bad0', in_cell and 'With an open cell' or 'In the notebook')
+      h.feedkeys(':' .. command .. (command == 'quit!' and '' or ' ' .. state.facade_buf) .. '<CR>')
+      h.assert_eq(listed(), 'bad0', what)
+
+      if command == 'quit!' or command == 'bunload!' then -- these keep the state of the notebook
+        vim.cmd('edit ' .. vim.fn.fnameescape(path))
+        h.assert_eq(listed(), 'bad0 bad1 bad2', what .. ', opened again')
+        vim.cmd('edit!')
+        h.assert_eq(listed(), 'bad0 bad1 bad2', what .. ', reloaded')
+      end
       vim.cmd('only')
       h.close_all_notebooks()
     end
@@ -850,10 +865,13 @@ h.run_test('code_action_for_all_cells_changes_all_or_none', function()
     end, 'This would change a magic' },
     ['What stands between two cells is gone'] = { function(line)
       return line:find('ipynb cell 4', 1, true) and '' or line:gsub('=', ' = ')
-    end, 'Edit would remove a cell boundary' },
+    end, 'Edit crosses a cell boundary' },
     ['It is there twice'] = { function(line)
       return line:find('ipynb cell 4', 1, true) and line .. '\n' .. line or line:gsub('=', ' = ')
-    end, 'Edit would move code to another cell' },
+    end, 'Edit crosses a cell boundary' },
+    ['It is in another line'] = { function(line)
+      return line:find('ipynb cell 4', 1, true) and 'if x:\n    ' .. line or line:gsub('=', ' = ')
+    end, 'Edit crosses a cell boundary' },
     ['A change in the meantime'] = { function(line) return (line:gsub('=', ' = ')) end, 'The notebook changed',
       { 'a=1', '# text', '%who\nb=2', 'c=3typed' }, 'Atyped<Esc>' },
   }) do
@@ -873,6 +891,29 @@ h.run_test('code_action_for_all_cells_changes_all_or_none', function()
       h.undo()
       for i, cell in ipairs(state.cells) do h.assert_eq(cell.source, sources[i], 'After one undo, cell ' .. i) end
     end
+    h.close_all_notebooks()
+  end
+  config.codeActions.fake = nil
+end)
+
+h.run_test('code_action_for_all_cells_keeps_lines_that_look_like_a_border', function()
+  local config = require('ipynb.config').get()
+  config.codeActions.fake = { ['source.fixAll'] = 'whole_notebook' }
+  local border = '0_0  # ipynb cell '
+  for what, sources in pairs({
+    ['The number of a later cell'] = { 'a=1', 'x=1\n' .. border .. '3\ny=2', 'z=3' },
+    ['The number of no cell'] = { 'a=1', 's="""\n' .. border .. '9\n"""\nq=1' },
+    ['The number of a Markdown cell'] = { 'a=1\n' .. border .. '2\nlost=1', '# text', 'd=1' },
+    ['The next choice too'] = { 'a=1\n' .. border .. '_3', border .. '__\n' .. border .. '2', 'd=1' },
+    ['No code at all'] = { '# text' },
+  }) do
+    local state = open(sources, { action = function(lines)
+      return vim.tbl_map(function(line) return (line:gsub('=', ' = ')) end, lines)
+    end })
+    vim.lsp.buf.code_action({ context = { only = { 'source.fixAll' } }, apply = true })
+    vim.wait(300, function() return #messages > 0 or state.cells[1].source ~= sources[1] end)
+    h.assert_eq(table.concat(messages, ' '), '', what)
+    for i, cell in ipairs(state.cells) do h.assert_eq(cell.source, (sources[i]:gsub('=', ' = ')), what .. ', cell ' .. i) end
     h.close_all_notebooks()
   end
   config.codeActions.fake = nil
