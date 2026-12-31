@@ -551,7 +551,10 @@ h.run_test('figures_that_come_faster_than_they_load_are_still_shown', function()
 end)
 
 h.run_test('the_output_window_follows_a_live_plot', function()
-  local state = open_with_outputs({ { figure(20, 5) } })
+  local state = open_with_outputs({ { figure(40, 5) } })
+  -- The live plot will come to this figure again. It has an id of its own then, but must not use it.
+  require('ipynb.output').clear_outputs(state, 1)
+  replace_outputs(state, 1, { figure(20, 5) })
   h.feedkeys('\\ko')
   local mark = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace('notebook_outputs'), 0, -1, { details = true })[1]
   replace_outputs(state, 1, { figure(40, 5) })

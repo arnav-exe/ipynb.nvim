@@ -55,6 +55,7 @@ local placement_id_counter = 100
 -- about 20,000 groups and never frees one, so IDs are used again. Only for the same image: rows of
 -- a cleared image can still be on screen, and must not show another one. But if the kernel replaces
 -- the image of a cell, the next images of that cell get its ID, which is then listed by cell.id.
+-- While a cell is drawn again, the IDs of the images that it keeps are listed by both.
 ---@type table<number|string, number[]>
 local free_placement_ids = {}
 
@@ -62,7 +63,7 @@ local free_placement_ids = {}
 ---@type table<number, { width: number, height: number }>
 local placed_sizes = {}
 
----@param key number|string The snacks Image ID, or the ID of the cell
+---@param key number|string
 ---@param placement_id number
 local function free_placement_id(key, placement_id)
 	free_placement_ids[key] = free_placement_ids[key] or {}
@@ -74,9 +75,12 @@ end
 ---@param cell_id string
 ---@return number
 local function next_placement_id(img_id, cell_id)
-	for _, key in ipairs({ img_id, cell_id }) do
-		if #(free_placement_ids[key] or {}) > 0 then
-			return table.remove(free_placement_ids[key])
+	for _, key in ipairs({ cell_id .. "/" .. img_id, cell_id, img_id }) do
+		local free = free_placement_ids[key]
+		if free then
+			local placement_id = table.remove(free)
+			free_placement_ids[key] = #free > 0 and free or nil
+			return placement_id
 		end
 	end
 	placement_id_counter = placement_id_counter + 1
@@ -695,13 +699,15 @@ function M.replace_images(state, cell_id, loaded)
 	local shown = {}
 	for _, image in pairs(loaded) do
 		if image.img then
-			shown[image.img.id] = true
+			shown[image.img.id] = (shown[image.img.id] or 0) + 1
 		end
 	end
 	-- Backwards, as in clear_images()
 	for i = #entries, 1, -1 do
-		local entry = entries[i]
-		free_placement_id(shown[entry.img.id] and entry.img.id or cell_id, entry.placement_id)
+		local img_id = entries[i].img.id
+		local count = shown[img_id] or 0
+		shown[img_id] = count - 1
+		free_placement_id(count > 0 and cell_id .. "/" .. img_id or cell_id, entries[i].placement_id)
 	end
 
 	local request = require("snacks").image.terminal.request
