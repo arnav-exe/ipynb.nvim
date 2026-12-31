@@ -31,6 +31,7 @@ local function new_server(opts)
     extra = nil, -- function(lines) that returns more diagnostics
     format = nil, -- function(lines) that returns the edits of a formatter
     hold_format = false, -- keep the answer of the formatter in `held`
+    action = nil, -- function(lines) that returns all lines as a code action changes them
     rename = nil, -- edits to answer a rename with, instead of those that rename x
     cancel = 0, -- number of requests for diagnostics to answer with "ask again"
     text = nil, -- what the client sent
@@ -74,6 +75,7 @@ local function server_cmd(dispatchers)
           diagnosticProvider = server.pull and { interFileDependencies = true, workspaceDiagnostics = false } or nil,
           documentRangeFormattingProvider = true,
           renameProvider = true,
+          codeActionProvider = true,
           completionProvider = vim.empty_dict(),
           hoverProvider = true,
         } }
@@ -87,6 +89,12 @@ local function server_cmd(dispatchers)
         end
       elseif method == 'textDocument/rangeFormatting' then
         result = server.format(vim.split(server.text, '\n', { plain = true }))
+      elseif method == 'textDocument/codeAction' then
+        local lines = vim.split(server.text, '\n', { plain = true })
+        local range = { start = { line = 0, character = 0 }, ['end'] = { line = #lines, character = 0 } }
+        result = { { title = 'Fix all', kind = 'source.fixAll', edit = { changes = {
+          [params.textDocument.uri] = { { range = range, newText = table.concat(server.action(lines), '\n') } },
+        } } } }
       elseif method == 'textDocument/hover' then
         table.insert(server.hovered, vim.split(server.text, '\n', { plain = true })[params.position.line + 1]
           :sub(params.position.character + 1))
@@ -97,6 +105,9 @@ local function server_cmd(dispatchers)
           local range = { start = { line = i, character = 0 }, ['end'] = { line = i, character = 0 } }
           table.insert(result, { label = tostring(i), additionalTextEdits = { { range = range, newText = 'import a\n' } } })
         end
+      elseif method == 'completionItem/resolve' then
+        local range = { start = { line = 1, character = 0 }, ['end'] = { line = 1, character = 0 } }
+        result = { label = params.label, additionalTextEdits = { { range = range, newText = 'import a\n' } } }
       elseif method == 'textDocument/rename' and server.rename then
         result = { changes = { [params.textDocument.uri] = server.rename } }
       elseif method == 'textDocument/rename' then
@@ -428,6 +439,30 @@ h.run_test('answer_for_a_closed_notebook_is_dropped', function()
   h.assert_eq(state.shadow_buf, nil)
   h.assert_eq(#vim.diagnostic.get(), 0)
 end)
+
+for _, command in ipairs({ 'bdelete!', 'bwipeout!' }) do
+  h.run_test('closed_notebook_leaves_the_lists_of_diagnostics, ' .. command, function()
+    for _, in_cell in ipairs({ false, true }) do
+      local other = open({ 'bad0' })
+      settle()
+      vim.cmd('vsplit')
+      local state = open({ 'bad1', 'x = bad2' })
+      settle()
+      h.assert_eq(#vim.diagnostic.get(), 3, 'Before closing')
+      if in_cell then
+        goto_cell(state, 1)
+        h.feedkeys('<CR>')
+      end
+      h.feedkeys(':' .. command .. ' ' .. state.facade_buf .. '<CR>')
+      vim.wait(50)
+      vim.diagnostic.setqflist({ open = false })
+      local listed = vim.tbl_map(function(item) return item.bufnr .. ': ' .. item.text end, vim.fn.getqflist())
+      h.assert_eq(table.concat(listed, ', '), other.facade_buf .. ': bad0', in_cell and 'With an open cell' or 'In the notebook')
+      vim.cmd('only')
+      h.close_all_notebooks()
+    end
+  end)
+end
 
 h.run_test('diagnostics_go_when_the_server_stops', function()
   for _, pull in ipairs({ true, false }) do
@@ -801,22 +836,77 @@ h.run_test('edits_that_move_code_to_another_cell_across_a_magic_are_refused', fu
   end
 end)
 
-h.run_test('completions_that_would_change_a_magic_are_not_offered', function()
+h.run_test('code_action_for_all_cells_changes_all_or_none', function()
+  local config = require('ipynb.config').get()
+  config.codeActions.fake = { ['source.fixAll'] = 'whole_notebook' }
+  local sources = { 'a=1', '# text', '%who\nb=2', 'c=3' }
+  for what, case in pairs({
+    ['Every cell'] = { function(line) return (line:gsub('=', ' = ')) end, nil, { 'a = 1', '# text', '%who\nb = 2', 'c = 3' } },
+    ['A magic in the second cell'] = { function(line)
+      return line:find('^eval') and 'pass' or line:gsub('=', ' = ')
+    end, 'This would change a magic' },
+    ['Code that moves across a magic'] = { function(line)
+      return line == 'a=1' and 'c=3' or line == 'c=3' and 'a=1' or line
+    end, 'This would change a magic' },
+    ['What stands between two cells is gone'] = { function(line)
+      return line:find('ipynb cell 4', 1, true) and '' or line:gsub('=', ' = ')
+    end, 'Edit would remove a cell boundary' },
+    ['It is there twice'] = { function(line)
+      return line:find('ipynb cell 4', 1, true) and line .. '\n' .. line or line:gsub('=', ' = ')
+    end, 'Edit would move code to another cell' },
+    ['A change in the meantime'] = { function(line) return (line:gsub('=', ' = ')) end, 'The notebook changed',
+      { 'a=1', '# text', '%who\nb=2', 'c=3typed' }, 'Atyped<Esc>' },
+  }) do
+    local change, message, result, keys = unpack(case, 1, 4)
+    local state = open(sources, { action = function(lines) return vim.tbl_map(change, lines) end })
+    goto_cell(state, 4)
+    h.feedkeys('<CR>')
+    vim.lsp.buf.code_action({ context = { only = { 'source.fixAll' } }, apply = true })
+    if keys then type_keys(keys) end
+    h.assert_true(vim.wait(2000, function()
+      return #messages > 0 or state.cells[1].source ~= sources[1]
+    end), what .. ': expected a message or a change')
+    h.assert_eq((messages[1] or ''):sub(1, #(message or 'x')), message or '', what)
+    for i, cell in ipairs(state.cells) do h.assert_eq(cell.source, (result or sources)[i], what .. ', cell ' .. i) end
+    h.assert_eq(h.get_edit_buffer_content(), (result or sources)[4], what .. ', in the cell')
+    if not message then
+      h.undo()
+      for i, cell in ipairs(state.cells) do h.assert_eq(cell.source, sources[i], 'After one undo, cell ' .. i) end
+    end
+    h.close_all_notebooks()
+  end
+  config.codeActions.fake = nil
+end)
+
+h.run_test('imports_of_completions_go_below_the_magics_at_the_top', function()
+  -- The server offers an import above each line. The result is the line of the cell to which it goes instead.
   for source, offered in pairs({
-    ['%who\nx'] = '1 2', -- before the magic, before the code
-    ['!ls \\\n  -l\nx'] = '1 3', -- not inside the magic
-    ['%%time\nx'] = '2', -- the cell magic has to stay at the top
+    ['x = 1\ny'] = '1 2',
+    ['%who\nx'] = '2 2',
+    ['!pip install \\\n  y\nx'] = '3 3 3',
+    ['%%time\nx'] = '2 2',
+    ['%who\n\n# comment\n!ls\nx'] = '5 5 5 5 5',
+    ['%who\ny\n!ls\nx'] = '2 2 4 4',
+    ['%time y = 1\nx'] = '1 2', -- the code in it can need the import
   }) do
     open({ source })
     h.enter_cell(1)
     h.feedkeys('G')
-    local labels
+    local rows
     local params = vim.lsp.util.make_position_params(0, 'utf-16')
     vim.lsp.get_clients({ bufnr = 0 })[1]:request('textDocument/completion', params, function(_, items)
-      labels = vim.tbl_map(function(item) return item.label end, items)
+      rows = vim.tbl_map(function(item) return item.additionalTextEdits[1].range.start.line + 1 end, items)
     end, 0)
-    h.assert_true(vim.wait(2000, function() return labels ~= nil end), 'Expected an answer')
-    h.assert_eq(table.concat(labels, ' '), offered, source)
+    h.assert_true(vim.wait(2000, function() return rows ~= nil end), 'Expected an answer')
+    h.assert_eq(table.concat(rows, ' '), offered, source)
+
+    -- Some servers send the import only when the item is chosen
+    local resolved
+    vim.lsp.get_clients({ bufnr = 0 })[1]:request('completionItem/resolve', { label = '1' }, function(_, item)
+      resolved = item
+    end, 0)
+    h.assert_true(vim.wait(2000, function() return resolved ~= nil end), 'Expected an answer')
+    h.assert_eq(tostring(resolved.additionalTextEdits[1].range.start.line + 1), offered:match('%d'), source .. ', resolved')
     h.close_all_notebooks()
   end
 end)
