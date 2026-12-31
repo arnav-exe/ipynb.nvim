@@ -1,5 +1,6 @@
 -- :NotebookSetKernel and :NotebookCreate must take the language from the
 -- installed kernelspec. A kernel's name does not tell it: conda-ml is Python.
+-- The next start or restart must then give that kernel.
 -- Uses kernelspecs in a temporary JUPYTER_PATH, and starts no kernels.
 -- Run: nvim --headless -u tests/minimal_init.lua -l tests/test_set_kernel.lua
 
@@ -140,6 +141,105 @@ h.run_test('a_kernel_chosen_during_a_start_keeps_its_language', function()
   assert(vim.wait(5000, function() return state.kernel.connected end, 10), 'The first kernel should start')
   vim.wait(100)
   check('stats', 'R stats', 'r')
+end)
+
+---Stands in for Python: a bridge that starts any kernel, or connects to one, at once. It writes what
+---it is asked to do to <path>.log, and "end" when it is told to end.
+local function fake_python()
+  local python = vim.fn.tempname()
+  vim.fn.writefile({
+    '#!/bin/sh',
+    'while read -r line; do',
+    [[  name=$(echo "$line" | sed -n 's/.*"kernel_name": *"\([^"]*\)".*/\1/p')]],
+    [[  action=$(echo "$line" | sed -n 's/.*"action": *"\([^"]*\)".*/\1/p')]],
+    '  echo "$action $name" >> "$0.log"',
+    '  case $action in',
+    [[    start) echo '{"type":"kernel_started","kernel_name":"'$name'","kernel_id":"x","language":"python"}' ;;]],
+    [[    connect) echo '{"type":"kernel_connected"}' ;;]],
+    [[    restart) echo '{"type":"restarted"}' ;;]],
+    '  esac',
+    'done',
+    'echo end >> "$0.log"',
+  }, python)
+  vim.fn.setfperm(python, 'rwx------')
+  return python
+end
+
+---Wait until the bridge was asked to do this, and nothing else.
+local function wait_asked(python, expected)
+  local function asked()
+    return vim.fn.filereadable(python .. '.log') == 1
+      and table.concat(vim.iter(vim.fn.readfile(python .. '.log')):map(vim.trim):totable(), ', ') or ''
+  end
+  vim.wait(5000, function() return asked() == expected end, 10)
+  vim.wait(200)
+  h.assert_eq(asked(), expected)
+end
+
+local function wait_connected(state)
+  assert(vim.wait(5000, function() return state.kernel and state.kernel.connected end, 10), 'The kernel should start')
+end
+
+h.run_test('a_restart_starts_the_kernel_that_was_chosen', function()
+  local state, python = open(), fake_python()
+  vim.cmd('NotebookKernelStart ' .. python)
+  wait_connected(state)
+  h.assert_eq(set('NotebookSetKernel python3'), 'Kernel set to: python3 (language: python)')
+  vim.cmd('NotebookKernelRestart')
+  wait_asked(python, 'start python3, restart')
+
+  h.assert_eq(set('NotebookSetKernel conda-ml'), 'Kernel set to: conda-ml (language: python). '
+    .. 'python3 keeps running until :NotebookKernelRestart, which clears the variables')
+  h.assert_true(state.kernel.connected, 'The kernel should not be ended without a restart')
+  wait_asked(python, 'start python3, restart')
+  vim.cmd('NotebookKernelRestart')
+  vim.cmd('NotebookExecuteCell') -- waits for the new kernel
+  wait_asked(python, 'start python3, restart, end, start conda-ml, execute')
+  h.assert_eq(state.kernel.kernel_name, 'conda-ml')
+  vim.cmd('NotebookKernelRestart')
+  wait_asked(python, 'start python3, restart, end, start conda-ml, execute, restart')
+end)
+
+h.run_test('a_restart_during_a_start_starts_the_kernel_that_was_chosen', function()
+  local state, python = open(), fake_python()
+  set('NotebookSetKernel conda-ml')
+  vim.cmd('NotebookKernelStart ' .. python)
+  vim.cmd('NotebookSetKernel python3')
+  vim.cmd('NotebookKernelRestart')
+  wait_connected(state)
+  vim.wait(200)
+  h.assert_eq(state.kernel.kernel_name, 'python3')
+end)
+
+h.run_test('a_kernel_is_started_right_after_it_was_chosen', function()
+  local state, python = open(), fake_python()
+  vim.cmd('NotebookSetKernel conda-ml')
+  vim.cmd('NotebookKernelStart ' .. python)
+  wait_asked(python, 'start conda-ml')
+  assert(vim.wait(20000, function() return state.metadata.kernelspec.name == 'conda-ml' end, 10))
+  h.assert_eq(messages[#messages], 'Kernel set to: conda-ml (language: python)')
+end)
+
+h.run_test('a_connected_kernel_is_never_restarted', function()
+  local state, python = open(), fake_python()
+  config.kernel.python_path = python
+  -- Also not while the notebook connects to it, and not because another kernel was chosen
+  vim.cmd('NotebookKernelConnect kernel.json')
+  config.kernel.python_path = procs.python
+  messages = {}
+  vim.cmd('NotebookKernelRestart')
+  assert(messages[#messages]:find("^Can't restart this kernel"), vim.inspect(messages))
+  wait_connected(state)
+  local text = set('NotebookSetKernel conda-ml')
+  assert(text:find('stays connected to its present kernel until :NotebookKernelShutdown$'), text)
+  vim.cmd('NotebookKernelRestart')
+  assert(messages[#messages]:find("^Can't restart this kernel"), vim.inspect(messages))
+  wait_asked(python, 'connect')
+
+  -- After a shutdown, a restart starts a kernel of its own as usual.
+  vim.cmd('NotebookKernelShutdown')
+  vim.cmd('NotebookKernelRestart')
+  wait_asked(python, 'connect, end, start conda-ml')
 end)
 
 if h.summary() then

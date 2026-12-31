@@ -996,11 +996,27 @@ function M.set_kernel_name(state, kernel_name, spec)
   -- Refresh visuals to update cell borders with new language
   require('ipynb.visuals').render_all(state)
 
-  vim.notify('Kernel set to: ' .. kernel_name .. ' (language: ' .. (lang or vim.b[state.facade_buf].ipynb_language) .. ')', vim.log.levels.INFO)
+  local text = 'Kernel set to: ' .. kernel_name .. ' (language: ' .. (lang or vim.b[state.facade_buf].ipynb_language) .. ')'
+  local kernel = state.kernel
+  if kernel and (kernel.connected or kernel.starting) then
+    if kernel.attached then
+      text = text .. '. The notebook stays connected to its present kernel until :NotebookKernelShutdown'
+    elseif kernel.kernel_name ~= kernel_name then
+      text = text .. ('. %s keeps running until :NotebookKernelRestart, which clears the variables'):format(kernel.kernel_name)
+    end
+  end
+  vim.notify(text, vim.log.levels.INFO)
 
   -- It waited for the kernel of a new notebook
   state.choosing_kernel = nil
   M.auto_connect(state)
+end
+
+---Kernel that the next start gives, which :NotebookSetKernel may still be looking up
+---@param state NotebookState
+---@return string kernel_name
+local function chosen_kernel(state)
+  return state.choosing_kernel or M.get_kernel_name(state)
 end
 
 ---Connect to a Jupyter kernel
@@ -1039,7 +1055,11 @@ function M.connect(state, opts)
   state.kernel.attached = opts.connection_file ~= nil
 
   local job = state.kernel.job_id
-  local kernel_name = M.get_kernel_name(state)
+  local kernel_name = chosen_kernel(state)
+  if state.kernel.kernel_name ~= kernel_name then
+    state.kernel.kernel_name = kernel_name
+    state.kernel.language = nil
+  end
 
   vim.defer_fn(function()
     -- This start failed or was shut down; the current bridge may belong to a newer one.
@@ -1196,12 +1216,13 @@ function M.restart(state, clear_outputs)
       require("ipynb.state").mark_if_unsaved(state)
       require("ipynb.visuals").render_all(state)
     end
-    if state.kernel.job_id and not state.kernel.lost then
+    if state.kernel.job_id and not state.kernel.lost and state.kernel.kernel_name == chosen_kernel(state) then
       drop_inspections(state)
       state.kernel.restarts = state.kernel.restarts or {}
       table.insert(state.kernel.restarts, state.kernel.last_run or 0)
       send_command(state, { action = "restart" })
-    else -- it died, was shut down or is out of reach
+    else -- it died, was shut down or is out of reach, or another kernel was chosen
+      M.shutdown(state)
       M.connect(state, { python_path = state.kernel.python_path })
     end
   end

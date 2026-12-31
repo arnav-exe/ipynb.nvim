@@ -78,7 +78,7 @@ local M = {}
 ---@field edit_state EditState|nil
 ---@field reference_origin {edit: EditState}|nil Lookup that originated in a cell editor
 ---@field kernel table|nil Kernel connection, nil until the first start
----@field choosing_kernel boolean|nil Whether :NotebookCreate still has to set the kernel, so that none is started yet
+---@field choosing_kernel string|nil Kernel that :NotebookSetKernel or :NotebookCreate has yet to set, because Jupyter is still asked for its language. None is started automatically yet
 ---@field metadata table Notebook-level metadata
 ---@field metadata_unsaved boolean|nil Kernel was set since the notebook was last saved
 ---@field reload_failed boolean|nil The file could not be read again, so this is not what it holds

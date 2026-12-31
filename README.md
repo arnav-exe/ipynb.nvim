@@ -233,7 +233,7 @@ Or change an existing notebook's kernel with `:NotebookSetKernel`:
 :NotebookSetKernel python3
 ```
 
-This updates the notebook metadata and re-attaches the appropriate LSP.
+This updates the notebook metadata and re-attaches the appropriate LSP. A kernel that is running keeps running, with its variables, until you restart: `:NotebookKernelRestart` ends it and starts the one you chose.
 
 **Requirements per language:**
 
