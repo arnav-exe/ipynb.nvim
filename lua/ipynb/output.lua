@@ -977,8 +977,16 @@ end
 function M.render_all(state)
   vim.api.nvim_buf_clear_namespace(state.facade_buf, output_ns, 0, -1)
   -- Ids start again from 1 now, so an id from before can name another cell's new mark
+  local cell_ids = {}
   for _, cell in ipairs(state.cells) do
     cell.output_extmark = nil
+    cell_ids[cell.id] = true
+  end
+  -- A cell that undo took away must not keep the ids of its figures, or pasting it again takes new ones
+  for cell_id in pairs(state.images or {}) do
+    if not cell_ids[cell_id] then
+      require('ipynb.images').clear_images(state, cell_id)
+    end
   end
   -- Render each cell's outputs fully (including images) before moving to next cell
   -- This maintains correct text/image interleaving within each cell
