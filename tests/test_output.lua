@@ -467,6 +467,20 @@ h.run_test('output_is_drawn_again_after_a_figure_raised_an_error', function()
   end)
 end)
 
+---What is drawn of an output with more than 200 numbered lines
+---@param text string In front of each number
+---@param count number
+---@param notice string|nil Row that says how much is missing
+local function long_output(text, count, notice)
+  local rows = {}
+  for i = 1, count do
+    if i <= 20 or i > count - 20 then rows[#rows + 1] = text .. i end
+    if i == 20 then rows[#rows + 1] = ('┄┄┄ %d lines hidden, <leader>ko shows them ┄┄┄'):format(count - 40) end
+    if i == 20 then rows[#rows + 1] = notice end
+  end
+  return table.concat(rows, '/')
+end
+
 ---Start a stand-in for the kernel bridge
 ---@return fun(cell_id: string, message: table) deliver Passes on an output message, which is handled when the event loop runs
 local function connect(state)
@@ -513,7 +527,8 @@ h.run_test('output_in_many_pieces_is_drawn_a_few_times', function()
 
     h.assert_true(draws >= 1 and draws <= allowed, ('Drawn %d times, %.1f allowed'):format(draws, allowed))
     h.assert_eq(state.cells[1].outputs[1].text, table.concat(text))
-    wait_until_drawn(state, table.concat(text):gsub('\n$', ''):gsub('\n', '/') .. ', B', 'The last piece should appear')
+    local expected = ending == '\n' and long_output('piece ', 1000) or table.concat(text)
+    wait_until_drawn(state, expected .. ', B', 'The last piece should appear')
     h.close_all_notebooks()
   end
 end)
@@ -783,12 +798,10 @@ h.run_test('figure_followed_by_thousands_of_pieces', function()
     local deliver = connect(state)
     h.feedkeys('\\kc')
     deliver('cell-1', figure)
-    local rows = { 'FIGURE' }
     for i = 1, 3000 do
       deliver('cell-1', stream('stdout', 'piece ' .. i .. '\n'))
-      rows[i + 1] = 'piece ' .. i
     end
-    wait_until_drawn(state, table.concat(rows, '/') .. ', B')
+    wait_until_drawn(state, 'FIGURE/' .. long_output('piece ', 3000) .. ', B')
   end)
 end)
 
@@ -965,6 +978,261 @@ h.run_test('cleared_output_leaves_the_screen_when_it_ran_past_the_window', funct
     h.assert_eq(#state.cells[2].outputs, 0)
     h.close_all_notebooks()
   end
+end)
+
+---Get numbered lines
+local function numbered(text, first, last)
+  local lines = {}
+  for i = first, last do lines[#lines + 1] = text .. i .. '\n' end
+  return table.concat(lines)
+end
+
+h.run_test('only_the_first_and_last_lines_of_a_long_output_are_drawn', function()
+  local lines = numbered('line ', 1, 201)
+  local state = open_with_outputs({
+    numbered('line ', 1, 200), lines,
+    { output_type = 'execute_result', metadata = vim.empty_dict(), data = { ['text/plain'] = lines } },
+    { output_type = 'error', ename = 'E', evalue = 'line 1', traceback = { (lines:gsub('^line 1\n', ''):gsub('^', '\27[31m')) } },
+    ('é'):rep(100000),
+  })
+  local rows = vim.split(drawn(state), ', ')
+  h.assert_eq(rows[1], (numbered('line ', 1, 200):gsub('\n', '/'):gsub('/$', '')), '200 lines are drawn')
+  h.assert_eq(rows[2] .. ', ' .. rows[3], long_output('line ', 201))
+  local result = rows[4] .. ', ' .. rows[5]
+  h.assert_eq(result, 'Out: ' .. long_output('line ', 201):gsub('/line', '/     line'))
+  h.assert_eq(rows[6] .. ', ' .. rows[7], 'E: ' .. long_output('line ', 201))
+  h.assert_true(#rows[8] < 11000, 'The part of a row that fits in no window should not be drawn')
+  h.assert_true(rows[8]:find('^[é]+$') ~= nil and vim.fn.strchars(rows[8]) * 2 == #rows[8], 'A character was cut in half')
+
+  for cell, expected in pairs({ [2] = lines, [3] = lines, [5] = ('é'):rep(100000) }) do
+    vim.api.nvim_win_set_cursor(0, { require('ipynb.cells').get_content_range(state, cell) + 1, 0 })
+    local shown, copied = output_window()
+    h.assert_eq(copied, (expected:gsub('\n$', '')), 'Y should copy all of it')
+    if cell == 3 then expected = 'Out: ' .. expected:gsub('\n', '\n     '):gsub(' +$', '') end
+    h.assert_eq(shown, (expected:gsub('\n$', ''):gsub('\n', '/')), 'The output window should show all of it')
+  end
+end)
+
+h.run_test('hidden_lines_name_the_command_if_there_is_no_key', function()
+  local keymaps = require('ipynb.config').get().keymaps
+  local key = keymaps.open_output
+  for _, disabled in ipairs({ false, '' }) do
+    keymaps.open_output = disabled
+    local state = open_with_outputs({ numbered('line ', 1, 201) })
+    keymaps.open_output = key
+    h.assert_eq(drawn(state), (long_output('line ', 201):gsub('<leader>ko', ':NotebookOutput')))
+  end
+end)
+
+h.run_test('output_window_shows_hidden_text_and_figures_in_order', function()
+  with_slow_images(function()
+    local state = open_with_outputs({ numbered('a', 1, 300) })
+    receive(state, 1, figure)
+    receive(state, 1, stream('stdout', 'between'))
+    receive(state, 1, figure)
+    receive(state, 1, stream('stdout', numbered('b', 1, 400)))
+    h.assert_eq(drawn(state), long_output('a', 300) .. '/FIGURE/between/FIGURE/' .. long_output('b', 400))
+
+    h.feedkeys('\\ko')
+    local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    local groups = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace('notebook_outputs'), 0, -1, { details = true })) do
+      groups[#groups + 1] = (mark[2] + 1) .. ' ' .. mark[4].hl_group:gsub('%d+', '')
+    end
+    h.feedkeys('q')
+    h.assert_eq(table.concat(groups, ', '), '1 IpynbOutput, 301 IpynbImage, 302 IpynbOutput, 303 IpynbImage, 304 IpynbOutput')
+    lines[301], lines[303] = 'FIGURE', 'FIGURE'
+    h.assert_eq(table.concat(lines, '\n') .. '\n', numbered('a', 1, 300) .. 'FIGURE\nbetween\nFIGURE\n' .. numbered('b', 1, 400))
+  end)
+end)
+
+---Add up what a cell keeps and what it says is missing
+---@return number lines, number bytes, number outputs, number notices
+local function printed(cell)
+  local lines, bytes, outputs, notices = 0, 0, 0, 0
+  for _, out in ipairs(cell.outputs) do
+    local missing = out.output_type == 'stream' and out.text:match('^%[Too much output. Missing here: (.*)%]\n$')
+    if missing then
+      notices = notices + 1
+      lines = lines + (missing:match('(%d+) lines') or 0)
+      bytes = bytes + (missing:match('([%d.]+) MB') or 0) * 1e6
+      outputs = outputs + (missing:match('(%d+) outputs') or 0)
+    elseif out.output_type == 'stream' then
+      lines = lines + select(2, out.text:gsub('\n', ''))
+      bytes = bytes + #out.text
+    else
+      outputs = outputs + 1
+    end
+  end
+  return lines, bytes, outputs, notices
+end
+
+---Get what a cell has printed, from one of its outputs on
+local function text_from(cell, first)
+  local texts = {}
+  for i = first, #cell.outputs do texts[#texts + 1] = cell.outputs[i].text end
+  return table.concat(texts)
+end
+
+h.run_test('a_cell_that_prints_without_end_keeps_the_start_and_the_end', function()
+  local cell, count = {}, 0
+  for _ = 1, 25 do
+    -- The last line of each piece is not complete
+    local piece = (count == 0 and '' or '\n') .. numbered('', count + 1, count + 50000):sub(1, -2)
+    output.append_output(cell, stream('stdout', piece))
+    count = count + 50000
+    if count == 1000000 then
+      h.assert_eq(text_from(cell, 1), (numbered('', 1, count):sub(1, -2)), 'A million lines should be complete')
+      h.assert_false(output.is_cut(cell))
+    end
+    if count == 150000 then h.assert_eq(#cell.outputs, 1) end
+  end
+  h.assert_true(output.is_cut(cell))
+  local lines, _, _, notices = printed(cell)
+  h.assert_eq(notices, 1)
+  h.assert_eq(lines, count - 1, 'Every line should be there or be counted as missing')
+  h.assert_eq(cell.outputs[1].text:sub(1, 4), '1\n2\n')
+  local notice = 1
+  while cell.outputs[notice].name ~= 'stderr' do notice = notice + 1 end
+  local kept_end = text_from(cell, notice + 1)
+  local first = tonumber(kept_end:match('^%d+'))
+  h.assert_eq(kept_end, (numbered('', first, count):sub(1, -2)), 'The end should have no gap')
+  h.assert_true(count - first > 40000, 'More than 40000 lines of the end should be kept')
+end)
+
+h.run_test('every_kind_of_endless_output_is_cut_once', function()
+  local wide = ('é'):rep(500) .. '\n'
+  for name, case in pairs({
+    ['wide lines'] = { times = 60, message = function() return stream('stdout', wide:rep(1000)) end, bytes = 60 * 1001000 },
+    ['one line'] = { times = 60, message = function() return stream('stdout', ('é'):rep(500000)) end, bytes = 60 * 1000000 },
+    ['both streams'] = { times = 12000, message = function(i) return stream(i % 2 == 0 and 'stdout' or 'stderr', 'x\n') end, lines = 12000 },
+    ['displays'] = { times = 12000, message = function(i)
+      return { output_type = 'display_data', data = { ['text/plain'] = tostring(i) }, metadata = {} }
+    end, outputs = 12000 },
+    ['figures'] = { times = 300, message = function()
+      return { output_type = 'display_data', data = { ['image/png'] = ('A'):rep(1000000) .. math.random() }, metadata = {} }
+    end, outputs = 300 },
+  }) do
+    local cell = {}
+    for i = 1, case.times do output.append_output(cell, case.message(i)) end
+    output.append_output(cell, { output_type = 'error', ename = 'KeyboardInterrupt', evalue = '', traceback = {} })
+    local lines, bytes, outputs, notices = printed(cell)
+    h.assert_eq(notices, 1, name)
+    h.assert_eq(cell.outputs[#cell.outputs].ename, 'KeyboardInterrupt', name)
+    h.assert_eq(outputs - 1, case.outputs or 0, name)
+    if case.lines then h.assert_eq(lines, case.lines, name) end
+    if case.bytes then h.assert_true(math.abs(bytes - case.bytes) < 60000, ('%s: %d bytes'):format(name, bytes)) end
+    local size = #vim.json.encode(cell.outputs)
+    h.assert_true(size < 130e6 and (name == 'figures' or size < 30e6), ('%s: %d bytes are kept'):format(name, size))
+    for _, out in ipairs(cell.outputs) do
+      if out.output_type == 'stream' then h.assert_eq(vim.str_utf_pos(out.text:sub(1, 2))[1], 1, name) end
+    end
+  end
+end)
+
+h.run_test('a_progress_bar_after_too_much_output_stays_on_one_row', function()
+  local cell = {}
+  output.append_output(cell, stream('stderr', ('\n'):rep(1000001) .. '  0%'))
+  for percent = 1, 100 do output.append_output(cell, stream('stderr', ('\r%3d%%'):format(percent))) end
+  h.assert_eq(#cell.outputs, 2)
+  h.assert_eq(cell.outputs[2].text, '100%')
+end)
+
+h.run_test('what_the_bridge_dropped_is_counted_and_shown', function()
+  local state = open_with_outputs({ 'A' })
+  local cell = state.cells[1]
+  h.feedkeys('\\kc')
+  output.append_output(cell, stream('stdout', numbered('start ', 1, 300)))
+  output.append_output(cell, stream('stdout', 'half a line, more\n' .. numbered('middle ', 1, 5)), { lines = 41, text = 1500000 })
+  output.append_output(cell, stream('stderr', numbered('end ', 1, 300)), { lines = 100, text = 500000, outputs = 7 })
+  output.render_outputs(state, 1)
+  local notice = '[Too much output. Missing here: 7 outputs, 148 lines, 2.0 MB of text]'
+  local rows = vim.split(drawn(state), '/')
+  h.assert_eq(#rows, 42)
+  h.assert_eq(rows[21], '┄┄┄ 560 lines hidden, <leader>ko shows them ┄┄┄')
+  h.assert_eq(rows[22], notice)
+  h.assert_eq(rows[42], 'end 300')
+  h.assert_eq(#cell.outputs, 3, 'There should be one notice, which nothing is added to')
+
+  vim.cmd('silent write')
+  local saved = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).cells[1].outputs
+  h.assert_eq(saved[2].text, notice .. '\n')
+  h.feedkeys('\\kc')
+  output.append_output(cell, stream('stdout', 'next run'))
+  output.render_outputs(state, 1)
+  h.assert_eq(drawn(state), 'next run')
+end)
+
+h.run_test('long_text_goes_on_in_a_new_output_only_after_a_whole_line', function()
+  local cell = {}
+  for _ = 1, 100 do output.append_output(cell, stream('stdout', ('x'):rep(99999) .. '\n')) end
+  h.assert_eq(#cell.outputs, 3)
+  h.assert_eq(text_from(cell, 1), (('x'):rep(99999) .. '\n'):rep(100))
+  h.assert_eq(cell.outputs[1].text:sub(-2), 'x\n')
+
+  cell = { outputs = { stream('stdout', 'first\n') } }
+  for i = 1, 100 do output.append_output(cell, stream('stdout', ('x'):rep(i < 100 and 100000 or 5))) end
+  h.assert_eq(table.concat(output.build_output_text(cell), '/'), 'first/' .. ('x'):rep(9900005), 'A line should stay whole')
+end)
+
+h.run_test('nothing_is_said_to_be_missing_while_everything_is_there', function()
+  local cell = {}
+  output.append_output(cell, stream('stdout', ('\n'):rep(1000001)))
+  output.append_output(cell, { output_type = 'display_data', data = { ['image/png'] = ('A'):rep(20000000) }, metadata = {} })
+  h.assert_eq(#cell.outputs, 2)
+  output.append_output(cell, stream('stdout', 'after the figure\n'))
+  h.assert_eq(#cell.outputs, 3)
+  h.assert_eq(cell.outputs[3].text, 'after the figure\n')
+end)
+
+h.run_test('an_error_stays_when_a_thread_goes_on_printing', function()
+  local cell = {}
+  output.append_output(cell, stream('stdout', ('\n'):rep(1000001)))
+  output.append_output(cell, stream('stdout', 'before\n'))
+  output.append_output(cell, { output_type = 'error', ename = 'ValueError', evalue = '', traceback = {} })
+  for _ = 1, 20 do output.append_output(cell, stream('stdout', ('late\n'):rep(10000))) end
+  output.append_output(cell, stream('stdout', 'last\n'), { lines = 5, text = 25 })
+  local lines, _, outputs, notices = printed(cell)
+  h.assert_eq(notices, 1)
+  h.assert_eq(lines, 1000001 + 1 + 200000 + 5 + 1)
+  h.assert_eq(outputs, 1, 'The error should be there, and not be counted as missing')
+  h.assert_eq(#vim.tbl_filter(function(out) return out.ename == 'ValueError' end, cell.outputs), 1)
+end)
+
+h.run_test('the_end_is_kept_if_the_bridge_drops_output_before_the_cell_is_full', function()
+  local cell = {}
+  output.append_output(cell, stream('stdout', ('\n'):rep(900000)))
+  output.append_output(cell, stream('stdout', 'a\nb\n'), { lines = 10, text = 100 })
+  output.append_output(cell, stream('stdout', 'c\n'))
+  output.append_output(cell, { output_type = 'error', ename = 'KeyboardInterrupt', evalue = '', traceback = {} })
+  h.assert_eq(#cell.outputs, 4)
+  h.assert_eq(cell.outputs[3].text, 'b\nc\n')
+  h.assert_true(output.is_cut(cell))
+end)
+
+h.run_test('saved_progress_bars_show_only_their_last_state', function()
+  local bar = '\r  0%|          | 0/3\r 33%|###       | 1/3\r 67%|######    | 2/3\r100%|##########| 3/3\n'
+  for name, text in pairs({ string = bar, list = { bar:sub(1, 30), bar:sub(31) } }) do
+    local saved = { output_type = 'stream', name = 'stderr', text = text }
+    local state = open_with_outputs({ saved, 'a\r\nabc\b\bB\r\n' })
+    h.assert_eq(drawn(state), '100%|##########| 3/3, a/aB', name)
+    local shown, copied = output_window()
+    h.assert_eq(shown, '100%|##########| 3/3')
+    h.assert_eq(copied, '100%|##########| 3/3')
+    vim.bo.modified = true
+    vim.cmd('silent write')
+    local written = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).cells[1].outputs[1]
+    h.assert_true(vim.deep_equal(written, saved), 'The file should not change')
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('the_screen_follows_output_that_runs_past_the_window', function()
+  local state = open_with_outputs({ numbered('row ', 1, 100), 'B' })
+  h.assert_true(visible_rows() > 10, 'The output should be on screen')
+  state.cells[1].outputs = { stream('stdout', numbered('new ', 1, 100)) }
+  output.render_outputs(state, 1)
+  h.assert_eq(visible_rows(), 0, 'Old rows are still on screen')
 end)
 
 local success = h.summary()

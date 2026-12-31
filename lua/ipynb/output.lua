@@ -234,80 +234,336 @@ local function process_stream_text(stream, new_text)
   }
 end
 
+---@return StreamState
+local function new_stream()
+  return { text = '', line_start = 0, cursor = 0, line_style = '', unfinished = '' }
+end
+
+---Count the line breaks in a text
+---@param text string
+---@return number
+local function count_breaks(text)
+  local count, offset = 0, text:find('\n', 1, true)
+  while offset do
+    count, offset = count + 1, text:find('\n', offset + 1, true)
+  end
+  return count
+end
+
+-- A cell keeps this much output, and of what comes after it only the end. A cell that prints
+-- without end would otherwise use up the memory, and everything unsaved would be lost with Neovim.
+local MOST_KEPT = {
+  text = 24 * 2 ^ 20, -- printed text, in bytes
+  lines = 1000000, -- of printed text
+  data = 100 * 2 ^ 20, -- figures and other results, in bytes
+  outputs = 10000,
+}
+-- The end is this part of it, or up to twice as much
+local END_PART = 1 / 24
+-- Text that is longer than this part goes on in a new output, because adding to a text copies it
+local TEXT_PART = 1 / 6
+
+---@class KeptOutput
+---@field size table<string, number> What the outputs take. If there is an end, only those in it.
+---@field start number|nil Number of outputs in front of the end, which stay as they are. nil if nothing had to be cut yet.
+---@field notice Output|nil The output after those, which says how much is missing
+---@field missing table<string, number> How much that is
+---@field closed Output|nil The last output that no text may be added to
+
+-- By list of outputs, so a cell that is cleared starts again
+---@type table<Output[], KeptOutput>
+local kept_outputs = setmetatable({}, { __mode = 'k' })
+
+---@param size table<string, number>
+---@param change table<string, number>
+---@param sign number|nil -1 to subtract
+---@return table<string, number>
+local function add_size(size, change, sign)
+  local sum = {}
+  for what in pairs(MOST_KEPT) do
+    sum[what] = (size[what] or 0) + (sign or 1) * (change[what] or 0)
+  end
+  return sum
+end
+
+---Check if outputs take more than a part of what a cell keeps
+---@param size table<string, number>
+---@param part number
+---@return boolean
+local function exceeds(size, part)
+  for what, most in pairs(MOST_KEPT) do
+    if (size[what] or 0) > part * most then return true end
+  end
+  return false
+end
+
+---Get the length of all strings in the data of an output
+---@param data any
+---@return number
+local function data_size(data)
+  if type(data) ~= 'table' then return type(data) == 'string' and #data or 0 end
+  local size = 0
+  for _, value in pairs(data) do size = size + data_size(value) end
+  return size
+end
+
+---@param output Output
+---@return table<string, number>
+local function output_size(output)
+  if output.output_type ~= 'stream' then return { outputs = 1, data = data_size(output.data) } end
+  local text = to_string(output.text)
+  return { outputs = 1, text = #text, lines = count_breaks(text) }
+end
+
+---@param cell Cell
+---@return KeptOutput
+local function get_kept(cell)
+  local kept = kept_outputs[cell.outputs]
+  if not kept then
+    kept = { size = {}, missing = add_size({}, {}) }
+    for _, output in ipairs(cell.outputs) do kept.size = add_size(kept.size, output_size(output)) end
+    kept_outputs[cell.outputs] = kept
+  end
+  return kept
+end
+
+---Check if a cell has printed so much that only the end of what follows is kept
+---@param cell Cell
+---@return boolean
+function M.is_cut(cell)
+  local kept = kept_outputs[cell.outputs or {}]
+  return kept ~= nil and kept.start ~= nil
+end
+
+---Let the next text start a new output, so that the last one stays as it is. Its last line can
+---still change, like a progress bar, and moves to the new one, unless there is no other line.
+---@param cell Cell
+---@param kept KeptOutput
+---@return Output|nil output The new one, if there is an unfinished line
+local function close_last_output(cell, kept)
+  local last, stream = cell.outputs[#cell.outputs], cell._stream_state
+  kept.closed = last
+  if not stream or stream.line_start == 0 or stream.line_start == #stream.text then return end
+  local output = { output_type = 'stream', name = last.name, text = stream.text:sub(stream.line_start + 1) }
+  last.text = stream.text:sub(1, stream.line_start)
+  stream.text, stream.line_start = output.text, 0
+  table.insert(cell.outputs, output)
+  return output
+end
+
+---Remove the first outputs of the end of a cell, and count them as missing. An error stays:
+---a thread can go on printing after it.
+---@param cell Cell
+---@param kept KeptOutput
+---@param all boolean Whether to leave nothing of the end, instead of its last part
+local function cut_end(cell, kept, all)
+  local first = kept.start + (kept.notice and 2 or 1)
+  while cell.outputs[first] do
+    local size = output_size(cell.outputs[first])
+    local rest = add_size(kept.size, size, -1)
+    if not all and not exceeds(rest, END_PART) then break end
+    if cell.outputs[first].output_type == 'error' then
+      first = first + 1
+    else
+      kept.size = rest
+      if table.remove(cell.outputs, first).output_type == 'stream' then size.outputs = 0 end -- counted in lines
+      kept.missing = add_size(kept.missing, size)
+    end
+  end
+end
+
+---Say in the output how much of it is missing
+---@param cell Cell
+---@param kept KeptOutput
+local function update_notice(cell, kept)
+  local missing, parts = kept.missing, {}
+  if missing.outputs > 0 then table.insert(parts, ('%d outputs'):format(missing.outputs)) end
+  if missing.lines > 0 then table.insert(parts, ('%d lines'):format(missing.lines)) end
+  if missing.text > 0 then table.insert(parts, ('%.1f MB of text'):format(missing.text / 1e6)) end
+  if #parts == 0 then return end
+  if not kept.notice then
+    kept.notice = { output_type = 'stream', name = 'stderr' }
+    table.insert(cell.outputs, kept.start + 1, kept.notice)
+  end
+  kept.notice.text = '[Too much output. Missing here: ' .. table.concat(parts, ', ') .. ']\n'
+end
+
 ---Append an output to a cell, coalescing adjacent streams of the same kind.
 ---Carriage returns update the current logical line, matching Jupyter frontend
 ---behavior for progress bars and other terminal-style stream output.
 ---@param cell Cell
 ---@param output Output
-function M.append_output(cell, output)
+---@param missing table<string, number>|nil What the bridge dropped before this output, because Neovim was busy
+function M.append_output(cell, output, missing)
   cell.outputs = cell.outputs or {}
   cell.outputs_unsaved = true
+
+  local kept = get_kept(cell)
+  if missing then
+    kept.start = kept.start or #cell.outputs
+    cut_end(cell, kept, true)
+    kept.size = {}
+    cell._stream_state = nil
+    kept.missing = add_size(kept.missing, missing)
+    local line, rest = to_string(output.text):match('^([^\n]*\n)(.+)')
+    if line then -- its start is missing
+      output.text = rest
+      kept.missing = add_size(kept.missing, { text = #line, lines = 1 })
+    end
+    update_notice(cell, kept)
+  end
 
   if output.output_type ~= 'stream' then
     table.insert(cell.outputs, output)
     cell._stream_state = nil
-    return
-  end
-
-  local previous = cell.outputs[#cell.outputs]
-  local can_coalesce = previous
-    and previous.output_type == 'stream'
-    and previous.name == output.name
-
-  local stream_state = { text = '', line_start = 0, cursor = 0, line_style = '', unfinished = '' }
-  if can_coalesce then
-    local text = to_string(previous.text)
-    if cell._stream_state and cell._stream_state.text == text then
-      stream_state = cell._stream_state
-    else
-      -- Recover sensibly for pre-existing output or transient state loss.
-      stream_state = process_stream_text(stream_state, text)
-    end
+    kept.size = add_size(kept.size, output_size(output))
   else
-    previous = output
-    table.insert(cell.outputs, output)
+    local previous = cell.outputs[#cell.outputs]
+    local can_coalesce = previous
+      and previous.output_type == 'stream'
+      and previous.name == output.name
+      and previous ~= kept.notice
+      and previous ~= kept.closed
+
+    local stream_state = new_stream()
+    if can_coalesce then
+      local text = to_string(previous.text)
+      if cell._stream_state and cell._stream_state.text == text then
+        stream_state = cell._stream_state
+      else
+        -- Recover sensibly for pre-existing output or transient state loss.
+        stream_state = process_stream_text(stream_state, text)
+      end
+      kept.size = add_size(kept.size, { text = #text }, -1)
+    else
+      previous = output
+      table.insert(cell.outputs, output)
+      kept.size = add_size(kept.size, { outputs = 1 })
+    end
+
+    local printed = to_string(output.text)
+    cell._stream_state = process_stream_text(stream_state, printed)
+    previous.text = cell._stream_state.text
+    kept.size = add_size(kept.size, { text = #previous.text, lines = count_breaks(printed) })
   end
 
-  cell._stream_state = process_stream_text(stream_state, to_string(output.text))
-  previous.text = cell._stream_state.text
+  if not kept.start and exceeds(kept.size, 1) then
+    kept.start = #cell.outputs
+    local line = close_last_output(cell, kept)
+    kept.size = line and output_size(line) or {}
+  elseif cell._stream_state and (kept.start or cell._stream_state.line_start > 0) then
+    -- In the end, the outputs have to be so short that the first of them can be removed
+    local most = kept.start and END_PART / 2 or TEXT_PART
+    if exceeds(output_size(cell.outputs[#cell.outputs]), most) and close_last_output(cell, kept) then
+      kept.size = add_size(kept.size, { outputs = 1 })
+    end
+  end
+  if kept.start and exceeds(kept.size, 2 * END_PART) then
+    cut_end(cell, kept, false)
+    update_notice(cell, kept)
+  end
+end
+
+---@param text string
+---@return number
+local function count_rows(text)
+  -- A line break at the end (output formatting) does not start another row
+  return count_breaks(text) + (text:sub(-1) == '\n' and 0 or 1)
+end
+
+---Get some rows of a text, without escape sequences
+---@param text string
+---@param first number
+---@param last number
+---@param max_bytes number|nil Where to cut long rows
+---@return string[]
+local function get_rows(text, first, last, max_bytes)
+  local rows, start = {}, 1
+  for _ = 2, first do start = text:find('\n', start, true) + 1 end
+  for _ = first, last do
+    local line_end = text:find('\n', start, true) or #text + 1
+    local stop = line_end - 1
+    if max_bytes and stop - start >= max_bytes then
+      stop = start + max_bytes
+      stop = stop + vim.str_utf_start(text, stop) - 1 -- not in the middle of a character
+    end
+    rows[#rows + 1] = remove_escapes(text:sub(start, stop))
+    start = line_end + 1
+  end
+  return rows
 end
 
 ---Split output text into rows, without escape sequences (handles string or table)
 ---@param text string|table
 ---@return string[]
 local function to_rows(text)
-  text = remove_escapes(to_string(text))
-
-  -- Remove single trailing newline (output formatting), but preserve intentional blank lines
-  if text:sub(-1) == '\n' then
-    text = text:sub(1, -2)
-  end
-
-  return vim.split(text, '\n', { plain = true })
+  text = to_string(text)
+  return get_rows(text, 1, count_rows(text))
 end
 
----Helper to add text/plain data as virtual lines (handles string or table)
----@param lines table[] Virtual lines array to append to
----@param text_plain string|table The text/plain data
----@param prefix string|nil Optional prefix for first line (e.g., "Out: "), other lines are indented to match
----@param hl string|nil Highlight group
-local function add_text_plain_lines(lines, text_plain, prefix, hl)
-  prefix = prefix or ''
-  for _, line in ipairs(to_rows(text_plain)) do
-    table.insert(lines, { { prefix .. line, hl } })
-    prefix = (' '):rep(#prefix)
+-- What the text of a stream looks like, for as long as the text stays the same
+---@type table<Output, {source: string|table, text: string, rows: number}>
+local stream_texts = setmetatable({}, { __mode = 'k' })
+
+---Get the text of a stream as a terminal shows it. Programs like nbconvert save it as it was printed.
+---@param output Output
+---@return string text
+---@return number rows
+local function get_stream_text(output)
+  local known = stream_texts[output]
+  if not known or known.source ~= output.text then
+    local text = to_string(output.text)
+    if text:find('\r', 1, true) or text:find('\b', 1, true) then
+      text = process_stream_text(new_stream(), text).text
+    end
+    known = { source = output.text, text = text, rows = count_rows(text) }
+    stream_texts[output] = known
   end
+  return known.text, known.rows
 end
 
----Render a single output item as virtual line specs
+---@class OutputText
+---@field text string
+---@field rows number
+---@field prefix string|nil For the first row (e.g., "Out: "), other rows are indented to match
+---@field hl string Highlight group
+
+---Add text to the texts of an output (handles string or table)
+---@param texts OutputText[]
+---@param text string|table
+---@param prefix string|nil
+---@param hl string
+local function add_text(texts, text, prefix, hl)
+  text = to_string(text)
+  table.insert(texts, { text = text, rows = count_rows(text), prefix = prefix, hl = hl })
+end
+
+---Get some rows of a text as they are shown
+---@param text OutputText
+---@param first number
+---@param last number
+---@param max_bytes number|nil Where to cut long rows
+---@return string[]
+local function get_shown_rows(text, first, last, max_bytes)
+  local rows = get_rows(text.text, first, last, max_bytes)
+  if text.prefix then
+    for i, row in ipairs(rows) do
+      rows[i] = (first + i == 2 and text.prefix or (' '):rep(#text.prefix)) .. row
+    end
+  end
+  return rows
+end
+
+---Get what a single output item shows as text
 ---@param output table Output object
----@return table[] Virtual line specs
-function M.render_output(output)
-  local lines = {}
+---@return OutputText[]
+local function get_texts(output)
+  local texts = {}
   local images_mod = require('ipynb.images')
 
   if output.output_type == 'stream' then
-    add_text_plain_lines(lines, output.text, nil, 'IpynbOutput')
+    local text, rows = get_stream_text(output)
+    table.insert(texts, { text = text, rows = rows, hl = 'IpynbOutput' })
   elseif output.output_type == 'execute_result' then
     -- Check if this has image data
     local has_image = images_mod.get_image_data(output)
@@ -316,21 +572,21 @@ function M.render_output(output)
       -- Image will be rendered by snacks.nvim if available, skip text here to avoid extmark conflict
       local replacement = images_mod.get_replacement()
       if replacement then
-        table.insert(lines, { { replacement, 'Comment' } })
+        add_text(texts, replacement, nil, 'Comment')
       end
     else
       if output.data and output.data['text/plain'] then
-        add_text_plain_lines(lines, output.data['text/plain'], 'Out: ', 'IpynbOutput')
+        add_text(texts, output.data['text/plain'], 'Out: ', 'IpynbOutput')
       else
-        add_text_plain_lines(lines, vim.inspect(output.data), 'Out: ', 'IpynbOutput')
+        add_text(texts, vim.inspect(output.data), 'Out: ', 'IpynbOutput')
       end
     end
   elseif output.output_type == 'error' then
     local msg = (output.ename or 'Error') .. ': ' .. (output.evalue or 'Unknown error')
-    add_text_plain_lines(lines, msg, nil, 'IpynbOutputError')
+    add_text(texts, msg, nil, 'IpynbOutputError')
     -- Include traceback if available
     if output.traceback and #output.traceback > 0 then
-      add_text_plain_lines(lines, table.concat(output.traceback, '\n'), nil, 'IpynbOutputError')
+      add_text(texts, table.concat(output.traceback, '\n'), nil, 'IpynbOutputError')
     end
   elseif output.output_type == 'display_data' then
     -- Check if this has image data
@@ -342,21 +598,66 @@ function M.render_output(output)
       if not replacement then
         -- Show text/plain as caption above image (split by newlines)
         if output.data and output.data['text/plain'] then
-          add_text_plain_lines(lines, output.data['text/plain'], nil, 'IpynbOutput')
+          add_text(texts, output.data['text/plain'], nil, 'IpynbOutput')
         end
       else
-        table.insert(lines, { { replacement, 'Comment' } })
+        add_text(texts, replacement, nil, 'Comment')
       end
     else
       if output.data and output.data['text/plain'] then
-        add_text_plain_lines(lines, output.data['text/plain'], nil, 'IpynbOutput')
+        add_text(texts, output.data['text/plain'], nil, 'IpynbOutput')
       else
-        table.insert(lines, { { '[Display]', 'IpynbOutput' } })
+        add_text(texts, '[Display]', nil, 'IpynbOutput')
       end
     end
   end
 
-  return lines
+  return texts
+end
+
+-- Of text with more rows than this only the first and the last few are drawn. Each row needs memory,
+-- and Neovim cannot scroll through virtual lines anyway.
+local MAX_ROWS, SHOWN_ROWS = 200, 20
+-- Rows are cut after this many bytes, which is more than fits in a window
+local MAX_ROW_BYTES = 10000
+
+---Draw texts that follow each other as virtual lines
+---@param virt_lines table[] Virtual lines array to append to
+---@param texts OutputText[]
+---@param notice OutputText|nil One of them, a single row that is drawn even if those around it are not
+---@return boolean complete Whether everything was drawn
+local function draw_texts(virt_lines, texts, notice)
+  local function draw(first, last)
+    local before = 0 -- rows of the texts before this one
+    for _, text in ipairs(texts) do
+      local from, to = math.max(first - before, 1), math.min(last - before, text.rows)
+      if from <= to then
+        for _, row in ipairs(get_shown_rows(text, from, to, MAX_ROW_BYTES)) do
+          table.insert(virt_lines, { { row, text.hl } })
+        end
+      end
+      before = before + text.rows
+    end
+  end
+
+  local rows, bytes, notice_row = 0, 0, 0
+  for _, text in ipairs(texts) do
+    if text == notice then notice_row = rows + 1 end
+    rows, bytes = rows + text.rows, bytes + #text.text
+  end
+  if rows <= MAX_ROWS then
+    draw(1, rows)
+    return bytes <= MAX_ROW_BYTES
+  end
+  draw(1, SHOWN_ROWS)
+  local key = require('ipynb.config').get().keymaps.open_output
+  if not key or key == '' then key = ':NotebookOutput' end
+  table.insert(virt_lines, { { ('┄┄┄ %d lines hidden, %s shows them ┄┄┄'):format(rows - 2 * SHOWN_ROWS, key), 'Comment' } })
+  if notice_row > SHOWN_ROWS and notice_row <= rows - SHOWN_ROWS then
+    draw(notice_row, notice_row)
+  end
+  draw(rows - SHOWN_ROWS + 1, rows)
+  return false
 end
 
 ---Build plain text lines from cell outputs (for float buffer)
@@ -372,7 +673,7 @@ function M.build_output_text(cell)
 
   for _, output in ipairs(cell.outputs) do
     if output.output_type == 'stream' then
-      vim.list_extend(lines, to_rows(output.text))
+      vim.list_extend(lines, to_rows((get_stream_text(output))))
     elseif output.output_type == 'execute_result' then
       local has_image = images_mod.get_image_data(output)
       local replacement = has_image and images_mod.get_replacement()
@@ -420,7 +721,8 @@ local function draw_outputs(state, cell_idx)
   local _, end_line = cells_mod.get_cell_range(state, cell_idx)
 
   -- Clear old extmark for this cell
-  if cell.output_extmark then
+  local was_drawn = cell.output_extmark ~= nil
+  if was_drawn then
     pcall(vim.api.nvim_buf_del_extmark, state.facade_buf, output_ns, cell.output_extmark)
     cell.output_extmark = nil
   end
@@ -437,6 +739,17 @@ local function draw_outputs(state, cell_idx)
   -- Output separator
   table.insert(virt_lines, { { '┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄', 'IpynbBorder' } })
 
+  -- All text between two images is drawn together, because a cell can have thousands of outputs
+  local texts, blocks, notice = {}, 0, nil
+  local hidden_texts, kept = {}, kept_outputs[cell.outputs]
+  local function finish_texts()
+    if #texts > 0 then
+      blocks = blocks + 1
+      if not draw_texts(virt_lines, texts, notice) then hidden_texts[blocks] = texts end
+      texts = {}
+    end
+  end
+
   for _, output in ipairs(cell.outputs) do
     local has_image = images_mod.get_image_data(output)
 
@@ -445,24 +758,24 @@ local function draw_outputs(state, cell_idx)
       image_index = image_index + 1
       local img_lines, _ = images_mod.get_image_virt_lines(state, cell, output, image_index)
       if img_lines then
+        finish_texts()
         for _, line in ipairs(img_lines) do
           table.insert(virt_lines, line)
         end
       else
         -- Fallback if image loading failed
-        table.insert(virt_lines, { { '[Image failed to load]', 'Comment' } })
+        add_text(texts, '[Image failed to load]', nil, 'Comment')
       end
     elseif has_image and images_mod.is_available() then
       -- Terminal doesn't support placeholders, show placeholder text
-      table.insert(virt_lines, { { '[Image - placeholders not supported]', 'Comment' } })
+      add_text(texts, '[Image - placeholders not supported]', nil, 'Comment')
     else
-      -- Add text lines to virt_lines array
-      local rendered = M.render_output(output)
-      for _, line in ipairs(rendered) do
-        table.insert(virt_lines, line)
-      end
+      vim.list_extend(texts, get_texts(output))
+      if kept and output == kept.notice then notice = texts[#texts] end
     end
   end
+  finish_texts()
+  cell._hidden_texts = hidden_texts
 
   -- Create single extmark with all virt_lines (text + images interleaved)
   -- Order is guaranteed by array order
@@ -472,6 +785,10 @@ local function draw_outputs(state, cell_idx)
       undo_restore = false,
       strict = false,
     })
+    if was_drawn then
+      -- As in clear_outputs(), Neovim would leave the old rows on screen
+      require('ipynb.visuals').render_all(state, { cell_idx })
+    end
     require('ipynb.edit').refresh_after_output(state, cell_idx)
   end
 end
@@ -569,6 +886,7 @@ function M.clear_outputs(state, cell_idx)
   if cell.execution_state ~= 'busy' and cell.execution_state ~= 'queued' then
     cell.run = nil
   end
+  cell._hidden_texts = nil
   -- What has arrived but is not in the cell yet
   for _, msg in ipairs(state.kernel and state.kernel.waiting_outputs or {}) do
     msg.cleared = msg.cleared or msg.cell_id == cell.id
@@ -642,9 +960,10 @@ end
 ---Get the rows a cell's outputs render as in the notebook, without the
 ---separator above them. Image rows hold placeholders for placements that
 ---already exist, so they show the same images wherever they are drawn.
+---Text of which the notebook shows only a part is returned in full.
 ---@param state NotebookState
 ---@param cell table Cell object
----@return table[] rows Each a list of { text, hl_group } chunks
+---@return (table[]|OutputText)[] rows Each a list of { text, hl_group } chunks, or many rows of text
 local function get_output_rows(state, cell)
   if not cell.output_extmark then
     return {}
@@ -657,18 +976,40 @@ local function get_output_rows(state, cell)
   if first and first[2] == 'IpynbBorder' then
     rows = vim.list_slice(rows, 2)
   end
-  return rows
+  if not next(cell._hidden_texts or {}) then
+    return rows
+  end
+
+  local all, blocks, in_text = {}, 0, false
+  for _, chunks in ipairs(rows) do
+    local is_text = not (type(chunks[1][2]) == 'string' and chunks[1][2]:match('^IpynbImage'))
+    if is_text and not in_text then
+      blocks = blocks + 1
+      vim.list_extend(all, cell._hidden_texts[blocks] or {})
+    end
+    in_text = is_text
+    if not (is_text and cell._hidden_texts[blocks]) then
+      table.insert(all, chunks)
+    end
+  end
+  return all
 end
 
 ---Write output rows into a buffer, one line per row, keeping their highlights
 ---@param buf number
----@param rows table[] Rows from get_output_rows
+---@param rows (table[]|OutputText)[] Rows from get_output_rows
 ---@return number image_width Width of the widest image (0 = no images)
 local function set_rows(buf, rows)
-  local lines, marks = { '' }, {}
+  local lines, marks = {}, {}
   local image_width = 0
-  for row, chunks in ipairs(rows) do
-    if row > 1 then lines[#lines + 1] = '' end
+  for _, chunks in ipairs(rows) do
+    if chunks.text then
+      -- One mark for all of it, because there can be a million rows
+      table.insert(marks, { #lines, 0, 0, chunks.hl, #lines + chunks.rows })
+      vim.list_extend(lines, get_shown_rows(chunks, 1, chunks.rows))
+    else
+      lines[#lines + 1] = ''
+    end
     for _, chunk in ipairs(chunks) do
       local groups = type(chunk[2]) == 'table' and chunk[2] or { chunk[2] }
       for index, text in ipairs(vim.split(chunk[1], '\n', { plain = true })) do
@@ -686,7 +1027,8 @@ local function set_rows(buf, rows)
   end
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   for _, mark in ipairs(marks) do
-    vim.api.nvim_buf_set_extmark(buf, output_ns, mark[1], mark[2], { end_col = mark[3], hl_group = mark[4] })
+    vim.api.nvim_buf_set_extmark(buf, output_ns, mark[1], mark[2],
+      { end_row = mark[5], end_col = mark[3], hl_group = mark[4], strict = false })
   end
   return image_width
 end
@@ -767,8 +1109,11 @@ function M.open_output_float(state, cell_idx)
   local row = math.floor((vim.o.lines - height) / 2)
   local col = math.floor((vim.o.columns - width) / 2)
 
-  -- Open float window
-  local win = vim.api.nvim_open_win(buf, true, {
+  -- Open float window. It inherits the notebook's folding, which would look at every line,
+  -- so turn that off before the text is in it.
+  local empty = vim.api.nvim_create_buf(false, true)
+  vim.bo[empty].bufhidden = 'wipe'
+  local win = vim.api.nvim_open_win(empty, true, {
     relative = 'editor',
     row = row,
     col = col,
@@ -779,6 +1124,9 @@ function M.open_output_float(state, cell_idx)
     title = ' Cell Output [' .. cell_idx .. '] ',
     title_pos = 'center',
   })
+
+  vim.wo[win].foldmethod = 'manual'
+  vim.api.nvim_win_set_buf(win, buf)
 
   -- Window settings
   -- A wrapped placeholder row would split its image across two rows

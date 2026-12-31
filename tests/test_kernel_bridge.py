@@ -332,6 +332,154 @@ def test_late_output_finds_its_run():
     assert sorted(bridge.ended_executions) == ["again", "once more"], bridge.ended_executions
 
 
+def bridge_to_a_busy_neovim():
+    """A bridge whose messages go into a list, and a function that waits until it sends no more."""
+    bridge, sent = new_bridge(), []
+    bridge._write_message = sent.append
+
+    def settle():
+        count = -1
+        while count != len(sent):
+            count = len(sent)
+            time.sleep(0.05)
+        return sent
+
+    return bridge, settle
+
+
+def printed(text, cell_id="cell", name="stdout"):
+    return {"type": "output", "cell_id": cell_id, "output": {"output_type": "stream", "name": name, "text": text}}
+
+
+def displayed(text, cell_id="cell"):
+    return {"type": "output", "cell_id": cell_id,
+            "output": {"output_type": "display_data", "data": {"text/plain": text}, "metadata": {}}}
+
+
+ERROR = {"type": "output", "cell_id": "cell", "output": {"output_type": "error", "ename": "E", "evalue": "", "traceback": []}}
+IDLE = {"type": "status", "state": "idle", "cell_id": "cell"}
+
+
+def text_of(messages, cell_id="cell"):
+    return "".join(m["output"].get("text", "") for m in messages if m["type"] == "output" and m["cell_id"] == cell_id)
+
+
+def waiting_size(bridge):
+    with bridge.waiting_changed:  # another thread sends them
+        return sum(msg.get("size", 0) for msg in bridge.waiting)
+
+
+def confirm(bridge, settle, cut=False):
+    """Receive everything, as Neovim would."""
+    done = 0
+    while done < len(messages := list(settle())):
+        for msg in messages[done:]:
+            if "size" in msg:
+                bridge.output_received(msg["size"], bridge._run_of(msg), cut(msg) if callable(cut) else cut)
+        done = len(messages)
+    return messages
+
+
+def test_output_waits_for_neovim_and_arrives_complete():
+    bridge, settle = bridge_to_a_busy_neovim()
+    lines = "".join(f"line {i}\n" for i in range(2_000_000))
+    for start in range(0, len(lines), 5_000_000):
+        bridge.send_message(printed(lines[start:start + 5_000_000]))
+    bridge.send_message(displayed("a result"))
+    bridge.send_message(ERROR)
+    bridge.send_message(IDLE)
+    bridge.send_message({"type": "input_request", "cell_id": "next"})
+    bridge.send_message({"type": "interrupted"})
+
+    sent = settle()
+    size = len(text_of(sent))
+    assert 900_000 < size < 1_100_000, f"{size} characters were sent ahead"
+    assert max(len(m["output"]["text"]) for m in sent if "output" in m) <= bridge.MAX_TEXT
+    others = [m["type"] for m in sent if m["type"] != "output"]
+    assert others == ["input_request", "interrupted"], f"These do not wait: {others}"
+
+    sent = confirm(bridge, settle)
+    assert text_of(sent) == lines, "Text is missing, or in the wrong order"
+    assert not any("missing" in m for m in sent)
+    assert sent[-3]["output"]["data"] == {"text/plain": "a result"} and sent[-2:] == [ERROR, IDLE], sent[-3:]
+
+
+def test_only_the_end_waits_when_neovim_cuts_the_output():
+    bridge, settle = bridge_to_a_busy_neovim()
+    kept = "1" * 900_000
+    bridge.send_message(printed(kept))
+    confirm(bridge, settle, cut=True)
+    bridge.send_message(printed("another cell", "other"))
+    lines = "".join(f"line {i}\n" for i in range(500_000))
+    for start in range(0, len(lines), 1_000_000):
+        bridge.send_message(printed(lines[start:start + 1_000_000]))
+    waiting = waiting_size(bridge)
+    assert waiting <= 2 * bridge.END_WAITING, f"messages with a size of {waiting} wait"
+    for i in range(5000):
+        bridge.send_message(displayed(str(i)))
+    bridge.send_message(ERROR)
+    bridge.send_message(IDLE)
+
+    sent = confirm(bridge, settle, cut=True)
+    assert text_of(sent, "other") == "another cell"
+    assert sent[-2:] == [ERROR, IDLE], sent[-2:]
+    assert sent[-3]["output"]["data"] == {"text/plain": "4999"}
+    missing = {"text": 0, "lines": 0, "outputs": 0}
+    for msg in sent:
+        for what, count in msg.get("missing", {}).items():
+            missing[what] += count
+    text = text_of(sent)[len(kept):]
+    assert missing["text"] + len(text) == len(lines), missing
+    assert missing["lines"] + text.count("\n") == 500_000, missing
+    assert missing["outputs"] + sum("data" in m.get("output", {}) for m in sent) == 5000, missing
+
+
+def test_each_run_of_a_cell_has_its_own_limits():
+    """A cell can print without end while it waits to run once more."""
+    bridge, settle = bridge_to_a_busy_neovim()
+    text = "x" * 900_000
+    bridge.send_message({**printed(text), "run": 1})
+    confirm(bridge, settle, cut=True)
+    for run in (1, 2):
+        for _ in range(3):
+            bridge.send_message({**printed(text), "run": run})
+        bridge.send_message({**IDLE, "run": run})
+
+    sent = confirm(bridge, settle, cut=lambda msg: msg["run"] == 1)
+    first, second = ([m for m in sent if m["run"] == run] for run in (1, 2))
+    assert sent == first + second
+    assert any("missing" in m for m in first)
+    assert not any("missing" in m for m in second), "What is missing from run 1 is not missing from run 2"
+    assert text_of(second) == 3 * text, "Run 2 should be complete"
+
+
+def test_output_that_neovim_never_takes_is_limited():
+    bridge, settle = bridge_to_a_busy_neovim()
+    bridge.MAX_WAITING = 1 << 22
+    for _ in range(100):
+        bridge.send_message(printed("x" * 1_000_000))
+        waiting = waiting_size(bridge)
+        assert waiting <= bridge.MAX_WAITING, f"messages with a size of {waiting} wait"
+    bridge.send_message(IDLE)
+    sent = confirm(bridge, settle)
+    missing = sum(m.get("missing", {}).get("text", 0) for m in sent)
+    assert missing and missing + len(text_of(sent)) == 100_000_000, f"{missing} missing, {len(text_of(sent))} sent"
+    assert sent[-1] == IDLE
+
+
+def test_many_small_pieces_are_limited_too():
+    """A message needs memory for more than its text, here and in Neovim."""
+    bridge, settle = bridge_to_a_busy_neovim()
+    bridge.MAX_WAITING = 1 << 22
+    for _ in range(20_000):
+        bridge.send_message(printed("out\n"))
+        bridge.send_message(printed("err\n", name="stderr"))
+    assert len(settle()) < 5000, f"{len(settle())} messages were sent ahead"
+    assert len(bridge.waiting) < 5000, f"{len(bridge.waiting)} messages wait"
+    sent = confirm(bridge, settle)
+    assert sum(m.get("missing", {}).get("lines", 0) for m in sent) + text_of(sent).count("\n") == 40_000
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -813,6 +961,13 @@ def run_all_tests():
         test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it,
         test_after_a_break_the_bridge_asks_until_it_hears_an_answer,
         test_late_output_finds_its_run,
+
+
+        test_output_waits_for_neovim_and_arrives_complete,
+        test_only_the_end_waits_when_neovim_cuts_the_output,
+        test_each_run_of_a_cell_has_its_own_limits,
+        test_output_that_neovim_never_takes_is_limited,
+        test_many_small_pieces_are_limited_too,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

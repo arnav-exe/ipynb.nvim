@@ -400,6 +400,27 @@ for key, expected in pairs({
   end)
 end
 
+-- A prompt does not wait for output that Neovim has no time for, but the end of a cell does.
+test('prompt_is_only_closed_by_the_end_of_its_own_cell', function()
+  lua('asks = { { false, 5 } }')
+  keys(']]<C-CR>')
+  wait_for('the prompt', 'prompt_is_open()')
+  lua("receive({ type = 'status', state = 'idle', cell_id = state.cells[1].id })")
+  vim.wait(50)
+  h.assert_true(lua('return prompt_is_open()'), 'The cell before has ended, not the one that asks')
+  lua("receive({ type = 'status', state = 'idle', cell_id = state.cells[2].id })")
+  wait_for('no prompt', 'state._input_state == nil')
+
+  -- The same cell was run twice, and the second run asks
+  lua("receive({ type = 'input_request', request_id = 'b', prompt = '? ', cell_id = state.cells[2].id, run = 2 })")
+  wait_for('the prompt', 'prompt_is_open()')
+  lua("receive({ type = 'status', state = 'idle', cell_id = state.cells[2].id, run = 1 })")
+  vim.wait(50)
+  h.assert_true(lua('return prompt_is_open()'), 'The first run has ended, not the one that asks')
+  lua("receive({ type = 'status', state = 'idle', cell_id = state.cells[2].id, run = 2 })")
+  wait_for('no prompt', 'state._input_state == nil')
+end)
+
 --------------------------------------------------------------------------------
 -- Print summary and exit
 --------------------------------------------------------------------------------

@@ -41,6 +41,7 @@ local M = {}
 ---@field output_extmark number|nil Output virtual lines extmark
 ---@field edit_buf number|nil Persistent edit buffer for this cell
 ---@field _stream_state StreamState|nil Transient stream cursor state, and the text it belongs to
+---@field _hidden_texts table<number, OutputText[]>|nil Texts that are not drawn in full, by their position between the images
 ---@field _rendering boolean|nil Whether render_outputs is drawing this cell
 ---@field outputs_unsaved boolean|nil Outputs or execution count changed since the notebook was last saved
 
