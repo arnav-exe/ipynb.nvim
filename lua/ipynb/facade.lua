@@ -59,11 +59,7 @@ function M.create(state, buf)
 
   -- Set language for injection directive (read from notebook metadata)
   -- The custom directive #inject-notebook-language! reads this to determine code cell language
-  local lang = 'python' -- default
-  if state.metadata and state.metadata.language_info and state.metadata.language_info.name then
-    lang = state.metadata.language_info.name
-  end
-  vim.b[buf].ipynb_language = lang
+  vim.b[buf].ipynb_language = require('ipynb.kernel').get_language(state)
 
   -- Start treesitter highlighting for the notebook grammar
   -- This enables syntax highlighting via our custom parser and injection queries
@@ -97,6 +93,17 @@ function M.create(state, buf)
       state.disk_hash = nil
       require('ipynb.edit').rename_notebook(old_path, state.source_path)
     end,
+  })
+
+  -- Scheduled, to not slow down opening, and because a notebook can be entered only for a moment.
+  vim.api.nvim_create_autocmd('BufEnter', {
+    buffer = buf,
+    callback = vim.schedule_wrap(function()
+      local current = require('ipynb.state').get(buf)
+      if current then
+        require('ipynb.kernel').auto_connect(current)
+      end
+    end),
   })
 
   -- Insert mode belongs to the whole editor: a click, or a cell that closes while being typed in, brings it along to the
@@ -247,9 +254,15 @@ end
 ---@param cell_idx number
 ---@param cell_type "code" | "markdown" | "raw"
 function M.set_cell_type(state, cell_idx, cell_type)
+  if state.cells[cell_idx].type == cell_type then
+    return
+  end
   local state_mod = require('ipynb.state')
   state_mod.set_cell_type(state, cell_idx, cell_type)
   M.refresh(state)
+  local edit_mod = require('ipynb.edit')
+  edit_mod.end_undo_step(state)
+  edit_mod.refresh_cell_type(state)
 end
 
 return M

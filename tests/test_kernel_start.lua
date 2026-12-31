@@ -29,17 +29,18 @@ end
 
 local STARTED = '{"type":"kernel_started","kernel_name":"python3","kernel_id":"x","language":"python"}'
 
--- A Python whose bridge answers each start with `reply`, after 0.2 s.
+-- A Python whose bridge answers each start with `reply`, after 0.2 s or when answer() is called.
 -- It writes the actions it receives to <path>.log.
-local function fake_python(reply)
+local function fake_python(reply, waits)
   local path = vim.fn.tempname()
   vim.fn.writefile({
     '#!/bin/sh',
     [[echo '{"type":"ready"}']],
     'while read -r line; do',
-    '  echo "$line" >> "$0.log"',
+    [[  printf '%s\n' "$line" >> "$0.log"]],
     '  case "$line" in',
-    [[    *'"start"'*|*'"connect"'*) sleep 0.2; echo ']] .. reply .. [[' ;;]],
+    [[    *'"start"'*|*'"connect"'*) ]] .. (waits and 'until [ -e "$0.go" ]; do sleep 0.02; done' or 'sleep 0.2')
+      .. [[; echo ']] .. reply .. [[' ;;]],
     '  esac',
     'done',
   }, path)
@@ -47,10 +48,24 @@ local function fake_python(reply)
   return path
 end
 
+local function answer(python)
+  vim.fn.writefile({}, python .. '.go')
+end
+
 local function starts(python)
   local log = python .. '.log'
   local lines = vim.fn.filereadable(log) == 1 and vim.fn.readfile(log) or {}
   return #vim.tbl_filter(function(line) return line:find('"start"', 1, true) end, lines)
+end
+
+---The code of the cells that were sent to the kernel
+local function executed(python)
+  local code = {}
+  for _, line in ipairs(vim.fn.readfile(python .. '.log')) do
+    local cmd = vim.json.decode(line)
+    code[#code + 1] = cmd.action == 'execute' and cmd.code or nil
+  end
+  return code
 end
 
 local function open()
@@ -128,6 +143,208 @@ h.run_test('a_python_path_that_cannot_run_gives_an_error_message', function()
     vim.cmd('NotebookKernelStart ' .. fake_python(STARTED))
     wait_connected(state)
   end
+end)
+
+---Give the first two cells an output, as if they had run before the notebook was saved
+local function add_outputs(state)
+  for i = 1, 2 do
+    state.cells[i].outputs = { { output_type = 'stream', name = 'stdout', text = 'old\n' } }
+  end
+end
+
+---Run the cell with the cursor, as the user does
+local function run(state, idx)
+  vim.api.nvim_win_set_cursor(0, { require('ipynb.cells').get_content_range(state, idx) + 1, 0 })
+  h.feedkeys('\\kx')
+  h.assert_eq(state.cells[idx].execution_state, 'queued', 'The cell should be marked')
+end
+
+h.run_test('cells_run_during_a_start_run_when_the_kernel_is_ready', function()
+  local python = fake_python(STARTED, true)
+  local state = open()
+  add_outputs(state)
+  local first, second = state.cells[1].source, state.cells[2].source
+  vim.cmd('NotebookKernelStart ' .. python)
+  run(state, 2)
+  run(state, 1)
+  h.feedkeys('A # typed later<Esc><Esc>')
+  h.assert_eq(#state.cells[1].outputs, 1, 'The start can fail, so the outputs should stay')
+  answer(python)
+  wait_connected(state)
+  vim.wait(200)
+  h.assert_eq(vim.inspect(executed(python)), vim.inspect({ second, first }), 'In order, with the text of that moment')
+  h.assert_eq(#state.cells[1].outputs, 0)
+  h.assert_eq(state.cells[1].execution_state, 'queued')
+end)
+
+h.run_test('a_failed_start_drops_the_cells_that_wait_for_it', function()
+  local state = open()
+  add_outputs(state)
+  local bad = fake_python('{"type":"error","error":"Failed to start kernel: no"}', true)
+  vim.cmd('NotebookKernelStart ' .. bad)
+  run(state, 1)
+  run(state, 2)
+  answer(bad)
+  local err = wait_error()
+  assert(err:find('^2 cells not run%. Kernel error: Failed to start kernel: no'), err)
+  for i = 1, 2 do
+    h.assert_eq(state.cells[i].execution_state, 'idle')
+    h.assert_eq(#state.cells[i].outputs, 1, 'A cell that did not run keeps its outputs')
+  end
+  h.assert_false(vim.bo.modified)
+  local python = fake_python(STARTED)
+  vim.cmd('NotebookKernelStart ' .. python)
+  wait_connected(state)
+  vim.wait(200)
+  h.assert_eq(#executed(python), 0, 'A later start should not run them')
+end)
+
+for name, cancel in pairs({
+  interrupt = function() h.feedkeys('<C-c>') end,
+  restart = function() vim.cmd('NotebookKernelRestart') end,
+  shutdown = function() vim.cmd('NotebookKernelShutdown') end,
+}) do
+  h.run_test('waiting_cells_do_not_run_after: ' .. name, function()
+    local python = fake_python(STARTED, true)
+    local state = open()
+    vim.cmd('NotebookKernelStart ' .. python)
+    run(state, 1)
+    cancel()
+    h.assert_eq(state.cells[1].execution_state, 'idle')
+    if name == 'shutdown' then
+      python = fake_python(STARTED)
+      vim.cmd('NotebookKernelStart ' .. python)
+    end
+    answer(python)
+    wait_connected(state)
+    vim.wait(200)
+    h.assert_eq(#executed(python), 0)
+  end)
+end
+
+h.run_test('a_waiting_cell_that_is_deleted_or_converted_does_not_run', function()
+  local python = fake_python(STARTED, true)
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. python)
+  run(state, 1)
+  h.feedkeys('\\km')
+  run(state, 2)
+  h.feedkeys('dd')
+  answer(python)
+  wait_connected(state)
+  vim.wait(200)
+  h.assert_eq(#executed(python), 0)
+  h.undo()
+  h.undo()
+  for i = 1, 2 do
+    h.assert_eq(state.cells[i].type, 'code')
+    assert(state.cells[i].execution_state ~= 'queued', 'Cell ' .. i .. ' should not stay marked')
+  end
+end)
+
+h.run_test('an_error_after_a_successful_start_does_not_stop_the_kernel', function()
+  local python = fake_python(STARTED)
+  local lines = vim.fn.readfile(python)
+  table.insert(lines, #lines - 1, [[    *'"execute"'*) echo '{"type":"error","error":"harmless"}' ;;]])
+  vim.fn.writefile(lines, python)
+  local state = open()
+  vim.cmd('NotebookKernelStart ' .. python)
+  wait_connected(state)
+  h.assert_false(state.kernel.starting, 'The start is over')
+  run(state, 1)
+  h.assert_eq(wait_error(), 'Kernel error: harmless')
+  h.assert_true(state.kernel.connected and state.kernel.job_id, 'The kernel should still be there')
+end)
+
+---Open a notebook with this metadata
+local function open_with(metadata)
+  local path = vim.fn.tempname() .. '.ipynb'
+  local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('simple.ipynb')), '\n'))
+  notebook.metadata = metadata
+  vim.fn.writefile({ vim.json.encode(notebook) }, path)
+  h.close_all_notebooks()
+  return h.open_notebook_path(path)
+end
+
+local function start_kernel(state, language)
+  vim.cmd('NotebookKernelStart ' .. fake_python((STARTED:gsub('"python"', '"' .. language .. '"'))))
+  wait_connected(state)
+  vim.wait(100)
+  h.assert_false(vim.bo.modified, 'A start should not modify the notebook')
+end
+
+local function assert_shown(state, language, msg)
+  h.assert_eq(vim.b.ipynb_language, language, msg .. ': highlighting')
+  h.assert_eq(vim.bo[state.shadow_buf].filetype, language, msg .. ': language server')
+end
+
+local function assert_saved(state, metadata, msg)
+  vim.cmd('write')
+  local saved = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).metadata
+  h.assert_true(vim.deep_equal(saved, metadata), msg .. ': ' .. vim.inspect(saved))
+end
+
+local R_SPEC = { name = 'python3', display_name = 'R', language = 'R' }
+local COLAB_SPEC = { name = 'python3', display_name = 'R' } -- the language is optional
+local R_INFO = { name = 'R', file_extension = '.r' }
+
+for name, case in pairs({
+  ['the same'] = { { kernelspec = R_SPEC, language_info = R_INFO }, starts = 'R', before = 'r', after = 'r' },
+  ['kernel without language'] = { { kernelspec = R_SPEC, language_info = R_INFO }, starts = '', before = 'r', after = 'r' },
+  ['wrong in the file'] = { { kernelspec = R_SPEC, language_info = { name = 'python' } }, starts = 'R', before = 'python', after = 'r' },
+  ['not in the kernelspec'] = { { kernelspec = COLAB_SPEC, language_info = R_INFO }, starts = 'R', before = 'r', after = 'r' },
+  -- Saving adds a language_info, but only with a language that is known
+  ['only in the kernelspec'] = { { kernelspec = R_SPEC }, starts = 'R', before = 'r', after = 'r', adds = { name = 'R' }, at_once = true },
+  ['not in the file'] = { { kernelspec = COLAB_SPEC }, starts = 'R', before = 'python', after = 'r', adds = { name = 'R' } },
+  ['nowhere'] = { { kernelspec = COLAB_SPEC }, starts = '', before = 'python', after = 'python' },
+}) do
+  h.run_test('a_start_shows_the_language_and_keeps_the_metadata: ' .. name, function()
+    local metadata = case[1]
+    local with_language = vim.tbl_extend('keep', metadata, { language_info = case.adds })
+    local state = open_with(metadata)
+    assert_shown(state, case.before, 'opened')
+    assert_saved(state, case.at_once and with_language or metadata, 'saved before the start')
+    vim.cmd('edit!')
+    assert_shown(state, case.before, 'reloaded before the start')
+
+    start_kernel(state, case.starts)
+    assert_shown(state, case.after, 'started')
+    vim.cmd('edit!')
+    assert_shown(state, case.after, 'reloaded')
+    assert_saved(state, with_language, 'saved')
+    vim.cmd('edit!')
+    assert_shown(state, case.after, 'saved and reloaded')
+  end)
+end
+
+h.run_test('a_language_that_is_not_known_is_not_saved_by_set_kernel', function()
+  local state = open_with({ kernelspec = COLAB_SPEC })
+  require('ipynb.kernel').set_kernel_name(state, 'other', nil) -- not installed
+  assert_saved(state, { kernelspec = { name = 'other', display_name = 'other' } }, 'saved')
+end)
+
+h.run_test('python_path_in_the_config_expands_home_and_variables_and_nothing_else', function()
+  local config = require('ipynb.config')
+  local before, wildignore, home = config.config, vim.o.wildignore, vim.env.HOME
+  vim.o.wildignore = '*/venv/*,*python*'
+  vim.env.IPYNB_TEST_VENV = '/my venvs'
+  local got = {}
+  local cases = {
+    ['~/venv/bin/python'] = home .. '/venv/bin/python',
+    ['$HOME/venv/bin/python'] = home .. '/venv/bin/python',
+    ['${IPYNB_TEST_VENV}/a/bin/python'] = '/my venvs/a/bin/python',
+    ['/opt/venv/bin/python'] = '/opt/venv/bin/python',
+    ['~/my [new] venv*/{a,b}/python'] = home .. '/my [new] venv*/{a,b}/python',
+    ['/data/$IPYNB_TEST_UNSET/~/%/python'] = '/data/$IPYNB_TEST_UNSET/~/%/python',
+    ['./python'] = './python',
+    python3 = 'python3',
+  }
+  for path in pairs(cases) do
+    config.setup({ kernel = { python_path = path } })
+    got[path] = require('ipynb.kernel').get_python_info('x.ipynb')
+  end
+  config.config, vim.o.wildignore, vim.env.IPYNB_TEST_VENV = before, wildignore, nil
+  h.assert_true(vim.deep_equal(got, cases), vim.inspect(got))
 end)
 
 -- What the cell borders show, e.g. "╰──[▶ \\kx]──[▶↓ \\kX]──"
