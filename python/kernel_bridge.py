@@ -9,6 +9,7 @@ Uses jupyter_client to manage kernel connections.
 import asyncio
 from collections import Counter, deque
 from datetime import datetime
+import glob
 import json
 import os
 import signal
@@ -40,6 +41,8 @@ class KernelBridge:
 
     # Say so when a kernel that we only connected to is out of reach for longer.
     MAX_SECONDS_SILENT = 10
+    # How long a kernel that we only connected to may take to confirm an interrupt
+    MAX_SECONDS_TO_INTERRUPT = 2
 
     # These are sent in this order, so they wait behind output that Neovim is not ready for.
     IN_ORDER = {"output", "status", "execute_input", "restarted", "kernel_died"}
@@ -89,6 +92,7 @@ class KernelBridge:
         self.output_queue = queue.Queue()
         self.commands: "queue.Queue[Optional[str]]" = queue.Queue()
         self.inspection: Optional[tuple] = None  # msg_id, request_id and deadline of the one that has no answer yet
+        self.interrupt_request: Optional[tuple] = None  # the same for an interrupt of a kernel that is not ours
         self.waiting: deque = deque()
         self.waiting_changed = threading.Condition()
         self.waiting_size: Counter = Counter()  # by run
@@ -111,12 +115,15 @@ class KernelBridge:
 
     def next_command(self) -> Optional[str]:
         """Wait for a command, or None at the end. Meanwhile, look for the answers of the kernel."""
-        while self.inspection:
+        while self.inspection or self.interrupt_request:
             try:
                 return self.commands.get_nowait()
             except queue.Empty:
                 pass
-            self._poll_inspection()
+            if self.interrupt_request:
+                self._poll_interrupt()
+            if self.inspection:
+                self._poll_inspection()
         return self.commands.get()
 
     def send_message(self, msg: Dict[str, Any]):
@@ -573,6 +580,9 @@ class KernelBridge:
         with self.executions_lock:
             exec_info = self.pending_executions.get(msg_id, {})
 
+        if msg_type == "status" and parent_header.get("msg_type") == "interrupt_request":
+            return  # The kernel answers it beside a running cell, so this does not say that it is idle.
+
         if exec_info and not self.owns_kernel and not self.lost_since:
             self._catch_up(msg, msg_id, exec_info)
 
@@ -782,22 +792,101 @@ class KernelBridge:
         self.inspection = None
         if self.kernel_manager:
             try:
-                self.kernel_manager.interrupt_kernel()
-                # A cell that waits in a top-level await notices the interrupt only when
-                # something else happens in its event loop, such as a request that arrives.
-                self.kernel_client.kernel_info()
-                self.pending_input_requests.clear()
-                self.send_message({"type": "interrupted"})
+                if self.owns_kernel:
+                    self.kernel_manager.interrupt_kernel()
+                    self._interrupted()
+                elif self.lost_since:
+                    raise RuntimeError("there is no connection to the kernel")
+                elif pid := self._find_ipykernel():
+                    # Asked for an interrupt, ipykernel sends itself the same signal. But if the
+                    # cell prints, it then often hangs for good: in 20 of 100 cases, and not in 1 to 3.
+                    (os.killpg if os.getpgid(pid) == pid else os.kill)(pid, signal.SIGINT)
+                    self._interrupted()
+                else:
+                    # It has to do it itself. A kernelspec would not tell whether it can:
+                    # ipykernel's says nothing about it.
+                    msg = self.kernel_client.session.msg("interrupt_request", {})
+                    self.kernel_client.control_channel.send(msg)
+                    self.interrupt_request = (msg["header"]["msg_id"], time.monotonic() + self.MAX_SECONDS_TO_INTERRUPT)
             except Exception as e:
                 self.send_message({
                     "type": "error",
                     "error": f"Failed to interrupt: {str(e)}"
                 })
 
+    def _find_ipykernel(self) -> Optional[int]:
+        """The process of a kernel that is not ours, if it is an ipykernel on this machine and that is certain.
+
+        It belongs to the same user, was started with our connection file and listens on
+        its port. At the other end of a tunnel there is no such process.
+        """
+        port = f":{self.kernel_client.shell_port:04X}"
+        connection_file = os.path.abspath(self.kernel_manager.connection_file).encode()
+        try:
+            with open("/proc/net/tcp") as table:
+                rows = [line.split() for line in table]
+        except OSError:
+            return None  # not Linux
+        listening = {f"socket:[{row[9]}]" for row in rows if row[1].endswith(port) and row[3] == "0A"}
+        parents = {}
+        for process in glob.glob("/proc/[0-9]*"):
+            try:
+                if os.stat(process).st_uid != os.getuid():
+                    continue
+                with open(f"{process}/cmdline", "rb") as cmdline:
+                    args = cmdline.read().split(b"\0")
+                if (
+                    b"ipykernel_launcher" in args and connection_file in args
+                    and any(os.readlink(fd) in listening for fd in glob.glob(f"{process}/fd/*"))
+                ):
+                    with open(f"{process}/stat") as stat:
+                        parents[int(process[6:])] = int(stat.read().rpartition(")")[2].split()[1])
+            except OSError:
+                pass  # It has ended.
+        # A process that the kernel has forked looks the same.
+        found = [pid for pid, parent in parents.items() if parent not in parents]
+        return found[0] if len(found) == 1 else None
+
+    def _poll_interrupt(self):
+        """Look for the answer of a kernel that is not ours to an interrupt."""
+        msg_id, deadline = self.interrupt_request
+        error = None
+        try:
+            reply = self.kernel_client.get_control_msg(timeout=0.05)
+            if reply["parent_header"].get("msg_id") != msg_id:
+                return
+            if reply["content"].get("status") == "error":
+                error = reply["content"].get("evalue")
+        except queue.Empty:
+            if time.monotonic() < deadline:
+                return
+            error = "the kernel does not answer. Try it where the kernel was started"
+        except Exception as e:
+            error = str(e)
+        self.interrupt_request = None
+        if error is None:
+            self._interrupted()
+        else:
+            self.send_message({"type": "error", "error": f"Failed to interrupt: {error}"})
+
+    def _interrupted(self):
+        # A cell that waits in a top-level await notices the interrupt only when
+        # something else happens in its event loop, such as a request that arrives.
+        self.kernel_client.kernel_info()
+        self.pending_input_requests.clear()
+        self.send_message({"type": "interrupted"})
+
     def restart(self):
         """Restart the kernel."""
         self.inspection = None
-        if self.kernel_manager:
+        if not self.owns_kernel:
+            # jupyter_client would end it, or start a second one beside it.
+            self.send_message({
+                "type": "error",
+                "error": "Failed to restart: the kernel was started elsewhere",
+                "action": "restart"
+            })
+        elif self.kernel_manager:
             try:
                 # wait_for_ready reads IOPub as well as shell. Give it the
                 # channel exclusively until the new kernel has answered.
@@ -827,7 +916,7 @@ class KernelBridge:
                 self.send_message({"type": "restarted"})
             except Exception as e:
                 self.send_message({
-                    "type": "kernel_died" if self.owns_kernel else "error",
+                    "type": "kernel_died",
                     "error": f"Failed to restart: {str(e)}",
                     "action": "restart"
                 })
@@ -950,12 +1039,16 @@ class KernelBridge:
             })
             return
 
-        with self.executions_lock:
-            # The kernel would answer only after the cell, or after an inspection that we gave up waiting for.
-            busy = any("ended" not in info for info in self.pending_executions.values())
-            if not busy:
-                msg_id = self.kernel_client.inspect(code, cursor_pos, detail_level)
-                self.pending_executions[msg_id] = {"cell_id": None}
+        try:
+            with self.executions_lock:
+                # The kernel would answer only after the cell, or after an inspection that we gave up waiting for.
+                busy = any("ended" not in info for info in self.pending_executions.values())
+                if not busy:
+                    msg_id = self.kernel_client.inspect(code, cursor_pos, detail_level)
+                    self.pending_executions[msg_id] = {"cell_id": None}
+        except Exception as e:
+            self._answer_inspection(request_id, error=f"Inspection failed: {str(e)}")
+            return
         if busy:
             self._answer_inspection(request_id, busy=True)
         else:
@@ -966,28 +1059,27 @@ class KernelBridge:
         msg_id, request_id, deadline = self.inspection
         try:
             reply = self.kernel_client.get_shell_msg(timeout=0.05)
+            if reply["parent_header"].get("msg_id") != msg_id:
+                return
+            with self.executions_lock:
+                self.pending_executions.pop(msg_id, None)  # Its end can arrive after the next inspection.
+            content = reply["content"]
+            data = content.get("data", {})
+            answer = {
+                "found": content.get("found", False),
+                # Return raw text/plain for now; no custom parsing
+                "sections": get_parser(self.kernel_language, self.kernel_name)(data),
+                "data": data,
+                "metadata": content.get("metadata", {})
+            }
         except queue.Empty:
-            if time.monotonic() > deadline:
-                self.inspection = None
-                self._answer_inspection(request_id, error="Inspection failed: the kernel does not answer")
-            return
-        if reply["parent_header"].get("msg_id") != msg_id:
-            return
-        self.inspection = None
-        with self.executions_lock:
-            self.pending_executions.pop(msg_id, None)  # Its end can arrive after the next inspection.
-        content = reply["content"]
-        data = content.get("data", {})
-        try:
-            # Return raw text/plain for now; no custom parsing
-            sections = get_parser(self.kernel_language, self.kernel_name)(data)
+            if time.monotonic() < deadline:
+                return
+            answer = {"error": "Inspection failed: the kernel does not answer"}
         except Exception as e:
-            self._answer_inspection(request_id, error=f"Inspection failed: {str(e)}")
-            return
-        self._answer_inspection(
-            request_id, found=content.get("found", False), sections=sections, data=data,
-            metadata=content.get("metadata", {}),
-        )
+            answer = {"error": f"Inspection failed: {str(e)}"}
+        self.inspection = None
+        self._answer_inspection(request_id, **answer)
 
     def _answer_inspection(self, request_id: Optional[str], **answer):
         self.send_message({

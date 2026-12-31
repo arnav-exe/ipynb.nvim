@@ -519,6 +519,14 @@ Run `:checkhealth ipynb` in the notebook. It shows the Python path being used an
 Ensure `jupyter_client` and, for Python, `ipykernel` are installed there: `pip install jupyter_client ipykernel`
 For non-Python kernels, ensure the kernel is installed (e.g., IJulia, IRkernel).
 
+**Kernels that were started elsewhere**
+
+`:NotebookKernelConnect` attaches the notebook to a kernel that is already running, for example one of JupyterLab. It is not the notebook's own:
+
+- `:NotebookKernelInterrupt` works as usual with ipykernel on the same machine. Any other kernel is asked to interrupt itself. If it does not answer, a message says so, and you have to interrupt it where it was started. ipykernel on another machine understands the request, but it can hang if the cell is just then printing without a pause.
+- `:NotebookKernelRestart` is refused, because the kernel could not be started again. Restart it where it was started; the notebook stays connected.
+- `:NotebookKernelShutdown` and closing the notebook only disconnect from it.
+
 **Kernel died**
 
 The kernel's process ended, for example because memory ran out or a library crashed. Its variables are gone, but the outputs stay.

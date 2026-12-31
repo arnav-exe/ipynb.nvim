@@ -361,6 +361,51 @@ def wait(file=""):
     while not os.path.exists(file): time.sleep(0.05)
 ]]
 
+h.run_test('a_connected_kernel_can_be_interrupted_and_is_never_restarted', function()
+  local go = vim.fn.tempname()
+  with_connected_kernel({
+    WAIT .. 'x = 1\nprint("start", flush=True); wait()',
+    'import asyncio; print("start", flush=True); await asyncio.sleep(60)',
+    ('print("start", flush=True)\ntry:\n    wait()\nexcept KeyboardInterrupt:\n    wait(%q)\nprint("saved")'):format(go),
+    'input("name? ")',
+    'print("x is", x)',
+  }, function(state)
+    for i, error in ipairs({ 'KeyboardInterrupt', 'CancelledError' }) do
+      run(state, i)
+      wait_for('cell ' .. i .. ' to run', 10, function() return #(state.cells[i].outputs or {}) > 0 end)
+      vim.wait(300) -- until it reaches the await
+      h.feedkeys('<C-c>')
+      wait_for('an interrupt', 4, function() return state.cells[i].execution_state == 'idle' end)
+      h.assert_eq(state.cells[i].outputs[2].ename, error)
+    end
+
+    -- A cell that goes on stays marked, although the kernel answers the interrupt meanwhile.
+    run(state, 3)
+    wait_for('cell 3 to run', 10, function() return #(state.cells[3].outputs or {}) > 0 end)
+    h.feedkeys('<C-c>')
+    wait_for('the interrupt', 4, function() return count_messages('Kernel interrupted') == 3 end)
+    vim.wait(300)
+    h.assert_true(require('ipynb.kernel').is_busy(state), 'The kernel should be shown as busy')
+    h.assert_eq(state.cells[3].execution_state, 'busy')
+    vim.fn.writefile({}, go)
+    wait_for('cell 3 to end', 10, function() return state.cells[3].execution_state == 'idle' end)
+
+    run(state, 4)
+    wait_for('a prompt', 10, function() return state._input_state ~= nil end)
+    h.feedkeys('<Esc>')
+    wait_for('the prompt to be cancelled', 4, function() return state.cells[4].execution_state == 'idle' end)
+
+    -- It keeps its variables, and the notebook its outputs.
+    local before = shown(state)
+    vim.cmd('NotebookKernelRestart')
+    h.assert_eq(count_messages("Can't restart this kernel: it was started elsewhere"), 1)
+    vim.wait(1000)
+    h.assert_eq(shown(state), before)
+    run(state, 5)
+    wait_for('the last cell to run', 10, function() return shown(state):find('idle: x is 1$') ~= nil end)
+  end)
+end)
+
 h.run_test('a_cell_that_catches_an_interrupt_still_runs', function()
   local go = vim.fn.tempname()
   local state = open_and_start({

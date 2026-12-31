@@ -12,6 +12,7 @@ local M = {}
 ---@field python_path string|nil Python that runs the bridge
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
+---@field attached boolean|nil Whether somebody else started that kernel, and the notebook only connected to it
 ---@field language string|nil Language of that kernel, as its kernelspec spells it
 ---@field execution_state string Current state: "idle", "busy", "starting"
 ---@field pending_cells table<string, {cell_id: string, started_ns: number|nil, run: number|nil}> Cells waiting for execution, and the last run they wait for
@@ -1035,6 +1036,7 @@ function M.connect(state, opts)
     return false
   end
   state.kernel.starting = true
+  state.kernel.attached = opts.connection_file ~= nil
 
   local job = state.kernel.job_id
   local kernel_name = M.get_kernel_name(state)
@@ -1170,6 +1172,11 @@ end
 ---@param state NotebookState
 ---@param clear_outputs boolean|nil Clear all outputs on restart
 function M.restart(state, clear_outputs)
+  local kernel = state.kernel
+  if kernel and kernel.attached and kernel.job_id and not kernel.lost then
+    vim.notify("Can't restart this kernel: it was started elsewhere. :NotebookKernelShutdown only disconnects from it", vim.log.levels.WARN)
+    return
+  end
   -- A kernel that is shut down while it waits for input() prints a long traceback.
   -- During a start, cells may be waiting. Like queued cells, they do not survive a restart.
   if state._input_state or (state.kernel and state.kernel.starting) then

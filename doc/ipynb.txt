@@ -529,7 +529,11 @@ Kernel: ~
                                    is starting run when it is ready
                                    Optional: path to Python interpreter
     `:NotebookKernelConnect` {file}
-                                   Connect to existing kernel via connection file
+                                   Connect to existing kernel via connection
+                                   file. An interrupt works with ipykernel, and
+                                   with others that support it by message
+                                   (`interrupt_request`). The notebook does not
+                                   restart it, and a shutdown only disconnects
     `:NotebookKernelInterrupt`     Interrupt current execution
     `:NotebookKernelRestart`       Restart kernel (clears outputs)
     `:NotebookKernelShutdown`      Shutdown kernel

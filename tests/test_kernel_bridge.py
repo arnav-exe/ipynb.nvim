@@ -7,6 +7,7 @@ Or: uv run pytest tests/test_kernel_bridge.py -v
 """
 
 import subprocess
+import tempfile
 import time
 import json
 import os
@@ -205,12 +206,63 @@ def test_failed_restart_says_which_command_failed():
         bridge = new_bridge()
         messages = []
         bridge.send_message = messages.append
+        bridge.owns_kernel = True
         bridge.kernel_manager, bridge.kernel_client, bridge.stderr_thread = manager, client, Mock()
         bridge._launch_kernel = lambda launch: launch()
         bridge._start_iopub_listener = Mock()
         bridge.restart()
         failing.side_effect = None
         assert [msg.get("action") for msg in messages] == ["restart"], messages
+
+
+def attached_bridge():
+    """A bridge with a kernel that it only connected to, and the messages that it sends."""
+    bridge = new_bridge()
+    messages = []
+    bridge.send_message = messages.append
+    bridge.kernel_manager, bridge.kernel_client = Mock(), Mock()
+    bridge.kernel_client.session.msg.side_effect = lambda *_: {"header": {"msg_id": "interrupt"}}
+    bridge.kernel_client.get_shell_msg.side_effect = bridge.kernel_client.get_iopub_msg.side_effect = queue.Empty
+    bridge._start_iopub_listener = Mock()
+    bridge._find_ipykernel = lambda: None
+    return bridge, messages
+
+
+def test_a_kernel_that_was_started_elsewhere_is_never_restarted():
+    bridge, messages = attached_bridge()
+    bridge.restart()
+    assert not bridge.kernel_manager.mock_calls, bridge.kernel_manager.mock_calls
+    assert [(msg["type"], msg["action"]) for msg in messages] == [("error", "restart")], messages
+
+
+def test_an_interrupt_that_a_connected_kernel_does_not_confirm():
+    """Kernels need not know the request, and the bridge must go on meanwhile."""
+    bridge, messages = attached_bridge()
+    bridge.commands.put("next")
+
+    def answer(*replies):
+        bridge.kernel_client.get_control_msg.side_effect = [
+            queue.Empty if reply is None else {"parent_header": {"msg_id": reply}, "content": content}
+            for reply, content in replies
+        ]
+        bridge.interrupt()
+        assert bridge.next_command() == "next", "A command should not wait for the kernel"
+        while bridge.interrupt_request:
+            bridge._poll_interrupt()
+        bridge.commands.put("next")
+        return messages.pop()
+
+    assert answer((None, {}), ("an earlier one", {}), ("interrupt", {"status": "ok"})) == {"type": "interrupted"}
+    assert "no such process" in answer(("interrupt", {"status": "error", "evalue": "no such process"}))["error"]
+    bridge.MAX_SECONDS_TO_INTERRUPT = 0
+    assert "the kernel does not answer" in answer((None, {}))["error"]
+    assert not messages, messages
+
+    # It would be sent when the connection is back, and could stop another cell.
+    bridge.lost_since = time.monotonic()
+    bridge.kernel_client.control_channel.send.reset_mock()
+    bridge.interrupt()
+    assert "no connection" in messages[0]["error"] and not bridge.kernel_client.control_channel.send.called, messages
 
 
 def test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it():
@@ -861,6 +913,57 @@ def test_inspect_does_not_wait_for_a_cell_that_just_started():
         bridge.stop()
 
 
+def test_interrupt_of_a_connected_ipykernel_on_this_machine():
+    """ipykernel often hangs if it is asked to interrupt a cell that prints, so it gets a signal."""
+    with tempfile.TemporaryDirectory() as folder:
+        file = os.path.join(folder, "kernel.json")
+        kernel = subprocess.Popen(
+            [sys.executable, "-m", "ipykernel_launcher", "-f", file], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        bridge = KernelBridgeTest()
+        try:
+            for _ in range(200):
+                if os.path.exists(file) and os.path.getsize(file):
+                    break
+                time.sleep(0.1)
+            time.sleep(2)  # A kernel that does not answer at once is taken for dead.
+            bridge.start()
+            bridge.wait_for_message("ready", timeout=5)
+            bridge.send({"action": "connect", "connection_file": file})
+            assert bridge.wait_for_message("kernel_connected", timeout=40)
+
+            def run(code):
+                bridge.send({"action": "execute", "code": code, "cell_id": "cell"})
+                return bridge.wait_for_message("output", timeout=10)["output"]
+
+            # Now it does not know the request. The forked process has its command line and sockets.
+            run("get_ipython().kernel.control_handlers.pop('interrupt_request')\n"
+                "import os, time\npid = os.getpid()\nif not os.fork():\n"
+                "    while os.getppid() == pid: time.sleep(0.1)\n    os._exit(0)\nprint('ready')")
+            for _ in range(3):
+                assert "text" in run("print('start', flush=True)\nwhile True: time.sleep(0.01)")
+                bridge.send({"action": "interrupt"})
+                assert bridge.wait_for_message("interrupted", timeout=5)
+                assert bridge.wait_for_message("output", timeout=5)["output"]["ename"] == "KeyboardInterrupt"
+                time.sleep(0.5)  # The kernel skips what arrives right after an error
+            assert kernel.poll() is None
+
+            finder = new_bridge()
+            finder.kernel_client = Mock(shell_port=json.load(open(file))["shell_port"])
+            finder.kernel_manager = Mock(connection_file=file)
+            assert finder._find_ipykernel() == kernel.pid
+            finder.kernel_client.shell_port += 1
+            assert finder._find_ipykernel() is None, "It does not listen on that port"
+            finder.kernel_client.shell_port -= 1
+            finder.kernel_manager.connection_file = os.path.join(folder, "other.json")
+            assert finder._find_ipykernel() is None, "It was not started with that file"
+            print("PASS: A connected ipykernel gets a signal")
+        finally:
+            bridge.stop()
+            kernel.kill()
+            kernel.wait()
+
+
 def test_commands_do_not_wait_for_an_inspection():
     """An object can take long to show itself."""
     bridge = KernelBridgeTest()
@@ -1002,6 +1105,8 @@ def run_all_tests():
         test_shutdown_while_the_same_thread_is_sending,
         test_large_stderr_is_read_and_only_its_end_kept,
         test_failed_restart_says_which_command_failed,
+        test_a_kernel_that_was_started_elsewhere_is_never_restarted,
+        test_an_interrupt_that_a_connected_kernel_does_not_confirm,
         test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it,
         test_after_a_break_the_bridge_asks_until_it_hears_an_answer,
         test_late_output_finds_its_run,
@@ -1024,6 +1129,7 @@ def run_all_tests():
         test_interrupt,
         test_interrupt_ends_a_top_level_await,
         test_inspect_does_not_wait_for_a_cell_that_just_started,
+        test_interrupt_of_a_connected_ipykernel_on_this_machine,
         test_commands_do_not_wait_for_an_inspection,
         test_restart,
     ]
