@@ -10,6 +10,9 @@ print('=' .. string.rep('=', 59))
 -- A cell on screen is 10x20 pixels.
 local requests, loads, sizes = {}, 0, {}
 local placed = {} -- the images in the terminal, by "image id/placement id"
+local sent, freed = {}, {} -- images that the terminal has, and how often it was told to forget one, by id
+local sent_paths = {} -- snacks.nvim sends the image in a file only once
+local loading = false -- whether images need time to load
 package.loaded.snacks = { image = {
   placement = {},
   terminal = {
@@ -17,15 +20,25 @@ package.loaded.snacks = { image = {
     size = function() return { cell_width = 10, cell_height = 20 } end,
     request = function(request)
       table.insert(requests, request)
-      placed[request.i .. '/' .. request.p] = request.a == 'p' or nil
+      if request.p then
+        placed[request.i .. '/' .. request.p] = request.a == 'p' and sent[request.i] or nil
+        return
+      end
+      sent[request.i] = nil
+      freed[request.i] = (freed[request.i] or 0) + 1
+      for key in pairs(placed) do
+        if vim.startswith(key, request.i .. '/') then placed[key] = nil end
+      end
     end,
   },
   image = { new = function(path)
     loads = loads + 1
     local width, height = unpack(sizes[vim.fn.readfile(path)[1]])
+    sent[1000 + width] = sent[1000 + width] or not sent_paths[path] or nil
+    sent_paths[path] = true
     return {
       id = 1000 + width, info = { size = { width = width, height = height } },
-      failed = function() return false end, ready = function() return true end,
+      failed = function() return false end, ready = function() return not loading end,
     }
   end },
 } }
@@ -386,6 +399,168 @@ h.run_test('figures_get_their_ids_back_when_an_autocommand_changed_the_color_sch
   h.feedkeys(':split<CR>')
   vim.wait(150)
   h.assert_eq(ids(state), before)
+end)
+
+---What clear_output(wait=True) and then new outputs do
+local function replace_outputs(state, idx, outputs)
+  local output = require('ipynb.output')
+  output.empty_outputs(state.cells[idx])
+  for _, new in ipairs(outputs) do output.append_output(state.cells[idx], new) end
+  output.render_new_output(state, state.cells[idx].id)
+end
+
+---What a figure is shown as, once the ones before it have been freed
+local function wait_shown(state, expected)
+  vim.wait(1000, function() return shown(state) == expected end, 5)
+  h.assert_eq(shown(state), expected)
+  vim.wait(150)
+  h.assert_eq(shown(state), expected, 'After the old figures were freed')
+end
+
+h.run_test('a_live_plot_keeps_only_its_last_figure', function()
+  local state = open_with_outputs({ { figure(20, 5) }, { figure(30, 6) } })
+  local groups, before = count_groups(), ids(state)
+  freed = {}
+  for i = 1, 20 do
+    replace_outputs(state, 1, { figure(40 + i % 10, 5) })
+    vim.wait(60)
+    require('ipynb.output').append_output(state.cells[1], text('frame ' .. i)) -- draws the figure again
+    require('ipynb.output').render_new_output(state, 'cell-1')
+    vim.wait(60)
+  end
+  wait_shown(state, '40, 30')
+  h.assert_eq(drawn(state), '40x5/frame 20, 30x6')
+  h.assert_eq(count_groups(), groups, 'Neovim has room for a limited number of highlight groups')
+  h.assert_eq(ids(state):match(', (.*)'), before:match(', (.*)'), 'The other cell should be left alone')
+  h.assert_eq(vim.tbl_count(placed), 2)
+  h.assert_eq(freed[1300], nil)
+  local count = 0
+  for _, times in pairs(freed) do count = count + times end
+  h.assert_eq(count, 20, 'Each old figure should be freed once')
+  local files = vim.fn.glob(vim.fs.dirname(state.images['cell-1'][1].image.path) .. '/*', true, true)
+  for _, entries in pairs(state.images) do
+    for _, entry in ipairs(entries) do
+      files = vim.tbl_filter(function(file) return file ~= entry.image.path end, files)
+    end
+  end
+  for _, file in ipairs(files) do
+    h.assert_true(not vim.fn.readfile(file)[1]:match('^4%dx5$'), 'The file of an old figure should be gone: ' .. file)
+  end
+end)
+
+h.run_test('figures_that_are_still_shown_elsewhere_or_shown_again_are_not_freed', function()
+  local state = open_with_outputs({ { figure(20, 5) }, { figure(20, 5) } })
+  replace_outputs(state, 1, { figure(30, 6) })
+  wait_shown(state, '30, 20')
+  h.assert_eq(vim.tbl_count(placed), 2, 'Only the placement in cell 1 should be gone')
+  replace_outputs(state, 2, { figure(40, 7) })
+  vim.wait(60) -- the first one is not freed yet
+  replace_outputs(state, 2, { figure(20, 5) })
+  wait_shown(state, '30, 20')
+  replace_outputs(state, 2, { text('no figure') })
+  wait_shown(state, '30')
+  replace_outputs(state, 2, { figure(20, 5), figure(20, 5) }) -- it was freed, so it has to be loaded again
+  wait_shown(state, '30, 20, 20')
+end)
+
+---Draw a figure in cell 1 that takes 60 ms to load, and do something in the meantime
+local function while_loading(state, action)
+  loading = true
+  vim.defer_fn(action, 30)
+  vim.defer_fn(function() loading = false end, 60)
+  local ok, err = pcall(replace_outputs, state, 1, { figure(40, 7) })
+  loading = false
+  assert(ok, err)
+end
+
+h.run_test('the_old_figure_stays_until_the_new_one_is_loaded', function()
+  local state = open_with_outputs({ { figure(20, 5) }, { figure(30, 6) } })
+  local meanwhile
+  while_loading(state, function() meanwhile = shown(state) end)
+  h.assert_eq(meanwhile, '20, 30')
+  wait_shown(state, '40, 30')
+end)
+
+h.run_test('a_figure_that_was_loading_goes_with_its_cell', function()
+  local output, facade = require('ipynb.output'), require('ipynb.facade')
+  for name, case in pairs({
+    ['moving the cell'] = { function(state) facade.move_cell(state, 1, 1) end, '30x6, 40x7' },
+    ['inserting a cell above'] = { function(state) facade.insert_cell(state, 0, 'code') end, ', 40x7, 30x6' },
+    ['deleting the cell'] = { function(state) facade.delete_cell(state, 1) end, '30x6' },
+    ['converting the cell'] = { function(state) facade.set_cell_type(state, 1, 'markdown') end, ', 30x6' },
+    ['clearing the cell'] = { function(state) output.clear_outputs(state, 1) end, ', 30x6' },
+    ['printing'] = { function(state) output.append_output(state.cells[1], text('more')) end, '40x7/more, 30x6' },
+    ['another figure'] = { function(state) replace_outputs(state, 1, { figure(50, 8) }) end, '50x8, 30x6' },
+  }) do
+    local state = open_with_outputs({ { figure(20, 5) }, { figure(30, 6) } })
+    while_loading(state, function() case[1](state) end)
+    local function result()
+      local cells = {}
+      for i, cell in ipairs(state.cells) do
+        local row = cell.output_extmark and vim.api.nvim_buf_get_extmark_by_id(
+          state.facade_buf, vim.api.nvim_create_namespace('notebook_outputs'), cell.output_extmark, {})[1]
+        local _, last = require('ipynb.cells').get_cell_range(state, i)
+        cells[i] = not row and '' or row ~= last and 'under another cell' or vim.split(drawn({
+          facade_buf = state.facade_buf, cells = { cell } }), ', ')[1]
+      end
+      return table.concat(cells, ', ')
+    end
+    vim.wait(1000, function() return result() == case[2] end, 5)
+    vim.wait(150)
+    h.assert_eq(result(), case[2], name)
+    h.assert_true(not shown(state):match('blank'), name)
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('a_display_that_is_updated_while_its_figure_loads_shows_the_new_figure', function()
+  local output = require('ipynb.output')
+  local state = open_with_outputs({ { figure(20, 5) } })
+  local display = {}
+  output.empty_outputs(state.cells[1])
+  output.append_output(state.cells[1], setmetatable(figure(30, 6), display))
+  loading = true
+  vim.defer_fn(function() output.update_display(state, display, figure(40, 7).data, {}) end, 30)
+  vim.defer_fn(function() loading = false end, 60)
+  output.render_outputs(state, 1) -- as after moving a cell
+  loading = false
+  wait_shown(state, '40')
+end)
+
+h.run_test('figures_that_come_faster_than_they_load_are_still_shown', function()
+  local state = open_with_outputs({ { figure(20, 5) } })
+  local image = package.loaded.snacks.image.image
+  local new, stop, seen, frame = image.new, false, {}, 0
+  image.new = function(path)
+    local img, ready = new(path), false
+    vim.defer_fn(function() ready = true end, 40)
+    img.ready = function() return ready end
+    return img
+  end
+  local function next_frame()
+    if stop then return end
+    frame = frame + 1
+    replace_outputs(state, 1, { figure(30 + frame % 40, 5) })
+    vim.defer_fn(next_frame, 10)
+  end
+  vim.schedule(next_frame)
+  vim.wait(1000, function() seen[shown(state)] = true end, 5)
+  stop, image.new = true, new
+  seen.blank = nil
+  h.assert_true(vim.tbl_count(seen) > 4, 'Seen in one second: ' .. table.concat(vim.tbl_keys(seen), ' '))
+end)
+
+h.run_test('the_output_window_follows_a_live_plot', function()
+  local state = open_with_outputs({ { figure(20, 5) } })
+  h.feedkeys('\\ko')
+  local mark = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace('notebook_outputs'), 0, -1, { details = true })[1]
+  replace_outputs(state, 1, { figure(40, 5) })
+  vim.wait(200)
+  local hl = vim.api.nvim_get_hl(0, { name = mark[4].hl_group })
+  h.assert_eq(hl.fg, 1400)
+  h.assert_true(placed[hl.fg .. '/' .. hl.sp], 'The terminal should have the figure')
+  local request = requests[#requests].a == 'p' and requests[#requests] or requests[#requests - 1]
+  h.assert_eq(request.c, 20, 'At the size it has in the window')
 end)
 
 local success = h.summary()

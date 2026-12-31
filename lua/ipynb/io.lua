@@ -885,6 +885,11 @@ local function reload_notebook(state, cells, metadata, cell_ids, generated_ids)
         cell.execution_duration_ms = old.execution_duration_ms
         cell.outputs_unsaved = old.outputs_unsaved or old.source ~= cell.source
         cell._stream_state = old._stream_state
+      elseif same_run and #(cell.outputs or {}) == #(old.outputs or {}) then
+        -- The kernel can still change what a display shows
+        for i, output in ipairs(cell.outputs or {}) do
+          setmetatable(output, getmetatable(old.outputs[i]))
+        end
       end
       -- A finished run that is still on display can print more
       if not cell.run and (keep or same_run) then

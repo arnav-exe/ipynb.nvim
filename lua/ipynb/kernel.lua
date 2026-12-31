@@ -26,6 +26,7 @@ local M = {}
 ---@field lost boolean|nil Whether the connection to a kernel that somebody else started is broken
 ---@field restarts number[]|nil For each restart that has not ended yet, the last run that was requested before it
 ---@field restarting boolean|nil Whether the outputs were cleared for a restart that has not ended yet
+---@field displays table<string, table>|nil By display id, the metatable of all outputs with that id
 
 ---Create a new kernel state for a notebook
 ---@return KernelState
@@ -481,17 +482,51 @@ function M.hand_over_runs(state, old, cell)
   return shown, dropped
 end
 
----Add an output to its cell and draw it. Text that arrives faster than that can be done is
----collected first, because adding it takes longer the more text the cell already has.
+---Get what tells the outputs with a display id from others: their metatable. So copies of an output
+---have it too, wherever the cell goes, and it is not saved.
+---@param kernel KernelState
+---@param display_id string
+---@return table
+local function get_display(kernel, display_id)
+  kernel.displays = kernel.displays or setmetatable({}, { __mode = "v" }) -- until no output has it any more
+  local display = kernel.displays[display_id] or {}
+  kernel.displays[display_id] = display
+  return display
+end
+
+---Change what the outputs with a display id show, after the outputs that arrived before. If the next change
+---has arrived by then, it is left to that one, because looking for the outputs takes time.
+---@param state NotebookState
+---@param display table From get_display
+---@param data table
+---@param metadata table
+local function receive_update(state, display, data, metadata)
+  display.waiting = (display.waiting or 0) + 1
+  vim.schedule(function()
+    display.waiting = display.waiting - 1
+    if display.waiting == 0 then
+      require("ipynb.output").update_display(state, display, data, metadata)
+    end
+  end)
+end
+
+---Empty a cell if the kernel asks for it, add an output and draw it. Text that arrives faster than that
+---can be done is collected first, because adding it takes longer the more text the cell already has.
 ---@param state NotebookState
 ---@param msg table Parsed JSON message
 local function receive_output(state, msg)
   local kernel, output = state.kernel, msg.output
+  if msg.display_id then
+    -- As in Jupyter, a display that uses an id again changes the earlier ones too
+    local display = get_display(kernel, msg.display_id)
+    receive_update(state, display, output.data, output.metadata)
+    setmetatable(output, display)
+  end
   kernel.waiting_outputs = kernel.waiting_outputs or {}
-  if output.output_type == "stream" then
+  if output and output.output_type == "stream" then
     local last = kernel.waiting_outputs[#kernel.waiting_outputs]
-    if last and not last.cleared and last.cell_id == msg.cell_id and last.run == msg.run
-      and last.output.name == output.name and not msg.missing then
+    if last and last.output and not last.cleared and last.cell_id == msg.cell_id and last.run == msg.run
+      and last.output.name == output.name and not msg.missing and not msg.clear then
       table.insert(last.output.text, output.text)
       return
     end
@@ -509,7 +544,12 @@ local function receive_output(state, msg)
     local _, cell = resolve_message_cell(state, msg)
     if cell then
       local output_mod = require("ipynb.output")
-      output_mod.append_output(cell, output, msg.missing)
+      if msg.clear then
+        output_mod.empty_outputs(cell)
+      end
+      if output then
+        output_mod.append_output(cell, output, msg.missing)
+      end
       require("ipynb.state").mark_if_unsaved(state)
       output_mod.render_new_output(state, cell.id)
     end
@@ -531,6 +571,7 @@ local function confirm_output(state, msg)
     return
   end
   local function is_cut()
+    if msg.type == "update_display" then return false end -- it can change any cell
     local _, cell = resolve_message_cell(state, msg)
     return not cell or require("ipynb.output").is_cut(cell)
   end
@@ -659,9 +700,12 @@ local function handle_message(state, msg)
     end
 
   elseif msg_type == "output" then
-    if msg.output then
+    if msg.output or msg.clear then
       receive_output(state, msg)
     end
+
+  elseif msg_type == "update_display" then
+    receive_update(state, get_display(kernel, msg.display_id), msg.data, msg.metadata)
 
   elseif msg_type == "interrupted" then
     -- The signal was sent, but a cell can catch it and go on. The kernel reports
@@ -673,6 +717,7 @@ local function handle_message(state, msg)
 
   elseif msg_type == "restarted" then
     kernel.restarting = nil
+    kernel.displays = nil
     reset_execution(state, table.remove(kernel.restarts or {}, 1))
     close_input_prompt(state)
     vim.schedule(function()
@@ -926,6 +971,7 @@ function M.start_bridge(state, python_path)
   state.kernel.python_path = python
   state.kernel.restarting = nil
   state.kernel.restarts = nil
+  state.kernel.displays = nil
   state.kernel.lost = nil
   drop_inspections(state)
   return true

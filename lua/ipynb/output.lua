@@ -877,6 +877,40 @@ function M.render_new_output(state, cell_id)
   if not ok then error(err, 0) end
 end
 
+---Empty a cell because its code asked for it. The outputs stay on screen until the cell is drawn again,
+---so those that follow can take their place without flicker.
+---@param cell Cell
+function M.empty_outputs(cell)
+  cell.outputs = {}
+  cell.outputs_unsaved = true
+  cell._stream_state = nil
+end
+
+---Change what a display shows, in all outputs with its id
+---@param state NotebookState
+---@param display table Metatable of these outputs (see get_display in kernel.lua)
+---@param data table
+---@param metadata table
+function M.update_display(state, display, data, metadata)
+  for _, cell in ipairs(state.cells) do
+    local found, kept = false, kept_outputs[cell.outputs or {}]
+    for i, output in ipairs(cell.outputs or {}) do
+      if getmetatable(output) == display then
+        found = true
+        if kept and i > (kept.start or 0) then
+          kept.size = add_size(kept.size, { data = data_size(data) - data_size(output.data) })
+        end
+        output.data, output.metadata = data, metadata
+      end
+    end
+    if found then
+      cell.outputs_unsaved = true
+      M.render_new_output(state, cell.id)
+    end
+  end
+  require('ipynb.state').mark_if_unsaved(state)
+end
+
 ---Clear outputs for a cell
 ---@param state NotebookState
 ---@param cell_idx number
