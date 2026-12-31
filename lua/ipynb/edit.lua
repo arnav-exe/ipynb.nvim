@@ -870,7 +870,7 @@ end
 function M.end_undo_step(state)
   if state.edit_state then state.edit_state.insert_synced = false end
   vim.api.nvim_buf_call(state.facade_buf, function()
-    vim.cmd('let &undolevels = &undolevels')
+    vim.cmd('let &l:undolevels = &l:undolevels')
   end)
 end
 

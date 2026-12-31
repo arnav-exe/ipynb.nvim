@@ -18,7 +18,7 @@ function M.apply(state, updates)
   vim.bo[buf].modifiable = true
   local ok, err = pcall(api.nvim_buf_call, buf, function()
     -- Start a new undo block, then join the remaining cell edits to it.
-    vim.cmd('let &undolevels = &undolevels')
+    vim.cmd('let &l:undolevels = &l:undolevels')
     local changed = false
     for i = #state.cells, 1, -1 do
       local lines = updates[i]
