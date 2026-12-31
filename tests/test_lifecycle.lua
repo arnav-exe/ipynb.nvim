@@ -96,15 +96,17 @@ end)
 
 h.run_test('a queued diagnostic update survives shadow teardown', function()
   local state = notebook()
+  local namespace = api.nvim_create_namespace('test_lifecycle')
   local pending = {}
   local schedule = vim.schedule
   vim.schedule = function(fn) table.insert(pending, fn) end
-  local ok, err = pcall(api.nvim_exec_autocmds, 'DiagnosticChanged', { buffer = state.shadow_buf })
+  local ok, err = pcall(vim.diagnostic.set, namespace, state.shadow_buf, { { lnum = 1, col = 0, message = 'late' } })
   vim.schedule = schedule
   assert(ok, err)
   assert(#pending > 0)
   require('ipynb.lsp.shadow').remove(state)
   for _, fn in ipairs(pending) do fn() end
+  h.assert_eq(#vim.diagnostic.get(), 0, 'Diagnostics about a buffer that is gone')
 end)
 
 if h.summary() then vim.cmd('qa!') else vim.cmd('cquit 1') end

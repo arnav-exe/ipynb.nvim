@@ -77,6 +77,17 @@ h.run_test('set_kernel_uses_the_language_and_title_of_the_kernelspec', function(
   end
 end)
 
+-- Language servers do not get the magics of a Python notebook. In R, `%` is an operator.
+h.run_test('set_kernel_updates_the_text_for_the_language_server', function()
+  local state = open()
+  state.cells[1].source = '%matplotlib inline'
+  require('ipynb.facade').refresh(state)
+  for _, k in ipairs({ { 'stats', '%matplotlib inline' }, { 'rapids', 'eval("")  # ipynb 1' } }) do
+    set('NotebookSetKernel ' .. k[1])
+    h.assert_eq(vim.api.nvim_buf_get_lines(state.shadow_buf, 1, 2, false)[1], k[2], k[1])
+  end
+end)
+
 h.run_test('set_kernel_keeps_the_language_if_jupyter_does_not_know_it', function()
   open()
   set('NotebookSetKernel nolang')

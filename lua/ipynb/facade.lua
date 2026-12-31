@@ -205,6 +205,7 @@ function M.refresh(state)
   cells_mod.record_cells(state)
   cells_mod.place_markers(state)
   folding.restore(state)
+  lsp_mod.refresh_facade_diagnostics(state)
 
   local visuals = require('ipynb.visuals')
   visuals.render_all(state)

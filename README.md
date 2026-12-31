@@ -24,7 +24,7 @@ The plugin uses a modal editing approach:
 - **Notebook mode**: for navigating and managing cells
 - **Cell mode**: for editing cell content in an isolated buffer
 
-Under the hood, the notebook is rendered into a single buffer for display. Entering Cell mode opens an isolated buffer for just the active cell, and edits sync back to the notebook buffer. In parallel, all code cells are mirrored into a shared “shadow” buffer that LSP requests are proxied through. This design aims to preserve the feel of Jupyter notebooks.
+Under the hood, the notebook is rendered into a single buffer for display. Entering Cell mode opens an isolated buffer for just the active cell, and edits sync back to the notebook buffer. In parallel, all code cells are mirrored into a shared “shadow” buffer that LSP requests are proxied through. In a Python notebook, it holds placeholders instead of magics (`%matplotlib inline`), shell commands (`!ls`) and help requests (`print?`), so language servers do not report them as errors, and formatting leaves them as they are. This design aims to preserve the feel of Jupyter notebooks.
 
 ## ⚡️ Requirements
 
