@@ -48,7 +48,7 @@ function M.run(state, client, kind, mode, title, offered_tick)
     close_document()
     if timer and not timer:is_closing() then timer:close() end
     api.nvim_buf_delete(scratch, { force = true })
-    if reason then vim.notify(tostring(reason), vim.log.levels.WARN) end
+    if reason then vim.notify((tostring(reason):gsub('^%S*%.lua:%d+: ', '')), vim.log.levels.WARN) end
   end
   local function current()
     if require('ipynb.state').get_by_facade(state.facade_buf) ~= state then
@@ -88,12 +88,11 @@ function M.run(state, client, kind, mode, title, offered_tick)
     if doc.cell then
       local source = state.cells[doc.cell].source
       doc.synthetic_eol = source:sub(-1) ~= '\n'
-      if doc.synthetic_eol then source = source .. '\n' end
-      lines = vim.split(source, '\n', { plain = true })
+      lines = require('ipynb.lsp.magics').mask(state, vim.split(source, '\n', { plain = true }))
+      if doc.synthetic_eol then table.insert(lines, '') end
     else
       lines = api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
     end
-    if doc.cell then lines = require('ipynb.lsp.magics').mask(state, lines) end
     api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
     local last = #lines - 1
     local range = { start = { line = 0, character = 0 }, ['end'] = {

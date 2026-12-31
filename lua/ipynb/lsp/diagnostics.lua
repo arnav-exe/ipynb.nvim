@@ -100,11 +100,24 @@ local function is_false_alarm(state, item)
   local lines, diagnostic = lines_of(item.cell), item.diagnostic
   local line, col = lines[item.row + 1], diagnostic.col
   item.cell.masked = item.cell.masked or magics.mask(state, lines)
-  if magics.is_hidden(item.cell.masked[item.row + 1], col) then return true end
+  local masked = item.cell.masked
+  if magics.is_hidden(masked[item.row + 1], col) then return true end
   if state.shadow_lang ~= 'python' then return false end
 
-  if UNUSED_EXPRESSION[diagnostic.code] and not line:find('^%s') then
-    return not vim.iter(vim.list_slice(lines, item.end_row + 2)):any(function(l) return l:find('^%s*[^%s#]') end)
+  if UNUSED_EXPRESSION[diagnostic.code] then
+    if masked[item.row + 1] ~= line then return true end -- `%timeit f(x)`
+    return not line:find('^%s')
+      and not vim.iter(vim.list_slice(lines, item.end_row + 2)):any(function(l) return l:find('^%s*[^%s#]') end)
+  end
+
+  -- Imports belong at the top of their cell. What is above it in the file is in other cells.
+  if diagnostic.code == 'E402' then
+    for i = 1, item.row do
+      if masked[i] == lines[i] and lines[i]:find('^[^%s#)]') and not lines[i]:find('^import%s') and not lines[i]:find('^from%s') then
+        return false
+      end
+    end
+    return true
   end
 
   -- Errors about the awaited value have a code, and do not mention where `await` is

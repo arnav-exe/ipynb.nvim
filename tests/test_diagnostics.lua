@@ -30,6 +30,8 @@ local function new_server(opts)
     hovered = {}, -- text at and after the position of each hover request
     extra = nil, -- function(lines) that returns more diagnostics
     format = nil, -- function(lines) that returns the edits of a formatter
+    rename = nil, -- edits to answer a rename with, instead of those that rename x
+    cancel = 0, -- number of requests for diagnostics to answer with "ask again"
     text = nil, -- what the client sent
     dispatchers = nil,
   }, opts or {})
@@ -64,23 +66,38 @@ local function server_cmd(dispatchers)
   return {
     request = function(method, params, callback, on_reply)
       id = id + 1
-      local this, result = id, nil
+      local this, result, err = id, nil, nil
       if method == 'initialize' then
         result = { capabilities = {
           textDocumentSync = { openClose = true, change = 1 },
           diagnosticProvider = server.pull and { interFileDependencies = true, workspaceDiagnostics = false } or nil,
           documentRangeFormattingProvider = true,
           renameProvider = true,
+          completionProvider = vim.empty_dict(),
           hoverProvider = true,
         } }
       elseif method == 'textDocument/diagnostic' then
         server.asked = server.asked + 1
-        result = { kind = 'full', items = report() }
+        if server.cancel > 0 then
+          server.cancel = server.cancel - 1
+          err = { code = vim.lsp.protocol.ErrorCodes.ServerCancelled, message = 'busy', data = { retriggerRequest = true } }
+        else
+          result = { kind = 'full', items = report() }
+        end
       elseif method == 'textDocument/rangeFormatting' then
         result = server.format(vim.split(server.text, '\n', { plain = true }))
       elseif method == 'textDocument/hover' then
         table.insert(server.hovered, vim.split(server.text, '\n', { plain = true })[params.position.line + 1]
           :sub(params.position.character + 1))
+      elseif method == 'textDocument/completion' then
+        -- One item for each line of the first cell, with an import above that line
+        result = {}
+        for i = 1, params.position.line do
+          local range = { start = { line = i, character = 0 }, ['end'] = { line = i, character = 0 } }
+          table.insert(result, { label = tostring(i), additionalTextEdits = { { range = range, newText = 'import a\n' } } })
+        end
+      elseif method == 'textDocument/rename' and server.rename then
+        result = { changes = { [params.textDocument.uri] = server.rename } }
       elseif method == 'textDocument/rename' then
         local edits = {}
         for row, line in ipairs(vim.split(server.text, '\n', { plain = true })) do
@@ -95,7 +112,7 @@ local function server_cmd(dispatchers)
       local function answer()
         if closing then return end
         if on_reply then on_reply(this) end
-        callback(nil, result)
+        callback(err, result)
       end
       if method == 'textDocument/diagnostic' and server.hold then
         table.insert(server.held, answer)
@@ -352,6 +369,31 @@ h.run_test('typing_does_not_flood_the_server', function()
   h.assert_eq(server.asked, 2, 'Requests after the last answer')
 end)
 
+h.run_test('busy_server_is_asked_again', function()
+  local state = open({ 'bad1' }, { cancel = 2 })
+  settle()
+  h.assert_eq(shown(state.facade_buf), '2: bad1')
+  h.assert_eq(server.asked, 3)
+end)
+
+-- Neovim shows no diagnostics that arrive in insert mode until it is left, and then only those of that buffer
+h.run_test('diagnostics_that_arrive_while_typing_are_shown_afterwards', function()
+  local state = open({ 'x = 1', 'bad1' }, { hold = true })
+  h.assert_true(vim.wait(1000, function() return #server.held == 1 end), 'Expected a request')
+  h.enter_cell(1)
+  local mode, while_typing = nil, nil
+  vim.keymap.set('i', '<F5>', function()
+    table.remove(server.held, 1)()
+    vim.wait(50)
+    mode, while_typing = vim.fn.mode(), select(2, shown(state.facade_buf))
+  end)
+  h.feedkeys('i<F5><Esc>')
+  vim.keymap.del('i', '<F5>')
+  h.assert_eq(mode, 'i')
+  h.assert_eq(while_typing, '', 'Drawn in the notebook in insert mode')
+  assert_diagnostics(state, 'After leaving insert mode')
+end)
+
 h.run_test('answer_for_a_closed_notebook_is_dropped', function()
   local state = open({ 'bad1' }, { hold = true })
   h.assert_true(vim.wait(1000, function() return #server.held == 1 end), 'Expected a request')
@@ -380,17 +422,17 @@ end)
 h.run_test('server_gets_no_magics', function()
   -- Each line, and what the server gets. The number at the end is the line in the cell.
   local lines = {
-    { '%matplotlib inline', '# ipynb.nvim: magic 1' },
+    { '%matplotlib inline', 'eval("")  # ipynb 1' },
     { 'if x:', 'if x:' },
-    { '    !ls {x}', '    pass  # ipynb.nvim: magic 3' },
-    { 'files = !ls', 'files = eval("")  # ipynb.nvim: magic 4' },
-    { 'd["é"] = %who_ls int', 'd["é"] = eval("")  # ipynb.nvim: magic 5' },
-    { '!pip install \\', '# ipynb.nvim: magic 6' },
-    { '    numpy', '# ipynb.nvim: magic 7' },
-    { '?print', '# ipynb.nvim: magic 8' },
-    { 'np.sum??', '# ipynb.nvim: magic 9' },
-    { '%time y = f(x)', '0_0  ;y = f(x)  # ipynb.nvim: magic 10' },
-    { '%timeit -n 10 -r3 f(x)', '0_0              ;f(x)  # ipynb.nvim: magic 11' },
+    { '    !ls {x}', '    eval("")  # ipynb 3' },
+    { 'files = !ls', 'files = eval("")  # ipynb 4' },
+    { 'd["é"] = %who_ls int', 'd["é"] = eval("")  # ipynb 5' },
+    { '!pip install \\', 'eval("")  # ipynb 6' },
+    { '    numpy', 'eval("")  # ipynb 7' },
+    { '?print', 'eval("")  # ipynb 8' },
+    { 'np.sum??', 'eval("")  # ipynb 9' },
+    { '%time y = f(x)', '0_0  ;y = f(x)  # ipynb 10' },
+    { '%timeit -n 10 -r3 f(x)', '0_0              ;f(x)  # ipynb 11' },
     -- Python
     { 's = """' }, { '%matplotlib inline' }, { '!ls' }, { 'really?' }, { 'x = !ls' }, { '"""' },
     { "t = 'it\\'s \\" }, { "%s?' # why?" },
@@ -409,7 +451,7 @@ end)
 
 h.run_test('server_gets_no_cells_in_other_languages', function()
   local state = open({ '\n%%bash\necho "$x" (\n', '%%time\nx = 1\n!ls', '%%capture out\nprint(1)', 'x = 1\n%%bash' })
-  h.assert_eq(table.concat(shadow_lines(state, 0, -1), '|'):gsub('# ipynb.nvim: magic', '#'), table.concat({
+  h.assert_eq(table.concat(shadow_lines(state, 0, -1), '|'):gsub('eval%(""%)  # ipynb', '#'), table.concat({
     '', '# 1', '# 2', '# 3', '# 4', '', '',
     '', '# 1', 'x = 1', '# 3', '', '',
     '', '# 1', 'print(1)', '', '',
@@ -421,7 +463,7 @@ h.run_test('typing_a_magic_hides_it', function()
   local state = open({ 'x = 1' })
   h.enter_cell(1)
   type_keys('o!ls<Esc>')
-  h.assert_eq(sent(state)[2], '# ipynb.nvim: magic 2')
+  h.assert_eq(sent(state)[2], 'eval("")  # ipynb 2')
   type_keys('0x')
   h.assert_eq(sent(state)[2], 'ls')
   h.assert_eq(state.cells[1].source, 'x = 1\nls')
@@ -448,17 +490,17 @@ h.run_test('diagnostics_about_hidden_text_are_dropped', function()
 end)
 
 h.run_test('requests_about_a_magic_find_nothing', function()
-  local state = open({ 'x = !ls\n%time y = 1' })
+  local state = open({ 'x = !ls\n%time y = 1\nif x:\n    !ls' })
   for _, in_cell in ipairs({ false, true }) do
     goto_cell(state, 1)
     if in_cell then h.feedkeys('<CR>') end
-    for _, keys in ipairs({ '0', 'f!', 'fl', 'j0', 'fy' }) do
+    for _, keys in ipairs({ '0', 'f!', 'fl', 'hh', 'j0', 'fy', '2j0', 'f!' }) do
       h.feedkeys(keys)
       vim.lsp.buf.hover()
     end
     vim.wait(50)
     h.assert_eq(table.concat(server.hovered, '|'),
-      'x = eval("")  # ipynb.nvim: magic 1||||y = 1  # ipynb.nvim: magic 2', in_cell and 'In the cell' or 'In the notebook')
+      'x = eval("")  # ipynb 1|||||y = 1  # ipynb 2||', in_cell and 'In the cell' or 'In the notebook')
     server.hovered = {}
   end
 end)
@@ -525,6 +567,24 @@ h.run_test('notebook_code_is_not_reported_as_wrong', function()
   }, ', '))
 end)
 
+h.run_test('imports_may_follow_code_in_other_cells', function()
+  local state = open({ 'x = 1', '%who\nfrom a import (\n    b,\n)\nimport c', 'import d\nx\nimport e' }, { extra = function(lines)
+    local found = {}
+    for row, line in ipairs(lines) do
+      if line:find('import') then table.insert(found, diagnostic(row - 1, 0, #line, line, 'E402')) end
+    end
+    return found
+  end })
+  settle()
+  h.assert_eq(shown(state.facade_buf), '16: import e')
+end)
+
+h.run_test('timed_code_may_be_an_expression', function()
+  local state = open({ '%timeit bad1\nbad2\nx = 1' }, { extra = function() return { diagnostic(1, 8, 12, 'bad1', 'reportUnusedExpression'), diagnostic(2, 0, 4, 'bad2', 'reportUnusedExpression') } end })
+  settle()
+  h.assert_eq(shown(state.facade_buf), '2: bad1, 3: bad2, 3: bad2')
+end)
+
 -- A formatter that replaces the code of each cell: `edits` maps a line of the server's text to new lines
 local function formatter(change)
   return function(lines)
@@ -558,13 +618,13 @@ h.run_test('formatting_keeps_magics', function()
   h.assert_eq(state.cells[3].source, 'a = 1')
   h.assert_eq(messages[1], 'Formatted 2 cell(s)')
   local notebook = table.concat(vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false), '\n')
-  h.assert_eq(notebook:find('ipynb.nvim: magic', 1, true), nil, 'The notebook should not get what stands for a magic')
+  h.assert_eq(notebook:find('# ipynb', 1, true), nil, 'The notebook should not get what stands for a magic')
 end)
 
 h.run_test('range_formatting_keeps_magics', function()
   for _, in_cell in ipairs({ false, true }) do
     local state = open({ '%who\na=1\nif x:\n    !ls', 'b=1' }, { format = formatter(function(line)
-      return line:find('^a') and 'a = 1' or line:gsub('pass', in_cell and 'pass' or 'pass ')
+      return line:find('^a') and 'a = 1' or line
     end) })
     goto_cell(state, 1)
     if in_cell then h.feedkeys('<CR>') end
@@ -579,7 +639,7 @@ h.run_test('range_formatting_keeps_magics', function()
     end
     format()
     h.assert_eq(state.cells[1].source, '%who\na = 1\nif x:\n    !ls', in_cell and 'In the cell' or 'In the notebook')
-    server.format = formatter(function(line) return line:gsub('pass.*', 'pass') end)
+    server.format = formatter(function(line) return line:gsub('eval.*', 'pass') end)
     format()
     h.assert_eq(state.cells[1].source, '%who\na = 1\nif x:\n    !ls', 'An edit that changes the magic')
     h.assert_true(messages[#messages]:find('would change a magic command'), 'Expected a message')
@@ -598,16 +658,96 @@ h.run_test('rename_keeps_magics', function()
   h.assert_eq(state.cells[2].source, '%%bash\nx=1')
 end)
 
-h.run_test('edits_that_change_a_magic_are_refused', function()
-  for _, new in ipairs({ '', 'x = 2', 'pass  # comment' }) do
-    local state = open({ 'x=1\nif x:\n    %who', 'y=1' }, { format = formatter(function(line)
-      return line:find('magic', 1, true) and new or line:gsub('=', ' = ')
-    end) })
-    h.feedkeys(':NotebookFormatAll<CR>')
-    h.assert_true(vim.wait(2000, function() return #messages > 1 end), 'Expected two messages')
-    h.assert_eq(state.cells[1].source, 'x=1\nif x:\n    %who', 'With a magic')
-    h.assert_eq(state.cells[2].source, 'y = 1', 'Another cell')
-    h.assert_eq(messages[1], 'Not formatted: this would change a magic command')
+---A formatter that replaces the lines of the first cell
+local function rewriter(source, change)
+  local count = #vim.split(source, '\n')
+  return function(lines)
+    local old = vim.list_slice(lines, 2, count + 1)
+    return { {
+      range = { start = { line = 1, character = 0 }, ['end'] = { line = count, character = #old[count] } },
+      newText = table.concat(change(old), '\n'),
+    } }
+  end
+end
+
+h.run_test('edits_that_do_not_leave_magics_alone_are_refused', function()
+  local pip = 'if x:\n    !pip install \\\n        torch \\\n  numpy\ny = 1'
+  for what, case in pairs({
+    ['A line in a continued magic'] = { pip, function(l) return { l[1], l[2], '', l[3], l[4], l[5] } end },
+    ['Code in a continued magic'] = { pip, function(l) return { l[1], l[2], l[3], '    z = 2', l[4], l[5] } end },
+    ['Lines of a magic in another order'] = { pip, function(l) return { l[1], l[2], l[4], l[3], l[5] } end },
+    ['A line of a magic is gone'] = { pip, function(l) return { l[1], l[2], l[4], l[5] } end },
+    ['A magic is gone'] = { '%who\nx = 1', function(l) return { l[2] } end },
+    ['A magic comes twice'] = { '%who\nx = 1', function(l) return { l[1], l[1], l[2] } end },
+    ['Two magics in another order'] = { '%who\n%pwd', function(l) return { l[2], l[1] } end },
+    ['Something else on the line'] = { '%who\nx = 1', function(l) return { 'z = ' .. l[1], l[2] } end },
+    ['A magic in a string'] = { 'x = 1\n%who\ny = 2', function(l) return { 'x = """', l[2], '"""' } end },
+    ['An import before a magic'] = { 'import b\n!ls\nimport c\nimport a', function(l) return { l[4], l[1], l[2], l[3] } end },
+    ['An import after a magic'] = { 'import b\n!ls\nimport c', function(l) return { l[2], l[1], l[3] } end },
+    ['Code above a cell magic'] = { '%%time\nx = 1', function(l) return { 'import a', l[1], l[2] } end },
+    ['Code in another language'] = { '%%bash\nls\n', function(l) return { l[1], l[2] } end },
+    ['Indentation that IPython needs'] = { 'if x:\n  !a \\\n # b \\\n  c\n  y', function(l)
+      return vim.tbl_map(function(line) return (line:gsub('^  ', '    ')) end, l)
+    end },
+  }) do
+    local state = open({ case[1], 'y=1' }, { format = rewriter(case[1], case[2]) })
+    h.enter_cell(1)
+    vim.lsp.buf.format()
+    h.assert_true(vim.wait(2000, function() return #messages > 0 end), what .. ': expected a message')
+    h.assert_eq(messages[1], 'Not formatted. This would change a magic command, or move code to the other side of one', what)
+    h.assert_eq(state.cells[1].source, case[1], what)
+    h.assert_eq(h.get_edit_buffer_content(), case[1], what .. ', in the cell')
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('format_all_says_which_cells_it_left_alone', function()
+  local state = open({ 'x=1\n%who', 'y=1' }, { format = formatter(function(line)
+    return line:find('# ipynb', 1, true) and 'pass' or line:gsub('=', ' = ')
+  end) })
+  h.feedkeys(':NotebookFormatAll<CR>')
+  h.assert_true(vim.wait(2000, function() return #messages > 1 end), 'Expected two messages')
+  h.assert_eq(state.cells[1].source, 'x=1\n%who', 'With a magic')
+  h.assert_eq(state.cells[2].source, 'y = 1', 'Another cell')
+  h.assert_eq(messages[1], 'Formatted 1 cell(s)')
+  h.assert_eq(messages[2], 'Left 1 cell(s) as they were. This would change a magic command, or move code to the other side of one')
+end)
+
+h.run_test('edits_that_move_code_to_another_cell_across_a_magic_are_refused', function()
+  local function edit(row, col, end_row, text)
+    return { range = { start = { line = row, character = col }, ['end'] = { line = end_row, character = 0 } }, newText = text }
+  end
+  vim.ui.input = function(_, on_confirm) on_confirm('new') end ---@diagnostic disable-line: duplicate-set-field
+  for middle, message in pairs({ ['y = 1'] = 'Renamed 2 occurrences', ['%who'] = 'Rename failed: This would change a magic command' }) do
+    -- `x` moves from the last cell to the first
+    local state = open({ 'a = 1', middle, 'x = 2\nz = 3' })
+    server.rename = { edit(1, 0, 1, 'x = 2\n'), edit(9, 0, 10, '') }
+    goto_cell(state, 3)
+    h.feedkeys('grn')
+    h.assert_true(vim.wait(2000, function() return #messages > 0 end), 'Expected a message')
+    h.assert_eq(messages[1]:sub(1, #message), message)
+    h.assert_eq(state.cells[1].source, middle == '%who' and 'a = 1' or 'x = 2\na = 1')
+    h.assert_eq(state.cells[3].source, middle == '%who' and 'x = 2\nz = 3' or 'z = 3')
+    h.close_all_notebooks()
+  end
+end)
+
+h.run_test('completions_that_would_change_a_magic_are_not_offered', function()
+  for source, offered in pairs({
+    ['%who\nx'] = '1 2', -- before the magic, before the code
+    ['!ls \\\n  -l\nx'] = '1 3', -- not inside the magic
+    ['%%time\nx'] = '2', -- the cell magic has to stay at the top
+  }) do
+    open({ source })
+    h.enter_cell(1)
+    h.feedkeys('G')
+    local labels
+    local params = vim.lsp.util.make_position_params(0, 'utf-16')
+    vim.lsp.get_clients({ bufnr = 0 })[1]:request('textDocument/completion', params, function(_, items)
+      labels = vim.tbl_map(function(item) return item.label end, items)
+    end, 0)
+    h.assert_true(vim.wait(2000, function() return labels ~= nil end), 'Expected an answer')
+    h.assert_eq(table.concat(labels, ' '), offered, source)
     h.close_all_notebooks()
   end
 end)

@@ -82,7 +82,7 @@ h.run_test('set_kernel_updates_the_text_for_the_language_server', function()
   local state = open()
   state.cells[1].source = '%matplotlib inline'
   require('ipynb.facade').refresh(state)
-  for _, k in ipairs({ { 'stats', '%matplotlib inline' }, { 'rapids', '# ipynb.nvim: magic 1' } }) do
+  for _, k in ipairs({ { 'stats', '%matplotlib inline' }, { 'rapids', 'eval("")  # ipynb 1' } }) do
     set('NotebookSetKernel ' .. k[1])
     h.assert_eq(vim.api.nvim_buf_get_lines(state.shadow_buf, 1, 2, false)[1], k[2], k[1])
   end

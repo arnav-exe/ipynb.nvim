@@ -7,8 +7,6 @@ local M = {}
 local util = require('ipynb.lsp.util')
 local magics = require('ipynb.lsp.magics')
 
-local MAGIC_CHANGED = 'Not formatted: this would change a magic command'
-
 -- Answers of the server only fit the text that they were made for. Applying one after the user has
 -- typed something would overwrite it.
 local CHANGED = 'Not formatted: the cell changed in the meantime'
@@ -92,6 +90,14 @@ function M.apply_edits_to_lines(lines, edits)
   return lines
 end
 
+---Tell the user that a cell was left alone
+---@param refused boolean|nil
+local function notify_refused(refused)
+  if refused then
+    vim.notify('Not formatted. ' .. magics.REFUSED, vim.log.levels.WARN)
+  end
+end
+
 ---Handle textDocument/formatting interception
 ---@param ctx BufferContext
 ---@param _method string
@@ -113,7 +119,8 @@ local function handle_document_format(ctx, _method, _params, handler, _client, _
   vim.schedule(function()
     if ctx.is_edit_buf and state.edit_state then
       -- In edit float: format just this cell
-      M.format_cell(state, state.edit_state.cell_idx, function()
+      M.format_cell(state, state.edit_state.cell_idx, function(_, refused)
+        notify_refused(refused)
         if handler then handler(nil, {}) end
       end)
     else
@@ -200,7 +207,7 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
           local old_lines = vim.api.nvim_buf_get_lines(edit_buf, 0, -1, false)
           local lines = magics.unmask(state, old_lines, M.apply_edits_to_lines(magics.mask(state, old_lines), translated))
           if not lines then
-            vim.notify(MAGIC_CHANGED, vim.log.levels.WARN)
+            notify_refused(true)
             if orig_handler then orig_handler(nil, {}) end
             return
           end
@@ -302,7 +309,7 @@ end
 ---Format a single cell using LSP range formatting
 ---@param state NotebookState
 ---@param cell_idx number
----@param callback fun(changed: boolean|nil)|nil Called after formatting completes, without `changed` if it failed
+---@param callback fun(changed: boolean|nil, refused: boolean|nil)|nil Called after formatting completes, without `changed` if it failed. `refused` if that was because of a magic.
 ---@param join_tick number|nil Join the undo step before this one if the notebook still has this changedtick
 function M.format_cell(state, cell_idx, callback, join_tick)
   local cells_mod = require('ipynb.cells')
@@ -430,8 +437,7 @@ function M.format_cell(state, cell_idx, callback, join_tick)
 
         new_lines = magics.unmask(state, old_lines, new_lines)
         if not new_lines then
-          vim.notify(MAGIC_CHANGED, vim.log.levels.WARN)
-          if callback then callback() end
+          if callback then callback(nil, true) end
           return
         end
 
@@ -521,13 +527,16 @@ function M.format_all_cells(state, callback)
     return
   end
 
-  local formatted = 0
+  local formatted, left = 0, 0
   local last_tick -- of the notebook after the last change, so that all cells are one undo step
 
   local function format_next(idx)
     if idx > #code_cells then
       -- All done
       vim.notify(string.format('Formatted %d cell(s)', formatted), vim.log.levels.INFO)
+      if left > 0 then
+        vim.notify(string.format('Left %d cell(s) as they were. %s', left, magics.REFUSED), vim.log.levels.WARN)
+      end
 
       -- Final refresh
       shadow.refresh_shadow(state)
@@ -542,11 +551,12 @@ function M.format_all_cells(state, callback)
     if not cell_idx then
       return format_next(idx + 1)
     end
-    M.format_cell(state, cell_idx, function(changed)
+    M.format_cell(state, cell_idx, function(changed, refused)
       if changed then
         formatted = formatted + 1
         last_tick = vim.api.nvim_buf_get_changedtick(state.facade_buf)
       end
+      if refused then left = left + 1 end
       -- Process next cell
       format_next(idx + 1)
     end, last_tick)
@@ -555,9 +565,11 @@ function M.format_all_cells(state, callback)
   format_next(1)
 end
 
----Tell the user what `format_cell` did. A failure has already been reported.
+---Tell the user what `format_cell` did. Other failures have already been reported.
 ---@param changed boolean|nil
-local function notify_result(changed)
+---@param refused boolean|nil
+local function notify_result(changed, refused)
+  notify_refused(refused)
   if changed ~= nil then
     vim.notify(changed and 'Cell formatted' or 'No formatting changes', vim.log.levels.INFO)
   end
