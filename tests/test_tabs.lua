@@ -79,7 +79,33 @@ run_test('cell_closes_when_the_notebook_is_read_again_in_another_tab', { '<CR>',
 run_test('cell_closes_when_the_notebook_is_deleted_in_another_tab',
   { ':vsplit other<CR>', '<C-w>p', '<CR>', FLOAT, ':tabnew<CR>', ':bdelete! nb.ipynb<CR>' }, { focus = 'other' })
 
+-- Here Neovim closes the window, and the plugin has no part in it
+local CHANGE = { '<CR>', 'ob = 1<Esc>', '<Esc>', '<CR>', ':NotebookOutput<CR>', 'q' }
+for name, keys in pairs({
+  bdelete_all = { ':tabnew<CR>', ':silent! %bdelete<CR>' },
+  bwipeout_all = { ':tabnew<CR>', ':silent! %bwipeout<CR>' },
+  tab_opened_without_events = { ':noautocmd tabnew<CR>', ':silent! %bdelete<CR>' },
+  buffer_deleted = { ':tabnew<CR>', "<Cmd>lua vim.api.nvim_buf_delete(vim.fn.bufnr('nb.ipynb:a'), { force = true })<CR>" },
+}) do
+  run_test('cell_closed_by_neovim_in_another_tab_while_the_notebook_stays_open: ' .. name, vim.list_extend(vim.deepcopy(CHANGE), keys))
+end
+
+-- The cell then becomes the current window of its tab page while that is not shown
+run_test('cell_closes_when_the_notebook_is_read_again_after_its_output_window_was_closed_from_another_tab',
+  { '<CR>', ':NotebookOutput<CR>', ':tab split<CR>', 'q', ':checktime<CR>' }, { change = true })
+
+run_test('output_window_closed_by_neovim_in_another_tab',
+  { '<CR>', 'ob = 1<Esc>', '<Esc>', ':NotebookOutput<CR>', FLOAT, ':tabnew<CR>', ':silent! %bdelete<CR>' })
+
 run_test('output_window_closes_from_its_split_in_another_tab', { ':NotebookOutput<CR>', FLOAT, ':tab split<CR>', 'q' })
+
+for name, close in pairs({
+  plugin = { ':tab split<CR>', 'q' },
+  neovim = { '<Cmd>lua buf = vim.api.nvim_get_current_buf()<CR>', ':tabnew<CR>', '<Cmd>lua vim.api.nvim_buf_delete(buf, {})<CR>' },
+}) do
+  run_test('focus_goes_to_the_notebook_and_not_to_the_first_window: closed by ' .. name,
+    vim.list_extend({ ':leftabove vsplit other<CR>', '<C-w>p', ':NotebookOutput<CR>', FLOAT }, close))
+end
 
 run_test('list_of_variables_closes_from_its_split_in_another_tab', {
   "<Cmd>lua require('ipynb.inspector').show_variables_float({ 'a: int = 1' }, 1, { a = { string_form = '1' } })<CR>",
