@@ -6,6 +6,25 @@ local M = {}
 
 local util = require('ipynb.lsp.util')
 
+-- Answers of the server only fit the text that they were made for. Applying one after the user has
+-- typed something would overwrite it.
+local CHANGED = 'Not formatted: the cell changed in the meantime'
+
+---Bring the notebook up to date with the cell that is being edited
+---@param state NotebookState
+local function sync_edit(state)
+  require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+end
+
+---@param state NotebookState
+---@param id string
+---@return number|nil
+local function find_code_cell(state, id)
+  for i, cell in ipairs(state.cells) do
+    if cell.id == id then return cell.type == 'code' and i or nil end
+  end
+end
+
 ---Apply LSP text edits to a Lua table of lines (avoids buffer side effects)
 ---@param lines string[] Current lines (will be modified in place)
 ---@param edits table[] LSP TextEdit objects with range and newText
@@ -139,6 +158,10 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
       return true, 1
     end
 
+    local requested_buf = state.edit_state.buf
+    sync_edit(state)
+    local requested = cell.source
+
     -- Pass through to shadow buffer, apply edits to edit buffer
     local rewritten_params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
     local orig_handler = handler
@@ -151,7 +174,9 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
       -- Translate edits back to edit buffer coordinates and apply
       vim.schedule(function()
         local edit_state = state.edit_state
-        if not edit_state then
+        if not edit_state or edit_state.buf ~= requested_buf
+          or table.concat(vim.api.nvim_buf_get_lines(requested_buf, 0, -1, false), '\n') ~= requested then
+          vim.notify(CHANGED, vim.log.levels.INFO)
           if orig_handler then orig_handler(nil, {}) end
           return
         end
@@ -223,6 +248,8 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
     return true, 1
   end
 
+  local requested = vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false)
+
   -- Pass through to shadow buffer, but wrap handler to apply edits ourselves
   local rewritten_params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
   local orig_handler = handler
@@ -235,6 +262,11 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
     -- Apply edits to facade buffer ourselves
     vim.schedule(function()
       if not state.facade_buf or not vim.api.nvim_buf_is_valid(state.facade_buf) then
+        if orig_handler then orig_handler(nil, {}) end
+        return
+      end
+      if state.edit_state or not vim.deep_equal(vim.api.nvim_buf_get_lines(state.facade_buf, 0, -1, false), requested) then
+        vim.notify(CHANGED, vim.log.levels.INFO)
         if orig_handler then orig_handler(nil, {}) end
         return
       end
@@ -265,7 +297,8 @@ end
 ---@param state NotebookState
 ---@param cell_idx number
 ---@param callback fun(changed: boolean|nil)|nil Called after formatting completes, without `changed` if it failed
-function M.format_cell(state, cell_idx, callback)
+---@param join_tick number|nil Join the undo step before this one if the notebook still has this changedtick
+function M.format_cell(state, cell_idx, callback, join_tick)
   local cells_mod = require('ipynb.cells')
   local shadow = require('ipynb.lsp.shadow')
   local diagnostics = require('ipynb.lsp.diagnostics')
@@ -301,11 +334,13 @@ function M.format_cell(state, cell_idx, callback)
   end
 
   -- Get cell content range
+  sync_edit(state)
   local content_start, content_end = cells_mod.get_content_range(state, cell_idx)
   if not content_start or not content_end then
     if callback then callback() end
     return
   end
+  local requested = vim.api.nvim_buf_get_lines(state.facade_buf, content_start, content_end + 1, false)
 
   -- Ensure on-disk shadow file is up to date for servers that read from URI path.
   shadow.flush_shadow_write(state)
@@ -337,9 +372,17 @@ function M.format_cell(state, cell_idx, callback)
         return
       end
 
-      -- Re-fetch content range (might have changed if user edited while waiting)
-      local current_start, current_end = cells_mod.get_content_range(state, cell_idx)
-      if not current_start or not current_end then
+      -- The user can have edited, moved or deleted the cell while waiting
+      sync_edit(state)
+      local current_start, current_end
+      cell_idx = find_code_cell(state, cell.id)
+      if cell_idx then
+        cell = state.cells[cell_idx]
+        current_start, current_end = cells_mod.get_content_range(state, cell_idx)
+      end
+      if not current_start or not current_end or not vim.deep_equal(requested,
+        vim.api.nvim_buf_get_lines(state.facade_buf, current_start, current_end + 1, false)) then
+        vim.notify(CHANGED, vim.log.levels.INFO)
         if callback then callback() end
         return
       end
@@ -401,11 +444,17 @@ function M.format_cell(state, cell_idx, callback)
         vim.bo[state.facade_buf].modifiable = true
         local folding = require('ipynb.folding')
         folding.remember(state)
+        if join_tick == vim.api.nvim_buf_get_changedtick(state.facade_buf) then
+          vim.api.nvim_buf_call(state.facade_buf, function() vim.cmd('undojoin') end)
+        else
+          require('ipynb.edit').end_undo_step(state) -- of text that is just being typed
+        end
         pcall(vim.api.nvim_buf_set_lines, state.facade_buf, current_start, current_end + 1, false, new_lines)
         folding.restore(state)
         if not in_edit_session then
           vim.bo[state.facade_buf].modifiable = false
         end
+        require('ipynb.edit').end_undo_step(state)
 
         -- Update edit buffer if the cell is being edited (for when formatting from edit float)
         -- Skip sync since we already updated facade above
@@ -429,10 +478,8 @@ function M.format_cell(state, cell_idx, callback)
           cells_mod.place_markers(state)
           require('ipynb.visuals').render_all(state)
 
-          -- Resize edit float window if we're in one
-          if state.edit_state and state.edit_state.win and vim.api.nvim_win_is_valid(state.edit_state.win) then
-            vim.api.nvim_win_set_height(state.edit_state.win, math.max(new_count, 1))
-          end
+          -- The cell being edited can be this one or one below it
+          require('ipynb.edit').refresh_after_cell_edits(state, {})
         end
       end
 
@@ -447,11 +494,11 @@ end
 function M.format_all_cells(state, callback)
   local shadow = require('ipynb.lsp.shadow')
 
-  -- Collect code cell indices in reverse order (bottom to top)
+  -- Collect the ids of the code cells in reverse order (bottom to top)
   local code_cells = {}
   for i = #state.cells, 1, -1 do
     if state.cells[i].type == 'code' then
-      table.insert(code_cells, i)
+      table.insert(code_cells, state.cells[i].id)
     end
   end
 
@@ -462,6 +509,7 @@ function M.format_all_cells(state, callback)
   end
 
   local formatted = 0
+  local last_tick -- of the notebook after the last change, so that all cells are one undo step
 
   local function format_next(idx)
     if idx > #code_cells then
@@ -476,12 +524,19 @@ function M.format_all_cells(state, callback)
       return
     end
 
-    local cell_idx = code_cells[idx]
+    -- Cells can be added, moved or deleted while the server is working
+    local cell_idx = find_code_cell(state, code_cells[idx])
+    if not cell_idx then
+      return format_next(idx + 1)
+    end
     M.format_cell(state, cell_idx, function(changed)
-      if changed then formatted = formatted + 1 end
+      if changed then
+        formatted = formatted + 1
+        last_tick = vim.api.nvim_buf_get_changedtick(state.facade_buf)
+      end
       -- Process next cell
       format_next(idx + 1)
-    end)
+    end, last_tick)
   end
 
   format_next(1)

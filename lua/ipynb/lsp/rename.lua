@@ -22,6 +22,13 @@ local function handle_rename(ctx, method, params, handler, client, req_bufnr)
     return false, nil
   end
 
+  -- The edits of the answer only fit the text that the server has now
+  require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+  local ticks = {}
+  for _, open in pairs(require('ipynb.state').notebooks) do
+    ticks[open] = vim.api.nvim_buf_get_changedtick(open.facade_buf)
+  end
+
   -- Rewrite params to point to shadow buffer
   params = util.rewrite_params(params, state, ctx.is_edit_buf, ctx.line_offset)
 
@@ -44,7 +51,7 @@ local function handle_rename(ctx, method, params, handler, client, req_bufnr)
 
     -- Apply workspace edit to facade buffer
     vim.schedule(function()
-      M.apply_workspace_edit(result, client)
+      M.apply_workspace_edit(result, client, ticks)
       -- Don't call orig_handler - we already applied edits and notified user
     end)
   end
@@ -58,7 +65,8 @@ end
 ---own shadow document, Neovim applies the rest
 ---@param workspace_edit table LSP WorkspaceEdit
 ---@param client vim.lsp.Client Server that sent the edit
-function M.apply_workspace_edit(workspace_edit, client)
+---@param ticks table<NotebookState, number> changedtick of each notebook when the server was asked
+function M.apply_workspace_edit(workspace_edit, client, ticks)
   local changes = workspace_edit.documentChanges
   if not changes then
     changes = {}
@@ -88,6 +96,14 @@ function M.apply_workspace_edit(workspace_edit, client)
   if count == 0 and #others == 0 then
     vim.notify('Rename: no changes to apply', vim.log.levels.INFO)
     return
+  end
+
+  for state in pairs(notebooks) do
+    require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+    if vim.api.nvim_buf_get_changedtick(state.facade_buf) ~= ticks[state] then
+      vim.notify('Nothing was renamed: the notebook changed in the meantime', vim.log.levels.WARN)
+      return
+    end
   end
 
   -- Check the edits of every notebook before changing anything.

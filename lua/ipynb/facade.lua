@@ -254,9 +254,15 @@ end
 ---@param cell_idx number
 ---@param cell_type "code" | "markdown" | "raw"
 function M.set_cell_type(state, cell_idx, cell_type)
+  if state.cells[cell_idx].type == cell_type then
+    return
+  end
   local state_mod = require('ipynb.state')
   state_mod.set_cell_type(state, cell_idx, cell_type)
   M.refresh(state)
+  local edit_mod = require('ipynb.edit')
+  edit_mod.end_undo_step(state)
+  edit_mod.refresh_cell_type(state)
 end
 
 return M

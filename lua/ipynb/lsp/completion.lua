@@ -214,14 +214,18 @@ function M.setup_edit_diagnostics(state)
   local edit = state.edit_state
   local cell = state.cells[edit.cell_idx]
   local edit_diag_ns = vim.api.nvim_create_namespace('notebook_edit_diagnostics')
+  local group = vim.api.nvim_create_augroup('NotebookEditDiagnostics_' .. edit.buf, { clear = true })
 
   -- Only setup for code cells
   if cell.type ~= 'code' then
+    -- It can have been a code cell before
+    vim.diagnostic.reset(edit_diag_ns, edit.buf)
     return
   end
 
   -- Watch for diagnostic changes on shadow buffer
   vim.api.nvim_create_autocmd('DiagnosticChanged', {
+    group = group,
     buffer = state.shadow_buf,
     callback = function()
       if not state.edit_state or state.edit_state.buf ~= edit.buf then

@@ -386,7 +386,11 @@ for _, name in ipairs(names) do
 			goto_cell(idx)
 			for _, key in ipairs(operations[name]) do
 				h.feedkeys(key)
-				states[#states + 1] = snapshot()
+				local state = snapshot()
+				-- Converting the Markdown cell to Markdown is not a change
+				if state ~= states[#states] then
+					states[#states + 1] = state
+				end
 			end
 			local function step(key, position)
 				h.feedkeys(key)
@@ -401,8 +405,10 @@ for _, name in ipairs(names) do
 			end
 			h.assert_eq(saved(path), states[#states], "Saved after redo")
 			-- Back to the start for the next cell, with the last step redone on the way: dd p u <C-r>
-			step("u", #states - 1)
-			step("<C-r>", #states)
+			if #states > 1 then
+				step("u", #states - 1)
+				step("<C-r>", #states)
+			end
 			for position = #states - 1, 1, -1 do
 				step("u", position)
 			end
@@ -803,8 +809,7 @@ h.run_test("undo_tree_commands_keep_cells_in_sync", function()
 	end)
 end)
 
--- Neovim puts the edit into the undo step of the conversion, so that step ends with other text than it began with
-h.run_test("going_back_to_a_conversion_and_an_edit_in_one_step_keeps_cells", function()
+h.run_test("going_back_to_an_edit_after_a_conversion_keeps_cells", function()
 	in_another_nvim(function(cells, press)
 		press("gg]]<CR>")
 		press("\\km")

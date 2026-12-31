@@ -358,6 +358,15 @@ for _, case in ipairs({
   end)
 end
 
+-- In a macro, Neovim does not become idle between undoing and saving
+h.run_test('edit_right_after_undo_is_written', function()
+  local state, dir = open()
+  h.enter_cell(1)
+  vim.fn.setreg('q', vim.keycode('A + 2<Esc>uA + 3<Esc>:silent write<CR>'))
+  h.feedkeys('@q')
+  check(state, dir, 'after the macro', 'good.ipynb', false, { ['good.ipynb'] = 'x = 1 + 3' })
+end)
+
 h.run_test('original_reopened_after_saveas_has_its_own_cell_editor', function()
   local other, dir = open()
   h.enter_cell(1)
