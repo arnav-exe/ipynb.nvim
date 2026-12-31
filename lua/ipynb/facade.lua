@@ -104,7 +104,11 @@ local function replace_changed_lines(buf, old, new)
   if vim.api.nvim_get_current_buf() == buf then
     -- Undo puts the cursor back only if it was in the lines that were replaced
     local line = vim.api.nvim_win_get_cursor(0)[1]
-    top, bottom = math.min(top, line - 1), math.min(bottom, #old - line)
+    if line <= top then
+      -- Only for undo, and in place: the marks of replaced lines, such as indent guides, move to the line after them
+      vim.api.nvim_buf_set_text(buf, line - 1, 0, line - 1, 0, { '' })
+    end
+    bottom = math.min(bottom, #old - line)
   end
   set_facade_lines(buf, top, #old - bottom, vim.list_slice(new, top + 1, #new - bottom))
 end
@@ -284,6 +288,21 @@ function M.create(state, buf)
         require('ipynb.state').remove(buf)
       end
     end),
+  })
+
+  -- If the notebook got shorter on disk, the cursors of other windows can be below its end. For autocommands Neovim puts
+  -- them on the last line, but takes those that nobody moved back afterwards. So move them to the end of the last cell.
+  vim.api.nvim_create_autocmd('FileChangedShellPost', {
+    group = group,
+    buffer = buf,
+    callback = function()
+      local last = vim.api.nvim_buf_line_count(buf)
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        if win ~= vim.api.nvim_get_current_win() and vim.api.nvim_win_get_cursor(win)[1] >= last then
+          vim.api.nvim_win_set_cursor(win, { math.max(last - 1, 1), 0 })
+        end
+      end
+    end,
   })
 
   -- The plugin sets these diagnostics itself, so Neovim does not remove them with the buffer. They are

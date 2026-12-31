@@ -93,6 +93,25 @@ for _, reload in ipairs({ { name = 'edit_bang', cmd = 'edit!' }, { name = 'autor
   end)
 end
 
+h.run_test('no_cursor_is_below_the_end_of_a_notebook_that_got_shorter', function()
+  local cells = {}
+  for i = 1, 9 do cells[i] = code_cell('c' .. i, 'x = ' .. i) end
+  local state, path = open(cells)
+  vim.cmd('normal! G')
+  vim.cmd('split | tab split | vsplit')
+  vim.cmd('normal! 7G')
+  change_on_disk(path, vim.list_slice(cells, 1, 5))
+  vim.cmd('checktime')
+  h.assert_eq(#state.cells, 5)
+  local wins, lines = vim.fn.win_findbuf(state.facade_buf), {}
+  for i, win in ipairs(wins) do lines[i] = vim.api.nvim_win_get_cursor(win)[1] end
+  table.sort(lines)
+  vim.cmd('tabonly | only')
+  h.assert_eq(#wins, 4)
+  h.assert_eq(lines[1], 7, 'A cursor on a line that is still there')
+  h.assert_true(lines[4] <= vim.api.nvim_buf_line_count(state.facade_buf), 'Cursor on line ' .. lines[4])
+end)
+
 for name, load in pairs({
   reload = function() vim.cmd('edit!') end,
   reopen = function(path)

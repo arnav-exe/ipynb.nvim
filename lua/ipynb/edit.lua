@@ -262,6 +262,15 @@ local function refresh_edit_window(state, reason)
 
   local old = edit.view
   local changed = follow_editor(edit, reason == 'page')
+  local size = vim.api.nvim_win_get_width(edit.parent_win) .. 'x' .. vim.api.nvim_win_get_height(edit.parent_win)
+  if old and size ~= old.parent_size then
+    -- Neovim leaves the cursor of a window that changes its size out of view until the window is entered: always if long
+    -- lines take more rows than before, and otherwise unless 'splitkeep' is `cursor`
+    vim.api.nvim_win_call(edit.parent_win, function()
+      vim.fn.winrestview(vim.fn.winsaveview())
+      vim.fn.winline() -- scrolls
+    end)
+  end
   local config = require('ipynb.config').get()
   local geometry, view = edit_geometry(edit.parent_win, edit.start_line, edit.end_line, config.float.show_line_numbers)
   if not geometry and reason == 'output' then
@@ -294,6 +303,7 @@ local function refresh_edit_window(state, reason)
   local tick = vim.api.nvim_buf_get_changedtick(edit.buf)
   edit.view.tick = tick == edit.last_changedtick and tick or nil -- nil: the notebook still has to get the text and cursor
   edit.view.parent_cursor = vim.api.nvim_win_get_cursor(edit.parent_win)
+  edit.view.parent_size = size
 end
 
 -- Output virtual lines can move the edited cell without triggering WinScrolled.
@@ -623,6 +633,10 @@ local function get_or_create_edit_buf(cell, lines)
         local edit = current_state.edit_state
         replace_buf_lines(args.buf, require('ipynb.io').from_facade_lines(
           vim.api.nvim_buf_get_lines(current_state.facade_buf, edit.start_line, edit.end_line + 1, false)))
+        -- Later, because Neovim still increases `changedtick`. Until the notebook has seen that, it does not follow the cursor.
+        vim.schedule(function()
+          if current_state.edit_state == edit then M.sync_edit(current_state) end
+        end)
       end
       -- Unloading the buffer, also with `:q!`, stopped its highlighting.
       pcall(vim.treesitter.start, args.buf)
@@ -1617,6 +1631,8 @@ function M.close(state)
     vim.bo[state.facade_buf].modifiable = false
     vim.b[state.facade_buf].snacks_scroll = edit.snacks_scroll
   end
+  local return_view = return_to_parent and vim.api.nvim_win_is_valid(edit.parent_win)
+    and vim.api.nvim_win_call(edit.parent_win, vim.fn.winsaveview)
   if vim.api.nvim_win_is_valid(edit.win) then
     require('ipynb.util').close_float(edit.win, edit.parent_win)
   end
@@ -1637,6 +1653,8 @@ function M.close(state)
   if return_to_parent and vim.api.nvim_win_is_valid(edit.parent_win)
       and vim.api.nvim_win_get_buf(edit.parent_win) == state.facade_buf then
     vim.api.nvim_set_current_win(edit.parent_win)
+    -- Unless 'splitkeep' is `cursor`, Neovim moves the cursor when it enters a window that has changed its size
+    vim.fn.winrestview(return_view)
   end
 end
 
