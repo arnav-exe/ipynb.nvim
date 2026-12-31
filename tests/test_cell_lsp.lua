@@ -518,6 +518,22 @@ h.run_test('code_cells_next_to_markdown_still_get_answers', function()
   h.assert_true(vim.wait(2000, function() return state.cells[3].source == 'renamed = 3' end), 'Rename')
 end)
 
+h.run_test('late_completion_request_belongs_to_the_cell_it_was_made_in', function()
+  local _, client = open_above_code('NotebookMakeMarkdown')
+  for _, case in ipairs({ { 2, '<C-j>' }, { 2, '<C-k>' }, { 1, '<C-j>' }, { 3, '<C-k>' } }) do
+    local cell_idx, key = unpack(case)
+    h.enter_cell(cell_idx)
+    local params = vim.lsp.util.make_position_params(0, 'utf-16')
+    h.feedkeys(key)
+    -- nvim-cmp does not say for which buffer it asks
+    local result
+    client:request('textDocument/completion', params, function(_, reply) result = reply end)
+    vim.wait(50)
+    h.assert_eq(result, nil, ('Made in cell %d, sent after %s'):format(cell_idx, key))
+    h.exit_cell()
+  end
+end)
+
 --------------------------------------------------------------------------------
 -- Formatting
 --------------------------------------------------------------------------------

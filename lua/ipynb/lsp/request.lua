@@ -139,7 +139,9 @@ local function is_outside_code(ctx, params)
 end
 
 -- Some pickers build params in the notebook window, then omit the request
--- buffer when dispatching asynchronously from the cell editor.
+-- buffer when dispatching asynchronously from the cell editor. nvim-cmp also
+-- omits it, and asks again when the server says that the text has changed.
+-- By then, another cell can be open.
 local position_buffers = setmetatable({}, { __mode = 'k' })
 local wrapped_clients = setmetatable({}, { __mode = 'k' })
 
@@ -204,7 +206,8 @@ local function wrap_client(client, shadow_buf)
   client.request = function(self, method, params, handler, req_bufnr)
     -- Resolve the buffer number
     local bufnr = util.resolve_bufnr(req_bufnr)
-    if method == 'textDocument/references' and (not req_bufnr or req_bufnr == 0) then
+    if (method == 'textDocument/references' or method == 'textDocument/completion')
+      and (not req_bufnr or req_bufnr == 0) then
       bufnr = position_buffers[params] or bufnr
     end
     local ctx = util.get_buffer_context(bufnr, state_mod)
@@ -367,6 +370,7 @@ function M.install()
     if state and state.edit_state and state.shadow_path then
       params = vim.deepcopy(params)
       params.textDocument.uri = vim.uri_from_fname(state.shadow_path)
+      position_buffers[params] = bufnr
       return params
     end
 
