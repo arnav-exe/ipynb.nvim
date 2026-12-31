@@ -234,8 +234,12 @@ function M.setup(opts)
 		opts.codeActions[server] = normalized
 	end
 	M.config = vim.tbl_deep_extend("force", M.defaults, opts)
+	-- Not with expand(), which also applies wildcards and 'wildignore'
 	local python = M.config.kernel.python_path
-	M.config.kernel.python_path = python and vim.fn.expand(python) -- "~/..." and "$HOME/..."
+	if python then
+		python = python:gsub("^~/", "$HOME/"):gsub("%$([%w_]+)", vim.env):gsub("%${([%w_]+)}", vim.env)
+	end
+	M.config.kernel.python_path = python
 end
 
 ---Get current configuration
