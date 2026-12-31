@@ -10,6 +10,7 @@ import subprocess
 import time
 import json
 import os
+import queue
 import sys
 import threading
 from unittest.mock import Mock
@@ -197,6 +198,7 @@ def test_large_stderr_is_read_and_only_its_end_kept():
 def test_failed_restart_says_which_command_failed():
     """The plugin hides the old kernel's output until it knows how the restart ended."""
     manager, client = Mock(), Mock()
+    client.get_shell_msg.side_effect = client.get_iopub_msg.side_effect = queue.Empty
     for failing in (manager.restart_kernel, client.wait_for_ready):
         failing.side_effect = RuntimeError("no kernel")
         bridge = new_bridge()
@@ -208,6 +210,77 @@ def test_failed_restart_says_which_command_failed():
         bridge.restart()
         failing.side_effect = None
         assert [msg.get("action") for msg in messages] == ["restart"], messages
+
+
+def test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it():
+    """ipykernel 6 reads the old and the new connection of a client in turn, version 7 does not."""
+    bridge = new_bridge()
+    messages = []
+    bridge.send_message = messages.append
+    bridge.kernel_client = Mock()
+    bridge.seconds_lost = 5
+    for cell in ("ended", "waiting"):  # sent before the break
+        bridge.pending_executions[cell] = {"cell_id": cell, "in_break": True, "output_missing": True}
+
+    def receive(msg_id, msg_type, **content):
+        bridge._handle_iopub_message({
+            "msg_type": msg_type, "content": content, "parent_header": {"msg_id": msg_id}, "header": {"session": "kernel"},
+        })
+
+    def settle(msg_id):
+        bridge.kernel_client.kernel_info.return_value = msg_id
+        bridge.settle_executions()
+        messages.clear()
+        receive(msg_id, "status", execution_state="busy")
+        receive(msg_id, "status", execution_state="idle")
+        return [(m["type"], m.get("cell_id")) for m in messages if m["type"] != "status" or m["cell_id"]]
+
+    assert settle("first") == [("settle", None)], messages
+    receive("waiting", "status", execution_state="busy")
+    receive("waiting", "stream", name="stdout", text="hello")
+    assert [m["output"]["text"] for m in messages if m["type"] == "output"] == ["hello"], messages
+    assert ("status", "ended", "idle") in [(m["type"], m.get("cell_id"), m.get("state")) for m in messages], messages
+    receive("waiting", "status", execution_state="idle")
+
+    assert settle("second") == [("settle", None)], messages
+    assert settle("third") == [("output", "ended"), ("status", "ended")], messages
+    assert not bridge.pending_executions, bridge.pending_executions
+
+
+def test_after_a_break_the_bridge_asks_until_it_hears_an_answer():
+    """The kernel can answer before it knows our new subscription, and then nobody hears it."""
+    bridge = new_bridge()
+    messages = []
+    bridge.send_message = messages.append
+    bridge.kernel_client = Mock()
+    bridge.connection_events = Mock(poll=Mock(return_value=0))
+    bridge.pending_executions["ended"] = {"cell_id": "ended", "in_break": True}
+
+    def ask(msg_id, waited):
+        """Let that many seconds pass, and send the question if there is one."""
+        messages.clear()
+        at, pause = bridge.ask_again
+        bridge.ask_again = (at - waited, pause)
+        bridge._follow_connection()
+        if {"type": "settle"} in messages:
+            bridge.kernel_client.kernel_info.return_value = msg_id
+            bridge.settle_executions()
+            return True
+
+    bridge._ask_to_settle()
+    assert not ask("too early", 0.1)
+    assert ask("first", 2), "It should ask again after a second"
+    assert not ask("too early", 1.1), "A long cell may be running, so it should ask less often"
+    assert ask("second", 2)
+    for msg_id in ("second", "third"):
+        for state in ("busy", "idle"):
+            bridge._handle_iopub_message({
+                "msg_type": "status", "content": {"execution_state": state}, "parent_header": {"msg_id": msg_id}, "header": {},
+            })
+        if msg_id == "second":
+            assert ask("third", 2)
+    assert {"type": "status", "state": "idle", "cell_id": "ended"} in messages, messages
+    assert bridge.ask_again is None and not bridge.pending_executions, bridge.pending_executions
 
 
 def test_bridge_ready():
@@ -541,6 +614,31 @@ def test_interrupt():
         bridge.stop()
 
 
+def test_inspect_does_not_wait_for_a_cell_that_just_started():
+    """The kernel would answer only after the cell, and nothing else is handled meanwhile."""
+    bridge = KernelBridgeTest()
+    try:
+        bridge.start()
+        bridge.wait_for_message("ready", timeout=5)
+        bridge.send({"action": "start", "kernel_name": "python3"})
+        bridge.wait_for_message("kernel_started", timeout=30)
+
+        bridge.send({"action": "execute", "code": "import time; time.sleep(60)", "cell_id": "cell-0"})
+        started = time.time()
+        for name in ("a", "b", "c"):
+            bridge.send({"action": "inspect", "code": name, "cursor_pos": 1, "request_id": name})
+        bridge.send({"action": "interrupt"})
+        for name in ("a", "b", "c"):
+            reply = bridge.wait_for_message("inspect_reply", timeout=10)
+            assert reply and reply["request_id"] == name, reply
+            assert reply["busy"] and not reply["found"], reply
+        assert bridge.wait_for_message("interrupted", timeout=10)
+        assert time.time() - started < 5, f"The interrupt was sent after {time.time() - started:.1f} s"
+        print("PASS: Inspect does not wait for a running cell")
+    finally:
+        bridge.stop()
+
+
 def test_restart():
     """Test kernel restart."""
     bridge = KernelBridgeTest()
@@ -638,6 +736,8 @@ def run_all_tests():
         test_shutdown_while_the_same_thread_is_sending,
         test_large_stderr_is_read_and_only_its_end_kept,
         test_failed_restart_says_which_command_failed,
+        test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it,
+        test_after_a_break_the_bridge_asks_until_it_hears_an_answer,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,
@@ -648,6 +748,7 @@ def run_all_tests():
         test_skipped_request_has_no_duration,
         test_stdin_input_request_reply,
         test_interrupt,
+        test_inspect_does_not_wait_for_a_cell_that_just_started,
         test_restart,
     ]
 

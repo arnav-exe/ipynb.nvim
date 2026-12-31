@@ -3,6 +3,8 @@
 
 local M = {}
 
+local KERNEL_BUSY = "Kernel is busy: it can't inspect variables now"
+
 -- Track current hover window for auto-close
 local hover_win = nil
 local hover_timer = nil
@@ -215,11 +217,16 @@ function M.show_variable_at_cursor(state)
 		return
 	end
 
+	if kernel.is_busy(state) then
+		vim.notify(KERNEL_BUSY, vim.log.levels.INFO)
+		return
+	end
+
 	-- Use Jupyter inspect protocol (language-agnostic)
 	kernel.inspect(state, identifier, #identifier, function(reply)
 		vim.schedule(function()
 			if not reply.found then
-				vim.notify(string.format("'%s': not found", identifier), vim.log.levels.INFO)
+				vim.notify(reply.busy and KERNEL_BUSY or string.format("'%s': not found", identifier), vim.log.levels.INFO)
 				return
 			end
 
@@ -253,6 +260,11 @@ function M.show_cell_variables(state)
 		return
 	end
 
+	if kernel.is_busy(state) then
+		vim.notify(KERNEL_BUSY, vim.log.levels.INFO)
+		return
+	end
+
 	-- Get all identifiers in the cell using treesitter
 	local identifiers = M.get_cell_identifiers(state, cell_idx)
 
@@ -269,6 +281,7 @@ function M.show_cell_variables(state)
 			-- Build display lines from inspect results
 			local lines = {}
 			local found_vars = {} -- Store for hover lookup
+			local busy = false
 
 			-- Sort identifiers alphabetically
 			local sorted_idents = vim.tbl_keys(results)
@@ -298,10 +311,11 @@ function M.show_cell_variables(state)
 					table.insert(lines, string.format("%s: %s = %s", ident, type_str, first_line))
 					found_vars[ident] = sections
 				end
+				busy = busy or info.busy
 			end
 
 			if #lines == 0 then
-				vim.notify("No defined variables found", vim.log.levels.INFO)
+				vim.notify(busy and KERNEL_BUSY or "No defined variables found", vim.log.levels.INFO)
 				return
 			end
 
@@ -687,7 +701,7 @@ function M.show_hover_silent(state)
 		return
 	end
 
-	if not kernel.is_connected(state) then
+	if not kernel.is_connected(state) or kernel.is_busy(state) then
 		return
 	end
 
