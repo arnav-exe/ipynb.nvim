@@ -4,6 +4,70 @@ local api = vim.api
 local cells = require('ipynb.cells')
 local magics = require('ipynb.lsp.magics')
 
+-- Takes the place of the line above a code cell. It is a statement, because a server moves imports across a comment.
+local BORDER = '0_0  # ipynb cell '
+
+---Get the code of all cells with a border between them, on the same lines as in the shadow buffer
+---@param state NotebookState
+---@return string[]
+function M.join_cells(state)
+  local lines, below_code = api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false), false
+  for i, cell in ipairs(state.cells) do
+    if cell.type == 'code' then
+      -- None above the first one: `from __future__` has to come first
+      if below_code then lines[cells.get_content_range(state, i)] = BORDER .. i end
+      below_code = true
+    end
+  end
+  return lines
+end
+
+---@param lines string[]
+---@return number top, number bottom Number of blank lines at each end
+local function count_blank(lines)
+  local top, bottom = 0, 0
+  while top < #lines and not lines[top + 1]:find('%S') do top = top + 1 end
+  while bottom < #lines - top and not lines[#lines - bottom]:find('%S') do bottom = bottom + 1 end
+  return top, bottom
+end
+
+---Divide what a server made of `join_cells(state)` among the cells
+---@param state NotebookState
+---@param lines string[]
+---@return table<number, string[]> by_cell
+local function split_cells(state, lines)
+  local by_cell, current = {}, 0
+  for i, cell in ipairs(state.cells) do
+    if cell.type == 'code' then
+      by_cell[i], current = {}, i
+      break
+    end
+  end
+  for _, line in ipairs(lines) do
+    local i = vim.startswith(line, BORDER) and tonumber(line:sub(#BORDER + 1))
+    if i then
+      assert(i > current, 'Edit would move code to another cell')
+      by_cell[i], current = {}, i
+    else
+      table.insert(by_cell[current], line)
+    end
+  end
+
+  for i, cell in ipairs(state.cells) do
+    if cell.type == 'code' then
+      local code = assert(by_cell[i], 'Edit would remove a cell boundary')
+      -- A server also changes the blank lines around the border, which are not in a cell. Keep those of the cell.
+      local before = magics.mask(state, vim.split(cell.source, '\n', { plain = true }))
+      local top, bottom = count_blank(code)
+      code = vim.list_slice(code, top + 1, #code - bottom)
+      top, bottom = count_blank(before)
+      by_cell[i] = vim.list_extend(vim.list_slice(before, 1, top), code)
+      vim.list_extend(by_cell[i], before, #before - bottom + 1)
+    end
+  end
+  return by_cell
+end
+
 function M.stage(state, doc, workspace, client, scratch, updates)
   local staged = {}
   if doc.cell then
@@ -11,8 +75,18 @@ function M.stage(state, doc, workspace, client, scratch, updates)
     if doc.synthetic_eol then table.insert(staged[doc.cell], '') end
   end
 
+  local joined = doc.lines
   local function apply_batch(uri, edits)
     assert(uri == doc.uri, 'Action targets a different document')
+    if joined then
+      for _, edit in ipairs(edits) do
+        assert(not edit.annotationId, 'Annotated edits require a dedicated handler')
+      end
+      api.nvim_buf_set_lines(scratch, 0, -1, false, joined)
+      vim.lsp.util.apply_text_edits(edits, scratch, client.offset_encoding)
+      joined = api.nvim_buf_get_lines(scratch, 0, -1, false)
+      return
+    end
     local ranges = {}
     if doc.cell then
       ranges[1] = { index = doc.cell, first = 0, last = #staged[doc.cell] - 1 }
@@ -71,6 +145,7 @@ function M.stage(state, doc, workspace, client, scratch, updates)
     assert(not version or version == vim.NIL or version == doc.version, 'Notebook document version changed')
     apply_batch(change.textDocument.uri, change.edits)
   end
+  if joined then staged = split_cells(state, joined) end
   local before, after = {}, {}
   for i, cell in ipairs(state.cells) do
     local lines = staged[i]

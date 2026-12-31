@@ -790,7 +790,8 @@ h.run_test('notebook_action_allowlist_checks_provider_kind_and_input_granularity
     vim.lsp.buf.code_action({ context = { only = { kind } }, apply = true })
     h.assert_true(vim.wait(5000, function() return state.cells[2].source == 'print(sys.version)' end),
       'whole_notebook Fix All should change cell 2')
-    h.assert_eq(state.cells[1].source, nb.cells[1].source, 'Whole-notebook analysis sees the later use of sys')
+    -- ruff also adds an empty line below the imports
+    h.assert_eq(state.cells[1].source, 'import sys\n\nprint("one")', 'Whole-notebook analysis sees the later use of sys')
     h.assert_false(vim.bo[state.shadow_buf].modified)
     require('ipynb.edit').global_undo(state)
 
