@@ -31,6 +31,7 @@ local M = {}
 ---@field execution_state string|nil Current execution state: "idle", "busy", "queued"
 ---@field run number|nil Number of the run whose output the cell shows, nil if later output of that run no longer belongs here
 ---@field last_run number|nil Number of the run that was requested last. Until it starts, the cell shows the one before
+---@field run_sources table<number, string>|nil The code of these runs, by number. Messages about any other run are not for this cell
 ---@field namespace_state table|nil Kernel namespace state for variable tracking
 ---@field extmark_id number|nil Tracks cell start line
 ---@field bg_extmark number|nil Background highlight extmark

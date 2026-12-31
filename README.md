@@ -106,6 +106,8 @@ The cell header shows elapsed seconds while the kernel runs the cell. When it fi
 
 If you run a cell again while it is running, it runs once more after that. The output of the first run stays until the second one starts. If the first run fails, its error stays, because the kernel skips the second.
 
+If you reload the notebook with `:e!` while a cell runs or waits, it goes on, unless the file has other code in that cell. Then the output of the run is dropped, and a message says so.
+
 ### 5. View outputs
 
 - Outputs render inline as virtual lines below the cell

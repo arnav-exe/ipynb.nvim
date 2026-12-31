@@ -19,16 +19,16 @@ if not ok then
 end
 
 ---@param sources string[]
----@param tags table<number, string[]>|nil Tags of some cells
+---@param more table<number, table>|nil What some cells have besides
 ---@return NotebookState
-local function open(sources, tags)
+local function open(sources, more)
   h.close_all_notebooks()
   local cells = {}
   for i, source in ipairs(sources) do
-    cells[i] = {
+    cells[i] = vim.tbl_extend('force', {
       cell_type = 'code', id = 'cell-' .. i, source = source, execution_count = vim.NIL, outputs = {},
-      metadata = tags and tags[i] and { tags = tags[i] } or vim.empty_dict(),
-    }
+      metadata = vim.empty_dict(),
+    }, more and more[i] or {})
   end
   local path = vim.fn.tempname() .. '.ipynb'
   vim.fn.writefile({
@@ -245,15 +245,129 @@ h.run_test('late_output_does_not_come_back_to_a_changed_cell', function()
   h.assert_true(shown(state.cells[1]):find('^idle %[%d+%] second$') ~= nil, shown(state.cells[1]))
 end)
 
+---Change the text of a cell, without saving
+local function edit(idx, text)
+  h.enter_cell(idx)
+  h.set_edit_content(text)
+  h.exit_cell()
+end
+
+-- Reload while cell 1 runs or waits. The file always has its old output.
+local PRINTS = 'import time; print("%s 1", flush=True); time.sleep(0.5); print("%s 2")'
+local OLD, NEW = PRINTS:gsub('%%s', 'old'), PRINTS:gsub('%%s', 'new')
+local OTHER = 'import time; time.sleep(0.5)'
+local SAVED = 'old 1 old 2'
+for _, case in ipairs({
+  { name = 'changed_text', act = function(state)
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] new 1')
+  end, dropped = true, shown = 'new [9] ' .. SAVED },
+  { name = 'same_text', act = function(state)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] old 1')
+  end, at_once = 'busy [1] old 1', shown = 'idle [1] ' .. SAVED },
+  { name = 'text_changed_after_the_key', act = function(state)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] old 1')
+    edit(1, NEW)
+  end, at_once = 'busy [1] old 1', shown = 'idle [1] ' .. SAVED },
+  { name = 'text_changed_between_two_runs', act = function(state)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] old 1')
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+  end, at_once = 'busy [1] old 1', dropped = true, shown = 'idle [1] ' .. SAVED },
+  { name = 'text_changed_back_between_two_runs', act = function(state)
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] new 1')
+    edit(1, OLD)
+    press(state, 1, '<C-CR>')
+    edit(1, NEW)
+  end, at_once = 'queued [9] ' .. SAVED, dropped = true, shown = 'idle [2] ' .. SAVED },
+  { name = 'changed_type', file = { 'markdown', 'code' }, act = function(state)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] old 1')
+  end, dropped = true, shown = 'new [ ]' },
+  { name = 'missing_cell', file = { false, 'code' }, act = function(state)
+    press(state, 1, '<C-CR>')
+    wait_shown(state, 1, 'busy [1] old 1')
+  end, dropped = true, shown = 'new [ ]' },
+  { name = 'waiting_cell_with_changed_text', act = function(state)
+    press(state, 2, '<C-CR>')
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    h.assert_eq(shown(state.cells[1]), 'queued [ ]')
+  end, dropped = true, shown = 'new [9] ' .. SAVED },
+  { name = 'waiting_cell_with_the_same_text', act = function(state)
+    press(state, 2, '<C-CR>')
+    press(state, 1, '<C-CR>')
+    h.assert_eq(shown(state.cells[1]), 'queued [ ]')
+  end, at_once = 'queued [ ]', shown = 'idle [2] ' .. SAVED },
+  { name = 'cell_waiting_for_the_kernel_with_changed_text', starting = true, act = function(state)
+    edit(1, NEW)
+    press(state, 1, '<C-CR>')
+    h.assert_eq(shown(state.cells[1]), 'queued [9] ' .. SAVED)
+  end, dropped = true, shown = 'new [9] ' .. SAVED },
+}) do
+  h.run_test('reload_during_a_run_' .. case.name, function()
+    local state = open({ OLD, OTHER }, {
+      { execution_count = 9, outputs = { { output_type = 'stream', name = 'stdout', text = 'old 1\nold 2\n' } } },
+    })
+    if case.starting then
+      vim.cmd('NotebookKernelShutdown')
+      vim.cmd('NotebookKernelStart ' .. procs.python)
+    end
+    case.act(state)
+    if case.file then
+      local notebook = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n'))
+      for i = 2, 1, -1 do
+        if not case.file[i] then
+          table.remove(notebook.cells, i)
+        elseif case.file[i] == 'markdown' then
+          notebook.cells[i] = { cell_type = 'markdown', id = notebook.cells[i].id, source = OLD, metadata = vim.empty_dict() }
+        end
+      end
+      vim.fn.writefile({ vim.json.encode(notebook) }, state.source_path)
+    end
+
+    local notify, messages = vim.notify, {}
+    vim.notify = function(text) messages[#messages + 1] = text:match('^Dropped the output') end
+    vim.cmd('silent edit!')
+    vim.notify = notify
+    h.assert_eq(shown(state.cells[1]), case.at_once or case.shown, 'Right after the reload')
+    h.assert_eq(#messages, case.dropped and 1 or 0, 'Messages')
+
+    assert(vim.wait(20000, function()
+      h.assert_true(not shown(state.cells[1]):find('new %d'), 'Not even for a moment: ' .. shown(state.cells[1]))
+      return state.kernel.connected and not state.kernel.starting and state.kernel.execution_state == 'idle'
+        and next(state.kernel.pending_cells) == nil
+    end, 10), 'The kernel should finish')
+    vim.wait(700) -- also for a dropped run that starts only now
+    h.assert_eq(shown(state.cells[1]), case.shown, 'After the run')
+    for i in ipairs(state.cells) do
+      h.assert_true(not header(state, i):find('[*~]'), 'No cell should look as if it were running')
+    end
+    vim.cmd('silent write')
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(state.source_path), '\n')).cells[1]
+    h.assert_eq(vim.trim((table.concat(vim.iter(saved.outputs or {}):map(function(output)
+      return table.concat(vim.iter({ output.text }):flatten():totable())
+    end):totable()):gsub('%s+', ' '))), case.shown:match('old.*') or '', 'In the file')
+  end)
+end
+
 h.run_test('cells_after_an_expected_error_run', function()
-  local state = open({ '1 / 0', 'print("a"); 1 / 0', 'print("b")' }, { { 'raises-exception' }, { 'other' } })
+  local state = open({ '1 / 0', 'print("a"); 1 / 0', 'print("b")' }, {
+    { metadata = { tags = { 'raises-exception' } } }, { metadata = { tags = { 'other' } } },
+  })
   vim.cmd('NotebookExecuteAll')
   wait_shown(state, 2, 'idle [2] a ZeroDivisionError')
   wait_shown(state, 3, 'idle [ ]')
   h.assert_eq(shown(state.cells[1]), 'idle [1] ZeroDivisionError')
 end)
 
--- Every line names the text of its cell, the run and its place in it, also those of a task that goes
+-- Every line names the text that was run, the run and its place in it, also those of a task that goes
 -- on after the cell. So wherever a line ends up, it says whether it belongs there.
 local function printing(name)
   return ([[
@@ -271,13 +385,13 @@ end
 local function check_outputs(state, fail)
   local outputs_ns = vim.api.nvim_get_namespaces().notebook_outputs
   for idx, cell in ipairs(state.cells) do
-    local name, run, last = cell.source:match('^# (%w+)'), nil, -1
+    local name, run, last = cell.source:match('^# (%a)'), nil, -1 -- edits only change the digits after it
     for _, output in ipairs(cell.outputs or {}) do
       if output.output_type == 'stream' then
         for line in output.text:gmatch('[^\n]+') do
-          local by, r, i = line:match('^(%w+) (%d+) (%d+)$')
+          local by, r, i = line:match('^(%a)(%d+ %d+) (%d+)$')
           if line == 'KeyboardInterrupt' then
-            by, r, i = name, run, last + 1 -- IPython prints this if an interrupt comes just after the cell
+            by, r, i = name, run or '', last + 1 -- IPython prints this if an interrupt comes just after the cell
           end
           if cell.type ~= 'code' or by ~= name or (run and r ~= run) or tonumber(i) <= last then
             fail(('Cell %d (%s, %s) shows a line that is not its own: %s\n%s'):format(idx, name, cell.type, line, shown(cell)))
@@ -303,9 +417,10 @@ end
 -- Repeat a failure with IPYNB_TEST_SEED, or search longer with IPYNB_TEST_STEPS
 h.run_test('random_changes_never_move_output_or_leave_a_running_mark', function()
   local seed = tonumber(vim.env.IPYNB_TEST_SEED) or vim.uv.hrtime() % 100000
-  local steps = tonumber(vim.env.IPYNB_TEST_STEPS) or 150
+  local steps = tonumber(vim.env.IPYNB_TEST_STEPS) or 100
   math.randomseed(seed)
-  local state = open({ printing('A'), printing('B'), printing('C'), printing('D') .. '\n1 / 0' })
+  local fails = '\n1 / 0'
+  local state = open({ printing('A0'), printing('B0'), printing('C0'), printing('D0') .. fails })
   press(state, 4, 'dd') -- or the first paste would bring a cell of another test
   h.undo()
   local log = {}
@@ -315,7 +430,7 @@ h.run_test('random_changes_never_move_output_or_leave_a_running_mark', function(
   local keys = {}
   for key, weight in pairs({
     ['<C-CR>'] = 12, ['<C-CR><C-CR>'] = 5, u = 8, ['<C-r>'] = 3, dd = 4, p = 3, P = 2, ['\\km'] = 3, ['\\ky'] = 5,
-    ['<M-j>'] = 3, ['<M-k>'] = 3, ['\\kc'] = 2, ['<C-c>'] = 2, ['\\k0'] = 1, [':silent write<CR>'] = 1, [':silent edit!<CR>'] = 1,
+    ['<M-j>'] = 3, ['<M-k>'] = 3, ['\\kc'] = 2, ['<C-c>'] = 2, ['\\k0'] = 1, [':silent write<CR>'] = 1, [':silent edit!<CR>'] = 2, edit = 4,
   }) do
     for _ = 1, weight do keys[#keys + 1] = key end
   end
@@ -326,7 +441,12 @@ h.run_test('random_changes_never_move_output_or_leave_a_running_mark', function(
     local idx = math.random(#state.cells)
     if not (key == 'dd' and #state.cells < 3 or key:lower() == 'p' and #state.cells > 7) then
       log[#log + 1] = idx .. key
-      press(state, idx, key)
+      if key == 'edit' then
+        local name = state.cells[idx].source:match('^# (%a)')
+        edit(idx, printing(name .. step) .. (name == 'D' and fails or ''))
+      else
+        press(state, idx, key)
+      end
       check_outputs(state, fail)
       vim.wait(math.random(0, 3) * 40)
       check_outputs(state, fail)

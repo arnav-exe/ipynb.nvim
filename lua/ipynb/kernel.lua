@@ -141,14 +141,14 @@ end
 
 ---Resolve a kernel message target to the current cell index. A cell only gets messages about the
 ---run that it shows and the ones it still waits for. The others are from before it was run again,
----cleared or converted.
+---cleared, converted or reloaded with other code.
 ---@param state NotebookState
 ---@param msg table
 ---@return number|nil cell_idx, Cell|nil cell
 local function resolve_message_cell(state, msg)
   local idx, cell = find_message_cell(state, msg)
   if cell and type(msg.run) == "number"
-    and not (cell.run and cell.run <= msg.run and msg.run <= cell.last_run) then
+    and not (cell.run and cell.run <= msg.run and cell.run_sources[msg.run]) then
     return nil, nil
   end
   return idx, cell
@@ -161,6 +161,7 @@ end
 local function show_new_run(state, msg)
   local idx, cell = resolve_message_cell(state, msg)
   if cell and type(msg.run) == "number" and msg.run > cell.run then
+    cell.run_sources[cell.run] = nil
     require("ipynb.output").clear_outputs(state, idx)
     cell.run = msg.run
     cell.execution_count = nil
@@ -345,11 +346,13 @@ local function send_cell(state, cell_idx, code)
 
     -- The kernel sends the new count when it starts the cell, and none if it skips it.
     cell.run = cell.last_run
+    cell.run_sources = {}
     cell.execution_count = nil
     cell.execution_duration_ms = nil
     cell.execution_state = "queued"
     kernel.pending_cells[cell.id] = { cell_id = cell.id, run = cell.last_run }
   end
+  cell.run_sources[cell.last_run] = code
 
   -- Even a run that prints nothing changes the execution count.
   cell.outputs_unsaved = true
@@ -388,6 +391,63 @@ local function send_waiting_cells(state)
       end
     end
   end
+end
+
+---Hand what a cell runs and waits for over to the cell that takes its place in a reload. Output
+---belongs to the code that was run, so runs of other code are cut off, although the kernel goes on.
+---@param state NotebookState
+---@param old Cell
+---@param cell Cell|nil nil if the file has no such code cell
+---@return boolean shown Whether the outputs of the old cell belong to the new one, because their run goes on
+---@return boolean dropped Whether a run was cut off
+function M.hand_over_runs(state, old, cell)
+  if old.execution_state ~= "busy" and old.execution_state ~= "queued" then
+    return false, false
+  end
+  if cell and cell.source == old.source then
+    cell.execution_state = old.execution_state
+    cell.run, cell.last_run, cell.run_sources = old.run, old.last_run, old.run_sources
+    return cell.run ~= nil, false
+  end
+
+  local kernel, dropped = state.kernel, false
+  local function fits(source)
+    local same = cell ~= nil and source == cell.source
+    dropped = dropped or not same
+    return same
+  end
+
+  -- The kernel is still starting, so these can be taken back
+  local waits = false
+  kernel.waiting_cells = vim.tbl_filter(function(run)
+    if run.cell_id ~= old.id then return true end
+    local keep = fits(run.source)
+    waits = waits or keep
+    return keep
+  end, kernel.waiting_cells)
+
+  local sources, last_run = {}, nil
+  for run, source in pairs(old.run and old.run_sources or {}) do
+    if fits(source) then
+      sources[run] = source
+      last_run = math.max(run, last_run or run)
+    end
+  end
+  local shown = sources[old.run] ~= nil
+  if last_run then
+    cell.run, cell.last_run, cell.run_sources = old.run, last_run, sources
+    -- The run on display has ended if the cell waits for a later one
+    local ended = old.execution_state == "queued" and old.run < old.last_run
+    waits = last_run > old.run or not ended
+  end
+  if waits then
+    cell.execution_state = shown and old.execution_state or "queued"
+    kernel.pending_cells[old.id] = shown and kernel.pending_cells[old.id] or { cell_id = old.id }
+    kernel.pending_cells[old.id].run = last_run
+  else
+    kernel.pending_cells[old.id] = nil
+  end
+  return shown, dropped
 end
 
 ---Add an output to its cell and draw it. Text that arrives faster than that can be done is
