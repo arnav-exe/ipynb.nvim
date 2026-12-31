@@ -122,6 +122,30 @@ h.run_test('two_notebooks_reopened_in_another_order_keep_their_own_edits', funct
   end
 end)
 
+-- With shadow.location = 'workspace', as in these tests, the hidden file is named after the notebook.
+h.run_test('original_opened_after_saveas_gets_its_own_shadow_file', function()
+  vim.v.errmsg = ''
+  local path, copy = open_copy()
+  vim.cmd('silent saveas ' .. path:gsub('%.ipynb$', '_copy.ipynb'))
+  local original = h.open_notebook_path(path)
+  h.assert_true(copy.shadow_path ~= original.shadow_path, 'Each notebook should have its own file: ' .. original.shadow_path)
+  for name, state in pairs({ copy = copy, original = original }) do
+    vim.api.nvim_set_current_buf(state.facade_buf)
+    h.assert_eq(require('ipynb.state').get(), state)
+    h.assert_true(vim.api.nvim_buf_is_valid(state.shadow_buf), name .. ': shadow buffer')
+    h.assert_eq(vim.fn.filereadable(state.shadow_path), 1, name .. ': shadow file')
+    h.enter_cell(CELL)
+    press('<Esc>')
+    h.assert_eq(vim.v.errmsg, '', name)
+  end
+  -- Each file goes with its notebook, and the name is free again
+  vim.cmd('bdelete! ' .. copy.facade_buf)
+  h.assert_eq(vim.fn.filereadable(original.shadow_path), 1, 'File of the original')
+  vim.cmd('bdelete! ' .. original.facade_buf)
+  local name = vim.fn.fnamemodify(path, ':t:r') .. '_shadow.py'
+  h.assert_eq(vim.fs.basename(h.open_notebook_path(path).shadow_path), name)
+end)
+
 h.run_test('lsp_keys_of_the_user_still_win_in_a_reopened_cell', function()
   local function server()
     return {
