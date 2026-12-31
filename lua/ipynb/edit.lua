@@ -693,6 +693,7 @@ end
 function M.open(state, mode)
   local cells_mod = require('ipynb.cells')
   local config = require('ipynb.config').get()
+  local count = vim.v.count > 0 and vim.v.count or ''
 
   -- Get current window (facade window)
   local parent_win = vim.api.nvim_get_current_win()
@@ -823,7 +824,7 @@ function M.open(state, mode)
   -- Press the real key, before the keys that are already waiting. `normal!` would end Insert mode, and with it
   -- the undo step and the automatic indentation of the new line.
   if mode then
-    vim.api.nvim_feedkeys(mode, 'ni', false)
+    vim.api.nvim_feedkeys(count .. mode, 'ni', false)
   end
   -- mode == nil: stay in normal mode at cursor position
 end
