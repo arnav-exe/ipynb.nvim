@@ -1421,9 +1421,15 @@ end
 function M.refresh_after_undo(state)
   -- Sync cells from updated facade and re-place markers
   local cells_mod = require('ipynb.cells')
+  local before = state.cells
   cells_mod.sync_cells_from_facade(state)
   cells_mod.place_markers(state)
-  require('ipynb.folding').restore(state)
+  -- Whether these are other cells than before, and not only the same ones with other text
+  local cells_changed = #state.cells ~= #before
+  for i, cell in ipairs(state.cells) do
+    cells_changed = cells_changed or cell ~= before[i]
+  end
+  require('ipynb.folding').restore(state, cells_changed)
   require('ipynb.state').mark_if_unsaved(state)
 
   -- Correct cursor position if it landed on a cell border after undo/redo
@@ -1493,6 +1499,9 @@ function M.refresh_after_undo(state)
   vim.schedule(function()
     local output_mod = require('ipynb.output')
     output_mod.render_all(state)
+    if cells_changed then
+      visuals.render_all(state) -- as in facade.refresh()
+    end
 
     local images_mod = require('ipynb.images')
     if images_mod.is_available() then

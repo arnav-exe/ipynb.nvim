@@ -69,18 +69,23 @@ local function folds(win)
   return shown
 end
 
----Open a notebook with the cells a, b, c (all with several lines) and d (one line) in a second Neovim
-local function start(opts)
-  dir = vim.fn.tempname()
-  vim.fn.mkdir(dir)
+---@param sources string[]
+local function write_cells(sources)
   local cells = {}
-  for i, source in ipairs({ 'a = 1\na2 = 1', 'b = 2\nb2 = 2\nb3 = 2', 'c = 3\nc2 = 3', 'd = 4' }) do
+  for i, source in ipairs(sources) do
     cells[i] = { cell_type = 'code', id = 'cell-' .. i, metadata = vim.empty_dict(), source = source, execution_count = i,
       outputs = { { output_type = 'stream', name = 'stdout', text = 'output ' .. i .. '\n' } } }
   end
   vim.fn.writefile({ vim.json.encode({
     cells = cells, metadata = { language_info = { name = 'python' } }, nbformat = 4, nbformat_minor = 5,
   }) }, dir .. '/one.ipynb')
+end
+
+---Open a notebook with the cells a, b, c (all with several lines) and d (one line) in a second Neovim
+local function start(opts)
+  dir = vim.fn.tempname()
+  vim.fn.mkdir(dir)
+  write_cells({ 'a = 1\na2 = 1', 'b = 2\nb2 = 2\nb3 = 2', 'c = 3\nc2 = 3', 'd = 4' })
   child = vim.fn.jobstart({ vim.v.progpath, '--headless', '--embed', '-u', vim.fn.fnamemodify('tests/minimal_init.lua', ':p') },
     { rpc = true, cwd = dir, env = { NVIM_LOG_FILE = dir .. '/log', IPYNB_TEST_LSP_SERVER = 'none' } })
   lua([[
@@ -197,6 +202,41 @@ for name, case in pairs({
       h.assert_eq(folds(), 'a B c d', 'After ' .. keys[1])
       for _ = 1, steps do press(keys[2]) end
       h.assert_eq(folds(), case[2], 'After ' .. keys[2])
+    end
+  end)
+end
+
+-- Neovim updates only the folds around the lines that changed. What it does with the fold below depends on how long that is,
+-- and on where the cursor was.
+for _, keys in ipairs({
+  { 'dd' }, { 'dd', 'P' }, { 'dd', 'P', 'P' }, { 'dd', 'p', 'p' }, { 'dd', 'u', 'P' }, { '<M-j>' }, { '<M-k>' }, { '\\km' },
+  { '\\ka', '<Esc>' }, { '\\kb', '<Esc>' },
+}) do
+  run_test('folds_of_all_sizes_are_right_after ' .. table.concat(keys, ' '), function()
+    local function lines(letter, count)
+      return letter .. (' = 1\n' .. letter):rep(count - 1)
+    end
+    for _, above in ipairs({ 1, 9 }) do
+      for _, count in ipairs({ 1, 4, 7, 20 }) do
+        for _, below in ipairs({ 2, 9 }) do
+          for _, position in ipairs({ 'gg]]', 'gg]]]]kkk' }) do -- the first and the last line of cell b
+            write_cells({ lines('a', above), lines('b', count), lines('c', below) })
+            press(':silent edit!<CR>', 'zR', 'gg]]]]zc', position)
+            local case = ('cells with %d, %d and %d lines, after %s'):format(above, count, below, position)
+            local function check(when)
+              local ok, shown = pcall(folds)
+              h.assert_true(ok, ('%s, %s: %s'):format(case, when, shown))
+              h.assert_true(shown:find('C') ~= nil, ('%s, %s: cell c is not folded: %s'):format(case, when, shown))
+            end
+            check('before')
+            press(unpack(keys))
+            check('after the keys')
+            local steps = lua('return vim.fn.undotree().seq_cur')
+            for i = 1, steps do press('u') check('undo ' .. i) end
+            for i = 1, steps do press('<C-r>') check('redo ' .. i) end
+          end
+        end
+      end
     end
   end)
 end

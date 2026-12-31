@@ -328,15 +328,16 @@ function M.refresh(state)
   local cells_mod = require('ipynb.cells')
   cells_mod.record_cells(state)
   cells_mod.place_markers(state)
-  folding.restore(state)
+  folding.restore(state, true)
   lsp_mod.refresh_facade_diagnostics(state)
-
-  local visuals = require('ipynb.visuals')
-  visuals.render_all(state)
 
   -- Re-render outputs (includes recreating images)
   local output_mod = require('ipynb.output')
   output_mod.render_all(state)
+
+  -- After the outputs, because this also makes Neovim repaint the rows of those that are gone (see output.clear_outputs)
+  local visuals = require('ipynb.visuals')
+  visuals.render_all(state)
 end
 
 ---Insert a cell into the facade buffer and refresh
