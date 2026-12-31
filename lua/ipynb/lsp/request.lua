@@ -121,8 +121,27 @@ local window_methods = {
   ['textDocument/typeDefinition'] = true,
 }
 
+---Whether a request is about a position in a Markdown or raw cell. The lines of such cells are empty for the
+---server, which then answers with every name it knows, or for the next word in the code below.
+---@param ctx BufferContext
+---@param params table|nil
+---@return boolean
+local function is_outside_code(ctx, params)
+  if type(params) ~= 'table' or not params.position then return false end
+  local state, cell = ctx.state, nil
+  if ctx.is_edit_buf then
+    -- What was just typed may not be in the notebook yet, so its lines cannot tell
+    cell = state.cells[state.edit_state.cell_idx]
+  else
+    cell = select(2, require('ipynb.cells').get_cell_at_line(state, params.position.line))
+  end
+  return cell ~= nil and cell.type ~= 'code'
+end
+
 -- Some pickers build params in the notebook window, then omit the request
--- buffer when dispatching asynchronously from the cell editor.
+-- buffer when dispatching asynchronously from the cell editor. nvim-cmp also
+-- omits it, and asks again when the server says that the text has changed.
+-- By then, another cell can be open.
 local position_buffers = setmetatable({}, { __mode = 'k' })
 local wrapped_clients = setmetatable({}, { __mode = 'k' })
 
@@ -187,7 +206,8 @@ local function wrap_client(client, shadow_buf)
   client.request = function(self, method, params, handler, req_bufnr)
     -- Resolve the buffer number
     local bufnr = util.resolve_bufnr(req_bufnr)
-    if method == 'textDocument/references' and (not req_bufnr or req_bufnr == 0) then
+    if (method == 'textDocument/references' or method == 'textDocument/completion')
+      and (not req_bufnr or req_bufnr == 0) then
       bufnr = position_buffers[params] or bufnr
     end
     local ctx = util.get_buffer_context(bufnr, state_mod)
@@ -200,6 +220,17 @@ local function wrap_client(client, shadow_buf)
     end
 
     if state and state.shadow_buf and vim.api.nvim_buf_is_valid(state.shadow_buf) then
+      if is_outside_code(ctx, params) then
+        local answer = handler or self.handlers[method] or vim.lsp.handlers[method]
+        if answer then
+          vim.schedule(function()
+            answer(nil, nil, { method = method, client_id = self.id, bufnr = bufnr, params = params })
+          end)
+        end
+        -- Without an id, because there is no request that could be cancelled
+        return true
+      end
+
       -- Check for registered interceptors
       local handlers = interceptors[method]
       if handlers then
@@ -339,6 +370,7 @@ function M.install()
     if state and state.edit_state and state.shadow_path then
       params = vim.deepcopy(params)
       params.textDocument.uri = vim.uri_from_fname(state.shadow_path)
+      position_buffers[params] = bufnr
       return params
     end
 
