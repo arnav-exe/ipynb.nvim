@@ -8,6 +8,7 @@ local visual_ns = vim.api.nvim_create_namespace('notebook_visuals')
 local throttle_state = {}
 local THROTTLE_MS = 50
 local REFIT_DELAY_MS = 100
+local OUTSIDE = 10000 -- A column that no window has
 
 ---Create throttled function for a specific buffer
 ---@param buf number Buffer handle
@@ -315,15 +316,13 @@ function M.setup_highlights(hl_config)
   set_hl(0, 'IpynbHint', { link = hl_config.hint, default = true })
 end
 
----Get the visible text width for the current window
----@param win number|nil Window handle (nil for current)
+---Get the text width of the narrowest window that shows a buffer
+---@param buf number
 ---@return number
-local function get_text_width(win)
-  win = win or vim.api.nvim_get_current_win()
-  local width = vim.api.nvim_win_get_width(win)
-  local wininfo = vim.fn.getwininfo(win)[1]
-  if wininfo then
-    width = width - wininfo.textoff
+local function get_text_width(buf)
+  local width = vim.o.columns
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    width = math.min(width, vim.api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff)
   end
   return width
 end
@@ -342,7 +341,8 @@ end
 ---@param language string|nil Language for code cells
 ---@param top_hint table|nil Optional type conversion hint {icon, key}
 ---@param started_ns number|nil
----@return table[] Virtual text segments
+---@return table[] left Virtual text segments
+---@return table[] right Virtual text segments
 local function build_top_border(cell, width, border_hl, language, top_hint, started_ns)
   local cell_type, execution_count, execution_state = cell.type, cell.execution_count, cell.execution_state
   local icon = cell_icons[cell_type]
@@ -410,31 +410,27 @@ local function build_top_border(cell, width, border_hl, language, top_hint, star
   -- Calculate fill width using display width for proper unicode handling
   local used_width = display_width(left) + display_width(label) + display_width(hint_prefix) + display_width(hint_text) + display_width(right_str) + display_width(right)
   local fill_width = width - used_width
-  if fill_width < 0 then fill_width = 0 end
-
-  local fill = string.rep(borders.horizontal, fill_width)
 
   -- Build segments for virtual text
   local segments = {
     { left .. label, border_hl },
   }
 
-  -- Add hint if provided (prefix in border color, text in hint color)
+  -- Add hint if provided and there is enough space (prefix in border color, text in hint color)
   if top_hint and fill_width >= 0 then
     table.insert(segments, { hint_prefix, border_hl })
     table.insert(segments, { hint_text, 'IpynbHint' })
   end
 
-  table.insert(segments, { fill, border_hl })
-
   -- Add right parts with their highlights
+  local right_segments = {}
   for _, part in ipairs(right_parts) do
-    table.insert(segments, { part.text, part.hl })
+    table.insert(right_segments, { part.text, part.hl })
   end
 
-  table.insert(segments, { right, border_hl })
+  table.insert(right_segments, { right, border_hl })
 
-  return segments
+  return segments, right_segments
 end
 
 ---Build bottom border with action hints
@@ -443,7 +439,8 @@ end
 ---@param width number
 ---@param border_hl string
 ---@param hints table|nil Structured hints { bottom_left = {}, bottom_right = {} }
----@return table[] Virtual text segments
+---@return table[] left Virtual text segments
+---@return table[] right Virtual text segments
 local function build_bottom_border_with_hints(width, border_hl, hints)
   local left = borders.bottom_left
   local right = borders.bottom_right
@@ -456,10 +453,7 @@ local function build_bottom_border_with_hints(width, border_hl, hints)
 
   if not has_left and not has_right then
     -- Simple border, no hints
-    local fill_width = width - display_width(left) - display_width(right)
-    if fill_width < 0 then fill_width = 0 end
-    local fill = string.rep(borders.horizontal, fill_width)
-    return { { left .. fill .. right, border_hl } }
+    return { { left, border_hl } }, { { right, border_hl } }
   end
 
   -- Build left hints as segments: [󰐊 ␣kx]──[󰍉 ␣ko] (2-char separator in border color)
@@ -492,16 +486,11 @@ local function build_bottom_border_with_hints(width, border_hl, hints)
   local used_width = display_width(left) + display_width(left_margin) + left_width
     + display_width(right_str) + display_width(right_margin) + display_width(right)
   local fill_width = width - used_width
-  if fill_width < 0 then fill_width = 0 end
 
   -- Don't show hints if not enough space
   if fill_width < 2 then
-    local simple_fill = width - display_width(left) - display_width(right)
-    if simple_fill < 0 then simple_fill = 0 end
-    return { { left .. string.rep(borders.horizontal, simple_fill) .. right, border_hl } }
+    return { { left, border_hl } }, { { right, border_hl } }
   end
-
-  local fill = string.rep(borders.horizontal, fill_width)
 
   -- Build segments
   local segments = {
@@ -513,16 +502,92 @@ local function build_bottom_border_with_hints(width, border_hl, hints)
     table.insert(segments, seg)
   end
 
-  table.insert(segments, { fill, border_hl })
-
+  local right_segments = {}
   if has_right then
-    table.insert(segments, { right_str, 'IpynbHint' })
+    table.insert(right_segments, { right_str, 'IpynbHint' })
   end
 
-  table.insert(segments, { right_margin .. right, border_hl })
+  table.insert(right_segments, { right_margin .. right, border_hl })
 
-  return segments
+  return segments, right_segments
 end
+
+---Note the right part of a border. Neovim does not draw text outside of the window: the provider below does it.
+---@param buf number
+---@param line number 0-indexed
+---@param text table[] Virtual text segments
+---@param id number|nil Mark to set again, so that Neovim draws the line again
+local function set_right_part(buf, line, text, id)
+  vim.api.nvim_buf_set_extmark(buf, visual_ns, line, 0, {
+    id = id,
+    virt_text = text,
+    virt_text_win_col = OUTSIDE,
+    priority = 150,
+  })
+end
+
+---Conceal a marker line and draw a border over it
+---@param buf number
+---@param line number 0-indexed
+---@param left table[] Virtual text segments at the start of the line
+---@param right table[] Virtual text segments at the edge of the window
+---@param border_hl string
+local function set_border(buf, line, left, right, border_hl)
+  -- Priority 150 = higher than treesitter (100) to override syntax highlighting
+  vim.api.nvim_buf_set_extmark(buf, visual_ns, line, 0, {
+    end_row = line,
+    end_col = #vim.api.nvim_buf_get_lines(buf, line, line + 1, false)[1],
+    conceal = '',
+    priority = 150,
+  })
+  -- Fill more than any window: what is too long is cut off
+  table.insert(left, { string.rep(borders.horizontal, vim.o.columns), border_hl })
+  vim.api.nvim_buf_set_extmark(buf, visual_ns, line, 0, {
+    virt_text = left,
+    virt_text_pos = 'overlay',
+    priority = 150,
+  })
+  set_right_part(buf, line, right)
+end
+
+-- Draw the right parts of the borders. The text width is different in every window, and changes without an event, for
+-- example when the first sign opens the sign column. 'right_align' would share the edge with scrollbars of other plugins.
+local is_first_line = false
+vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace('notebook_right_borders'), {
+  on_win = function(_, _, buf)
+    is_first_line = true
+    return #vim.api.nvim_buf_get_extmarks(buf, visual_ns, 0, -1, { limit = 1 }) > 0
+  end,
+  on_line = function(_, win, buf, line)
+    local is_first = is_first_line
+    is_first_line = false
+    local marks = vim.api.nvim_buf_get_extmarks(buf, visual_ns, { line, 0 }, { line, -1 }, { details = true, type = 'virt_text' })
+    for _, mark in ipairs(marks) do
+      local text = mark[4].virt_text
+      if mark[4].virt_text_win_col == OUTSIDE then
+        local width = 0
+        for _, segment in ipairs(text) do width = width + display_width(segment[1]) end
+        local textoff = vim.fn.getwininfo(win)[1].textoff
+        vim.api.nvim_buf_set_extmark(buf, visual_ns, line, 0, {
+          virt_text = text,
+          virt_text_win_col = math.max(vim.api.nvim_win_get_width(win) - textoff - width, 0),
+          priority = 151,
+          ephemeral = true,
+        })
+        -- While Neovim draws the first line, it can find that the 'statuscolumn' has to be wider
+        if is_first then
+          vim.schedule(function()
+            local info = vim.fn.getwininfo(win)[1]
+            if info and info.bufnr == buf and info.textoff ~= textoff then
+              local row = vim.api.nvim_buf_get_extmark_by_id(buf, visual_ns, mark[1], {})[1]
+              if row then set_right_part(buf, row, text, mark[1]) end
+            end
+          end)
+        end
+      end
+    end
+  end,
+})
 
 ---Render visual decorations for a single cell
 ---@param state NotebookState
@@ -553,9 +618,6 @@ function M.render_cell(state, cell_idx, is_active, target_buf, header_only)
     return
   end
 
-  local win = vim.fn.bufwinid(buf)
-  local width = get_text_width(win ~= -1 and win or nil)
-
   -- Choose highlights based on state:
   -- - Inactive: cursor not on this cell
   -- - Hover: cursor on cell but not editing
@@ -564,12 +626,6 @@ function M.render_cell(state, cell_idx, is_active, target_buf, header_only)
   if is_active then
     local is_editing = state.edit_state and state.edit_state.cell_idx == cell_idx
     border_hl = is_editing and 'IpynbBorderActive' or 'IpynbBorderHover'
-  end
-
-  -- Helper to safely get line length
-  local function get_line_length(line_nr)
-    local lines = vim.api.nvim_buf_get_lines(buf, line_nr, line_nr + 1, false)
-    return lines[1] and #lines[1] or 0
   end
 
   -- Determine if we should show action hints
@@ -588,42 +644,24 @@ function M.render_cell(state, cell_idx, is_active, target_buf, header_only)
     end
   end
 
+  -- Only the hints need to know how much space there is
+  local width = hints and get_text_width(buf) or 0
+
   -- Conceal and replace start marker line with top border
-  -- Priority 150 = higher than treesitter (100) to override syntax highlighting
   local top_hint = hints and hints.top_hint or nil
   local pending = state.kernel and state.kernel.pending_cells and state.kernel.pending_cells[cell.id]
-  local top_border_segments = build_top_border(
+  local top_left, top_right = build_top_border(
     cell, width, border_hl, language, top_hint, pending and pending.started_ns
   )
-  vim.api.nvim_buf_set_extmark(buf, visual_ns, start_line, 0, {
-    end_row = start_line,
-    end_col = get_line_length(start_line),
-    conceal = '',
-    priority = 150,
-  })
-  vim.api.nvim_buf_set_extmark(buf, visual_ns, start_line, 0, {
-    virt_text = top_border_segments,
-    virt_text_pos = 'overlay',
-    priority = 150,
-  })
+  set_border(buf, start_line, top_left, top_right, border_hl)
 
   if header_only then
     return
   end
 
   -- Conceal and replace end marker line with bottom border
-  local bottom_border_segments = build_bottom_border_with_hints(width, border_hl, hints)
-  vim.api.nvim_buf_set_extmark(buf, visual_ns, end_line, 0, {
-    end_row = end_line,
-    end_col = get_line_length(end_line),
-    conceal = '',
-    priority = 150,
-  })
-  vim.api.nvim_buf_set_extmark(buf, visual_ns, end_line, 0, {
-    virt_text = bottom_border_segments,
-    virt_text_pos = 'overlay',
-    priority = 150,
-  })
+  local bottom_left, bottom_right = build_bottom_border_with_hints(width, border_hl, hints)
+  set_border(buf, end_line, bottom_left, bottom_right, border_hl)
 
   -- Left border on content lines using sign column
   for line = content_start, content_end do
