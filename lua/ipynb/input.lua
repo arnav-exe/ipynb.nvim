@@ -246,11 +246,11 @@ local function open_prompt(state, prompt_state, request, on_submit, on_cancel)
   })
 
   vim.w[win].ipynb_input_prompt = true
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].wrap = false
-  vim.wo[win].cursorline = false
+  vim.wo[win][0].number = false
+  vim.wo[win][0].relativenumber = false
+  vim.wo[win][0].signcolumn = "no"
+  vim.wo[win][0].wrap = false
+  vim.wo[win][0].cursorline = false
 
   prompt_state.buf = buf
   prompt_state.win = win

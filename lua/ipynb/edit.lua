@@ -748,7 +748,7 @@ function M.open(state, mode)
   end
   vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, geometry)
-  vim.wo[win].smoothscroll = vim.wo[parent_win].smoothscroll
+  vim.wo[win][0].smoothscroll = vim.wo[parent_win].smoothscroll
   vim.wo[win].winfixbuf = vim.wo[parent_win].winfixbuf
 
   -- Copy window settings from parent to match appearance

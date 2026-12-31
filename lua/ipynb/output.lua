@@ -782,12 +782,12 @@ function M.open_output_float(state, cell_idx)
 
   -- Window settings
   -- A wrapped placeholder row would split its image across two rows
-  vim.wo[win].wrap = not has_images
-  vim.wo[win].cursorline = true
-  vim.wo[win].number = true
+  vim.wo[win][0].wrap = not has_images
+  vim.wo[win][0].cursorline = true
+  vim.wo[win][0].number = true
   -- A figure can need the whole width
   if image_width > width - vim.fn.getwininfo(win)[1].textoff then
-    vim.wo[win].number = false
+    vim.wo[win][0].number = false
   end
 
   -- Keymaps for the output float
