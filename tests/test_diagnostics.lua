@@ -30,6 +30,7 @@ local function new_server(opts)
     hovered = {}, -- text at and after the position of each hover request
     extra = nil, -- function(lines) that returns more diagnostics
     format = nil, -- function(lines) that returns the edits of a formatter
+    hold_format = false, -- keep the answer of the formatter in `held`
     rename = nil, -- edits to answer a rename with, instead of those that rename x
     cancel = 0, -- number of requests for diagnostics to answer with "ask again"
     text = nil, -- what the client sent
@@ -114,7 +115,7 @@ local function server_cmd(dispatchers)
         if on_reply then on_reply(this) end
         callback(err, result)
       end
-      if method == 'textDocument/diagnostic' and server.hold then
+      if (method == 'textDocument/diagnostic' and server.hold) or (method == 'textDocument/rangeFormatting' and server.hold_format) then
         table.insert(server.held, answer)
       else
         vim.schedule(answer)
@@ -645,6 +646,51 @@ h.run_test('range_formatting_keeps_magics', function()
     h.assert_true(messages[#messages]:find('would change a magic command'), 'Expected a message')
     h.close_all_notebooks()
   end
+end)
+
+h.run_test('range_formatting_after_lines_above_the_cell_changed', function()
+  local state = open({ 'x = 1', 'a=1\nb=2\n%who\nc=3' }, { format = formatter(function(line) return line:gsub('=', ' = ') end) })
+  h.enter_cell(2)
+  local params = vim.lsp.util.make_formatting_params()
+  params.range = { start = { line = 0, character = 0 }, ['end'] = { line = 3, character = 3 } }
+  local format = server.format
+  server.format = function(lines) -- only in the cell that is open
+    return vim.tbl_filter(function(edit) return edit.range.start.line > 3 end, format(lines))
+  end
+  server.hold_format = true
+  local answered = false
+  vim.lsp.get_clients({ bufnr = 0 })[1]:request('textDocument/rangeFormatting', params, function() answered = true end, 0)
+  h.assert_eq(#server.held, 1, 'Held answers')
+
+  -- A rename adds two lines to the first cell while the formatter is working
+  local at = { line = 1, character = 0 }
+  server.rename = { { range = { start = at, ['end'] = vim.deepcopy(at) }, newText = '# one\n# two\n' } }
+  vim.ui.input = function(_, on_confirm) on_confirm('new') end ---@diagnostic disable-line: duplicate-set-field
+  h.feedkeys('grn')
+  h.assert_true(vim.wait(2000, function() return state.cells[1].source == '# one\n# two\nx = 1' end), 'Expected the rename')
+
+  table.remove(server.held, 1)()
+  h.assert_true(vim.wait(2000, function() return answered end), 'Expected an answer')
+  type_keys('')
+  h.assert_eq(h.get_edit_buffer_content(), 'a = 1\nb = 2\n%who\nc = 3', 'In the cell')
+  h.assert_eq(state.cells[2].source, 'a = 1\nb = 2\n%who\nc = 3')
+  h.assert_eq(state.cells[1].source, '# one\n# two\nx = 1', 'The cell above')
+end)
+
+-- The server sees no difference between two magics, so the text has to be compared before they are hidden
+h.run_test('formatting_after_only_a_magic_changed_is_not_applied', function()
+  local state = open({ 'x=1\n!ls' }, { hold_format = true, format = formatter(function(line) return line:gsub('=', ' = ') end) })
+  h.enter_cell(1)
+  vim.lsp.buf.format()
+  h.assert_eq(#server.held, 1, 'Held answers')
+  local before = server.text
+  type_keys('GA -l<Esc>')
+  settle()
+  h.assert_eq(server.text, before, 'Text that the server got')
+  table.remove(server.held, 1)()
+  h.assert_true(vim.wait(2000, function() return #messages > 0 end), 'Expected a message')
+  h.assert_eq(messages[1], 'Not formatted: the cell changed in the meantime')
+  h.assert_eq(state.cells[1].source, 'x=1\n!ls -l')
 end)
 
 h.run_test('rename_keeps_magics', function()

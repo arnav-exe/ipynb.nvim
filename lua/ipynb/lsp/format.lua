@@ -168,7 +168,7 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
       return true, 1
     end
 
-    local requested_buf = state.edit_state.buf
+    local requested_buf, requested_line = state.edit_state.buf, state.edit_state.start_line
     sync_edit(state)
     local requested = cell.source
 
@@ -191,7 +191,7 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
           return
         end
         local edit_buf = edit_state.buf
-        local offset = edit_state.start_line
+        local offset = requested_line -- lines above the cell can have been added or removed since
         local translated = {}
         for _, edit in ipairs(result) do
           local e = vim.deepcopy(edit)
