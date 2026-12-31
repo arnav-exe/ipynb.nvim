@@ -525,6 +525,94 @@ for _, splitkeep in ipairs({ 'cursor', 'screen', 'topline' }) do
   end)
 end
 
+-- In Notebook mode, Neovim itself moves the cursor of a window that has changed its height. It counts lines of the buffer, and
+-- not the rows of outputs, so it went to another cell (issue #220)
+
+local HEIGHTS = { 3, 0, 25, 12, 40, 1, 8, 30, 0, 12 }
+local PLACES = { 'gg', 'gg]]j', 'gg2]]$', 'gg3]]zt', 'gg4]]zb', 'gg6]]jzz', 'gg8]]zt', 'G' }
+
+local function open_mixed(splitkeep, scrolloff)
+  start(('vim.o.splitkeep, vim.o.scrolloff, vim.o.lines = %q, %d, 40'):format(splitkeep, scrolloff))
+  local cells = {}
+  for i, height in ipairs(HEIGHTS) do cells[i] = { source = 'a = 1\nb = 1\nc = 1', outputs = height > 0 and rows(height) or {} } end
+  open(cells)
+end
+
+---The line and column of the cursor, and the column for `j` and `k`
+local function position()
+  return lua('local v = vim.fn.winsaveview() return { v.lnum, v.col, v.curswant }')
+end
+
+local function set_lines(count)
+  return function()
+    lua('vim.o.lines = ...', count)
+    settle()
+  end
+end
+
+-- After each step in the notebook, the cursor has to be where it was
+local WAYS = {
+  ['a lower screen'] = { set_lines(26), set_lines(14), set_lines(40) },
+  ['a window below'] = { ':botright 12new<CR>', '<C-w>p', ':only<CR>' },
+  ['help'] = { ':help<CR>', ':q<CR>' },
+  ['help and back'] = { ':help<CR>', '<C-w>p' },
+  ['the quickfix window'] = { ':copen<CR>', '<C-w>p', ':cclose<CR>' },
+  ['a terminal'] = { ':botright 12split | terminal<CR>', ':bd!<CR>' },
+  ['two windows'] = { ':split<CR>', '<C-w>w', set_lines(30), '<C-w>w', set_lines(40), ':q<CR>' },
+  ['a tab'] = { ':tab split<CR>', set_lines(24), 'gt', set_lines(40), ':tabclose<CR>' },
+}
+for _, case in ipairs({ { 'cursor', 4 }, { 'screen', 0 }, { 'screen', 4 }, { 'screen', 999 }, { 'topline', 8 } }) do
+  run_test(('cursor_stays_when_the_window_changes_its_height splitkeep=%s scrolloff=%d'):format(unpack(case)), function()
+    open_mixed(unpack(case))
+    for way, steps in vim.spairs(WAYS) do
+      for _, place in ipairs(PLACES) do
+        press(place .. ':clearjumps<CR>')
+        local before = position()
+        for _, step in ipairs(steps) do
+          if type(step) == 'string' then press(step) else step() end
+          if lua('return vim.bo.filetype') == 'ipynb' then
+            assert_same(position(), before, ('%s, %s, after %s'):format(way, place, type(step) == 'string' and step or 'another height'))
+          end
+        end
+        h.assert_true(lua('return #vim.fn.getjumplist()[1]') <= 1, way .. ', ' .. place .. ': jumps')
+        press(':only<CR>')
+      end
+    end
+    no_error()
+  end)
+end
+
+run_test('cursor_that_a_command_moved_stays_there_when_the_window_changes_its_height', function()
+  open_mixed('screen', 4)
+  lua('vim.fn.setqflist({ { bufnr = vim.api.nvim_get_current_buf(), lnum = 50 } })')
+  for name, steps in vim.spairs({
+    ['jump and open'] = { ':50 | copen<CR>', '<C-w>p' },
+    ['jump and split'] = { ':50 | split<CR>' },
+    ['open, back, close and jump'] = { ':copen<CR>', '<C-w>p', ':cclose | 50<CR>' },
+    ['jump, close'] = { ':copen<CR>', '<C-w>p', ':50 | cclose<CR>' },
+    ['quickfix'] = { ':copen<CR>', '<CR>', ':cclose<CR>' },
+    ['quickfix at once'] = { ':copen<CR>', ':.cc | cclose<CR>' },
+    ['another window'] = { ':help<CR>', ":call win_execute(win_getid(winnr('#')), '50')<CR>", ':q<CR>' },
+    ['a higher screen'] = { set_lines(24), '50G', set_lines(40) },
+  }) do
+    press('gg3]]')
+    for _, step in ipairs(steps) do
+      if type(step) == 'string' then press(step) else step() end
+    end
+    h.assert_eq(position()[1], 50, name)
+    press(':only<CR>')
+  end
+  no_error()
+end)
+
+run_test('no_events_when_only_the_screen_gets_lower', function()
+  open_mixed('screen', 4)
+  press('gg4]]')
+  lua([[vim.g.moved = 0 vim.api.nvim_create_autocmd('CursorMoved', { callback = function() vim.g.moved = vim.g.moved + 1 end })]])
+  set_lines(20)()
+  h.assert_eq(lua('return vim.g.moved'), 0, 'the cursor did not move')
+end)
+
 run_test('notebook_follows_the_cursor_after_reading_the_cell_again', function()
   start()
   open_tall(60)
