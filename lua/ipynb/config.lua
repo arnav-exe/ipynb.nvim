@@ -88,7 +88,7 @@ local M = {}
 ---@field show_on_edit boolean Show hints when editing in float (default: false)
 
 ---@class KernelConfig
----@field auto_connect boolean Auto-connect to kernel on notebook open
+---@field auto_connect boolean Start the kernel when a notebook is opened (default: false)
 ---@field show_status boolean Show kernel status in statusline
 ---@field python_path string|nil Custom Python path for kernel bridge
 
@@ -234,6 +234,12 @@ function M.setup(opts)
 		opts.codeActions[server] = normalized
 	end
 	M.config = vim.tbl_deep_extend("force", M.defaults, opts)
+	-- Not with expand(), which also applies wildcards and 'wildignore'
+	local python = M.config.kernel.python_path
+	if python then
+		python = python:gsub("^~/", "$HOME/"):gsub("%$([%w_]+)", vim.env):gsub("%${([%w_]+)}", vim.env)
+	end
+	M.config.kernel.python_path = python
 end
 
 ---Get current configuration

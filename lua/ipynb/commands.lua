@@ -368,8 +368,11 @@ function M.setup()
 
     -- Set kernel if specified (must be done after notebook is loaded)
     if kernel_name then
+      local state = require('ipynb.state').get()
+      if state then
+        state.choosing_kernel = true
+      end
       vim.schedule(function()
-        local state = require('ipynb.state').get()
         if state then
           validate_and_set_kernel(state, kernel_name)
         end

@@ -7,9 +7,12 @@ local M = {}
 ---@field job_id number|nil Job handle for Python bridge
 ---@field connected boolean Whether kernel is connected
 ---@field starting boolean Whether a start was requested and has not succeeded or failed yet
+---@field automatic boolean|nil Whether that start came from kernel.auto_connect, so that nobody waits for its messages
+---@field waiting_cells {cell_id: string, source: string}[] Cells that were run during the start, as they were then
 ---@field python_path string|nil Python that runs the bridge
 ---@field kernel_id string|nil Kernel ID
 ---@field kernel_name string Kernel name (e.g., "python3")
+---@field language string|nil Language of that kernel, as its kernelspec spells it
 ---@field execution_state string Current state: "idle", "busy", "starting"
 ---@field pending_cells table<string, {cell_id: string, started_ns: number|nil}> Cells waiting for execution
 ---@field cell_index_by_id table<string, number> Cached cell_id -> index map
@@ -24,6 +27,7 @@ local function create_kernel_state()
     job_id = nil,
     connected = false,
     starting = false,
+    waiting_cells = {},
     python_path = nil,
     kernel_id = nil,
     kernel_name = "python3",
@@ -168,6 +172,7 @@ end
 local function reset_execution(state)
   state.kernel.execution_state = "idle"
   state.kernel.pending_cells = {}
+  state.kernel.waiting_cells = {}
   for _, cell in ipairs(state.cells or {}) do
     if cell.execution_state == "busy" or cell.execution_state == "queued" then
       cell.execution_state = "idle"
@@ -190,25 +195,10 @@ local function update_execution(state, msg)
   redraw_execution(state)
 end
 
----Set the notebook language (updates metadata, treesitter, and LSP)
+---Highlight the notebook as this language, and choose the LSP servers for it
 ---@param state NotebookState
----@param lang string Language name (e.g., "python", "julia", "r")
-local function set_language(state, lang)
-  -- Update language_info metadata
-  if not state.metadata then
-    state.metadata = {}
-  end
-  if not state.metadata.language_info then
-    state.metadata.language_info = { name = lang }
-  else
-    state.metadata.language_info.name = lang
-  end
-
-  -- Also update kernelspec.language if present
-  if state.metadata.kernelspec then
-    state.metadata.kernelspec.language = lang
-  end
-
+---@param lang string Language name in lowercase
+local function show_language(state, lang)
   -- Update treesitter injection
   local buf = state.facade_buf
   if buf and vim.api.nvim_buf_is_valid(buf) then
@@ -236,6 +226,28 @@ local function set_language(state, lang)
   end
 end
 
+---Set the notebook language (updates metadata, treesitter, and LSP)
+---@param state NotebookState
+---@param lang string Language name (e.g., "python", "julia", "r")
+local function set_language(state, lang)
+  -- Update language_info metadata
+  if not state.metadata then
+    state.metadata = {}
+  end
+  if not state.metadata.language_info then
+    state.metadata.language_info = { name = lang }
+  else
+    state.metadata.language_info.name = lang
+  end
+
+  -- Also update kernelspec.language if present
+  if state.metadata.kernelspec then
+    state.metadata.kernelspec.language = lang
+  end
+
+  show_language(state, lang:lower())
+end
+
 ---Describe a failed start: which Python was tried, and what to install if that is the problem
 ---@param python string
 ---@param err string Error from the bridge
@@ -248,6 +260,73 @@ local function start_error(python, err)
       :format(missing, python)
   end
   return ("Kernel error: %s (Python: %s)"):format(err, python)
+end
+
+---Say why a kernel did not start, and that the cells waiting for it will not run
+---@param state NotebookState
+---@param text string
+local function start_failed(state, text)
+  local waiting = #state.kernel.waiting_cells
+  if waiting > 0 then
+    text = (waiting == 1 and "Cell not run. " or waiting .. " cells not run. ") .. text
+  end
+  -- Nobody asked for an automatic start, so it must not stop Neovim at a hit-enter prompt.
+  if state.kernel.automatic and (text:find("\n") or vim.fn.strdisplaywidth(text) > vim.v.echospace) then
+    local more = "… Run :NotebookKernelStart for details"
+    local width = math.max(vim.v.echospace - vim.fn.strdisplaywidth(more), 0)
+    text = vim.fn.printf("%.*S", width, text:match("^[^\n]*")) .. more
+  end
+  vim.schedule(function()
+    vim.notify(text, vim.log.levels.ERROR)
+  end)
+end
+
+---Send a code cell to the kernel
+---@param state NotebookState
+---@param cell_idx number
+---@param code string
+---@return boolean success
+local function send_cell(state, cell_idx, code)
+  local cell = state.cells[cell_idx]
+  require("ipynb.output").clear_outputs(state, cell_idx)
+
+  -- Even a run that prints nothing changes the execution count.
+  cell.outputs_unsaved = true
+  require("ipynb.state").mark_if_unsaved(state)
+
+  -- The kernel sends the new count when it starts the cell, and none if it skips it.
+  cell.execution_count = nil
+  cell.execution_duration_ms = nil
+  cell.execution_state = "queued"
+  state.kernel.pending_cells[cell.id] = {
+    cell_id = cell.id,
+  }
+
+  require("ipynb.visuals").render_all(state)
+
+  return send_command(state, {
+    action = "execute",
+    code = code,
+    cell_id = cell.id,
+  })
+end
+
+---Run the cells that were waiting for the kernel, except those deleted or converted meanwhile
+---@param state NotebookState
+local function send_waiting_cells(state)
+  local kernel = state.kernel
+  local waiting = kernel.waiting_cells
+  kernel.waiting_cells = {}
+  for _, run in ipairs(waiting) do
+    kernel.pending_cells[run.cell_id] = nil
+    local idx, cell = resolve_message_cell(state, run)
+    if cell then
+      cell.execution_state = "idle"
+      if cell.type == "code" then
+        send_cell(state, idx, run.source)
+      end
+    end
+  end
 end
 
 ---Add an output to its cell and draw it. Text that arrives faster than that can be done is
@@ -302,7 +381,7 @@ local function handle_message(state, msg)
     msg.duration_ms = nil
   end
 
-  if msg_type == "ready" then
+  if msg_type == "ready" and not kernel.automatic then
     vim.schedule(function()
       vim.notify("Kernel bridge ready", vim.log.levels.INFO)
     end)
@@ -312,27 +391,27 @@ local function handle_message(state, msg)
     kernel.starting = false
     kernel.kernel_id = msg.kernel_id
     kernel.kernel_name = msg.kernel_name
+    kernel.language = type(msg.language) == "string" and msg.language ~= "" and msg.language or nil
     kernel.execution_state = "idle"
     redraw_execution(state)
 
+    local text = "Kernel started: " .. msg.kernel_name
+
     -- Update language from kernelspec if provided and different.
-    -- Not if another kernel was chosen while this one started.
-    if msg.language and msg.kernel_name == M.get_kernel_name(state) then
-      local lang = msg.language:lower()  -- treesitter needs lowercase
-      local current_lang = state.metadata
-        and state.metadata.language_info
-        and state.metadata.language_info.name
-      if current_lang ~= lang then
-        vim.schedule(function()
-          set_language(state, lang)
-          vim.notify('Language updated from kernel: ' .. lang, vim.log.levels.INFO)
-        end)
-      end
+    local lang = M.get_language(state)
+    if vim.b[state.facade_buf].ipynb_language ~= lang then
+      text = text .. " (language: " .. lang .. ")"
+      vim.schedule(function()
+        -- The metadata of a file stays as it is. A new notebook has only the default language.
+        local update = state.disk_hash and show_language or set_language
+        update(state, lang)
+      end)
     end
 
     vim.schedule(function()
-      vim.notify("Kernel started: " .. msg.kernel_name, vim.log.levels.INFO)
+      vim.notify(text, vim.log.levels.INFO)
     end)
+    send_waiting_cells(state)
 
   elseif msg_type == "kernel_connected" then
     kernel.connected = true
@@ -342,6 +421,7 @@ local function handle_message(state, msg)
     vim.schedule(function()
       vim.notify("Connected to kernel", vim.log.levels.INFO)
     end)
+    send_waiting_cells(state)
 
   elseif msg_type == "status" then
     kernel.execution_state = msg.state or "idle"
@@ -412,15 +492,16 @@ local function handle_message(state, msg)
     if msg.action == "restart" then -- and not an earlier command that failed before the restart began
       kernel.restarting = nil
     end
-    local text = "Kernel error: " .. (msg.error or "Unknown error")
+    local err = msg.error or "Unknown error"
     if kernel.starting then
-      text = start_error(kernel.python_path, msg.error or "Unknown error")
+      start_failed(state, start_error(kernel.python_path, err))
       -- Stop the bridge, and with it a kernel that was launched but never
       -- answered. The next start may be given another Python.
       M.shutdown(state)
+      return
     end
     vim.schedule(function()
-      vim.notify(text, vim.log.levels.ERROR)
+      vim.notify("Kernel error: " .. err, vim.log.levels.ERROR)
     end)
 
   elseif msg_type == "is_alive" then
@@ -530,22 +611,25 @@ function M.start_bridge(state, python_path)
 
   local bridge_path = get_bridge_path()
   if vim.fn.filereadable(bridge_path) ~= 1 then
-    vim.notify("Kernel bridge script not found: " .. bridge_path, vim.log.levels.ERROR)
+    start_failed(state, "Kernel bridge script not found: " .. bridge_path)
     return false
   end
 
   local python, source = discover_python(state.source_path, python_path)
   if not python then
-    vim.notify("Python not found. Install Python or set kernel.python_path in config.", vim.log.levels.ERROR)
+    start_failed(state, "Python not found. Install Python or set kernel.python_path in config.")
     return false
   end
 
   if vim.fn.executable(python) ~= 1 then
-    vim.notify("Python is not executable: " .. python .. " (" .. source .. "). Check the path.", vim.log.levels.ERROR)
+    start_failed(state, "Python is not executable: " .. python .. " (" .. source .. "). Check the path.")
     return false
   end
 
-  vim.notify("Using Python: " .. python .. " (" .. source .. ")", vim.log.levels.INFO)
+  local automatic = state.kernel.automatic
+  if not automatic then
+    vim.notify("Using Python: " .. python .. " (" .. source .. ")", vim.log.levels.INFO)
+  end
 
   local cmd = { python, bridge_path }
 
@@ -571,6 +655,9 @@ function M.start_bridge(state, python_path)
       end
     end,
     on_stderr = function(_, data, _)
+      if automatic and state.kernel.starting then
+        return -- One message is enough if this start fails
+      end
       for _, line in ipairs(data) do
         if line and line ~= "" then
           vim.schedule(function()
@@ -590,12 +677,13 @@ function M.start_bridge(state, python_path)
       state.kernel.job_id = nil
       state.kernel.connected = false
       state.kernel.starting = false
+      if starting then
+        start_failed(state, "Kernel not started: " .. python .. " exited with code " .. code)
+      end
       reset_execution(state)
       vim.schedule(function()
         close_input_prompt(state)
-        if starting then
-          vim.notify("Kernel not started: " .. python .. " exited with code " .. code, vim.log.levels.ERROR)
-        elseif code ~= 0 then
+        if not starting and code ~= 0 then
           vim.notify("Kernel bridge exited with code " .. code, vim.log.levels.WARN)
         end
       end)
@@ -605,7 +693,7 @@ function M.start_bridge(state, python_path)
   })
 
   if job_id <= 0 then
-    vim.notify("Failed to start kernel bridge", vim.log.levels.ERROR)
+    start_failed(state, "Failed to start kernel bridge")
     return false
   end
 
@@ -623,6 +711,34 @@ function M.get_kernel_name(state)
     return state.metadata.kernelspec.name
   end
   return "python3"
+end
+
+---Get the language of the notebook's kernel, known since it was first started
+---@param state NotebookState
+---@return string|nil language as the kernelspec spells it (e.g., "R")
+local function kernel_language(state)
+  local kernel = state.kernel
+  -- Another kernel can have been chosen since
+  return kernel and kernel.kernel_name == M.get_kernel_name(state) and kernel.language or nil
+end
+
+---Get the language to show the notebook in. The kernel knows it better than the file.
+---@param state NotebookState
+---@return string language in lowercase, for treesitter and filetypes
+function M.get_language(state)
+  local info = state.metadata and state.metadata.language_info
+  return (kernel_language(state) or info and info.name or "python"):lower()
+end
+
+---Before saving, add the language of the kernel if the file names none
+---@param state NotebookState
+function M.fill_language(state)
+  local lang = kernel_language(state)
+  if lang then
+    local info = state.metadata.language_info or {}
+    info.name = info.name or lang
+    state.metadata.language_info = info
+  end
 end
 
 ---Guess the language of a kernel from its name
@@ -647,7 +763,7 @@ function M.set_kernel_name(state, kernel_name, spec)
   if not lang or lang == '' then
     local info = state.metadata and state.metadata.language_info
     -- A notebook that was never saved has only the default language, so there the name says more.
-    lang = not state.disk_hash and kernel_to_language(kernel_name) or info and info.name or 'python'
+    lang = not state.disk_hash and kernel_to_language(kernel_name) or info and info.name or kernel_language(state)
   end
 
   -- Update kernelspec metadata
@@ -668,17 +784,23 @@ function M.set_kernel_name(state, kernel_name, spec)
   require("ipynb.state").mark_if_unsaved(state)
 
   -- Update language (metadata, treesitter, LSP)
-  set_language(state, lang)
+  if lang then
+    set_language(state, lang)
+  end
 
   -- Refresh visuals to update cell borders with new language
   require('ipynb.visuals').render_all(state)
 
-  vim.notify('Kernel set to: ' .. kernel_name .. ' (language: ' .. lang .. ')', vim.log.levels.INFO)
+  vim.notify('Kernel set to: ' .. kernel_name .. ' (language: ' .. (lang or vim.b[state.facade_buf].ipynb_language) .. ')', vim.log.levels.INFO)
+
+  -- It waited for the kernel of a new notebook
+  state.choosing_kernel = nil
+  M.auto_connect(state)
 end
 
 ---Connect to a Jupyter kernel
 ---@param state NotebookState
----@param opts table|nil Options: connection_file, python_path
+---@param opts table|nil Options: connection_file, python_path, automatic
 ---@return boolean success
 function M.connect(state, opts)
   opts = opts or {}
@@ -693,6 +815,8 @@ function M.connect(state, opts)
     return true
   end
 
+  state.kernel = state.kernel or create_kernel_state()
+  state.kernel.automatic = opts.automatic
   if not M.start_bridge(state, opts.python_path) then
     return false
   end
@@ -722,6 +846,25 @@ function M.connect(state, opts)
   return true
 end
 
+---Start the kernel of a notebook that the user has gone to, if kernel.auto_connect is on.
+---Only once: after that the notebook has a kernel state, also if the start failed or the
+---kernel was shut down.
+---@param state NotebookState
+function M.auto_connect(state)
+  local buf = vim.api.nvim_get_current_buf()
+  if
+    not require("ipynb.config").get().kernel.auto_connect
+    or state.kernel
+    or state.choosing_kernel
+    -- Something only passed through the notebook, like :bufdo or a session
+    or (buf ~= state.facade_buf and not (state.edit_state and state.edit_state.buf == buf))
+    or #vim.api.nvim_list_uis() == 0 -- a script
+  then
+    return
+  end
+  M.connect(state, { automatic = true })
+end
+
 ---Disconnect from kernel
 ---@param state NotebookState
 function M.disconnect(state)
@@ -735,7 +878,8 @@ end
 ---@param cell_idx number
 ---@return boolean success
 function M.execute(state, cell_idx)
-  if not state.kernel or not state.kernel.connected then
+  M.auto_connect(state) -- if the cell is run right after opening the notebook
+  if not state.kernel or not (state.kernel.connected or state.kernel.starting) then
     vim.notify("No kernel connected. Use :NotebookKernelStart", vim.log.levels.WARN)
     return false
   end
@@ -760,28 +904,17 @@ function M.execute(state, cell_idx)
     end
   end
 
-  require("ipynb.output").clear_outputs(state, cell_idx)
-
-  -- Even a run that prints nothing changes the execution count.
-  cell.outputs_unsaved = true
-  require("ipynb.state").mark_if_unsaved(state)
-
-  -- The kernel sends the new count when it starts the cell, and none if it skips it.
-  cell.execution_count = nil
-  cell.execution_duration_ms = nil
-  cell.execution_state = "queued"
-  state.kernel.pending_cells[cell.id] = {
-    cell_id = cell.id,
-  }
-
-  require("ipynb.visuals").render_all(state)
   require("ipynb.input").expect_prompt(state)
 
-  return send_command(state, {
-    action = "execute",
-    code = cell.source,
-    cell_id = cell.id,
-  })
+  if state.kernel.starting then
+    -- Its outputs stay until it really runs, because the start can fail.
+    table.insert(state.kernel.waiting_cells, { cell_id = cell.id, source = cell.source })
+    state.kernel.pending_cells[cell.id] = { cell_id = cell.id }
+    cell.execution_state = "queued"
+    require("ipynb.visuals").render_all(state)
+    return true
+  end
+  return send_cell(state, cell_idx, cell.source)
 end
 
 ---Execute all cells from current to end
@@ -810,7 +943,9 @@ end
 ---@param state NotebookState
 function M.interrupt(state)
   close_input_prompt(state)
-  if state.kernel and state.kernel.job_id then
+  if state.kernel and state.kernel.starting then
+    reset_execution(state) -- nothing runs yet, but cells may be waiting
+  elseif state.kernel and state.kernel.job_id then
     send_command(state, { action = "interrupt" })
   end
 end
@@ -820,7 +955,8 @@ end
 ---@param clear_outputs boolean|nil Clear all outputs on restart
 function M.restart(state, clear_outputs)
   -- A kernel that is shut down while it waits for input() prints a long traceback.
-  if state._input_state then
+  -- During a start, cells may be waiting. Like queued cells, they do not survive a restart.
+  if state._input_state or (state.kernel and state.kernel.starting) then
     M.interrupt(state)
   end
   if state.kernel and state.kernel.job_id then

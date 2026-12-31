@@ -285,7 +285,19 @@ HighlightConfig                                                *HighlightConfig*
 KernelConfig                                                      *KernelConfig*
 
     Fields: ~
-        {auto_connect}  (boolean)     Auto-connect to kernel on open
+        {auto_connect}  (boolean)     Start the kernel when you first go to a
+                                      notebook, but not in headless Neovim.
+                                      After `:NotebookKernelShutdown` it stays
+                                      off until you start it or open the
+                                      notebook again.
+                                      This is off by default, because opening
+                                      a notebook from a downloaded project can
+                                      then run code that came with it. The
+                                      plugin uses a virtual environment that it
+                                      finds in the notebook's folder or above.
+                                      Even with {python_path} set, Python also
+                                      loads files from Neovim's working
+                                      directory.
                                       Default: false
         {show_status}   (boolean)     Show kernel status in statusline
                                       Default: true
@@ -500,7 +512,8 @@ Execution: ~
 
 Kernel: ~
 
-    `:NotebookKernelStart` [path]  Start kernel
+    `:NotebookKernelStart` [path]  Start kernel. Cells that you execute while it
+                                   is starting run when it is ready
                                    Optional: path to Python interpreter
     `:NotebookKernelConnect` {file}
                                    Connect to existing kernel via connection file
