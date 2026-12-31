@@ -1131,15 +1131,27 @@ function M.note_file_time(buf, stat)
   end)
 end
 
+---Check if Neovim runs a command with `:silent`. Only its own variable says so.
+---@return boolean
+local function is_silent()
+  local ok, silent = pcall(function()
+    local ffi = require('ffi')
+    ffi.cdef('int msg_silent;')
+    return ffi.C.msg_silent ~= 0
+  end)
+  return ok and silent
+end
+
 ---Save a notebook when its text has not changed for half a second
 ---@param buf number
 local function save_after_typing(buf)
+  local silent = is_silent()
   vim.schedule(function() -- when Neovim is done with this write, which also changes the tick
     local tick = vim.api.nvim_buf_is_loaded(buf) and vim.api.nvim_buf_get_changedtick(buf)
     vim.defer_fn(function()
       local state = state_mod.get(buf)
       if state and vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified and vim.api.nvim_buf_get_changedtick(buf) == tick then
-        M.run_write(state.edit_state and state.edit_state.buf or buf, { cmd = 'write' })
+        M.run_write(state.edit_state and state.edit_state.buf or buf, { cmd = 'write', mods = { silent = silent } })
       end
     end, 500)
   end)
@@ -1228,7 +1240,7 @@ function M.save_notebook(buf, path)
   if err then
     vim.b[buf].ipynb_not_saved = err
     show_error(err)
-  elseif not later then
+  elseif not later and not is_silent() then -- a plugin for notifications would show it all the same
     vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
   end
 end
