@@ -161,7 +161,7 @@ local function close_state_prompt(state)
   end
 
   if prompt_state.win and vim.api.nvim_win_is_valid(prompt_state.win) then
-    pcall(vim.api.nvim_win_close, prompt_state.win, true)
+    pcall(require("ipynb.util").close_float, prompt_state.win, prompt_state.parent_win)
   end
   if prompt_state.buf and vim.api.nvim_buf_is_valid(prompt_state.buf) then
     pcall(vim.api.nvim_buf_delete, prompt_state.buf, { force = true })

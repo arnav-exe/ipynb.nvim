@@ -1543,7 +1543,7 @@ function M.discard(state)
     vim.bo[edit.buf].modifiable = false
   end
   if vim.api.nvim_win_is_valid(edit.win) then
-    vim.api.nvim_win_close(edit.win, true)
+    require('ipynb.util').close_float(edit.win, edit.parent_win)
   end
 end
 
@@ -1586,7 +1586,7 @@ function M.close(state)
     vim.b[state.facade_buf].snacks_scroll = edit.snacks_scroll
   end
   if vim.api.nvim_win_is_valid(edit.win) then
-    vim.api.nvim_win_close(edit.win, true)
+    require('ipynb.util').close_float(edit.win, edit.parent_win)
   end
   if not facade_valid then return end
 

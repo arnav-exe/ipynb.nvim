@@ -1185,6 +1185,7 @@ function M.open_output_float(state, cell_idx)
   local col = math.floor((vim.o.columns - width) / 2)
 
   -- Open float window, and put the text into it afterwards
+  local parent = vim.api.nvim_get_current_win()
   local empty = vim.api.nvim_create_buf(false, true)
   vim.bo[empty].bufhidden = 'wipe'
   local win = vim.api.nvim_open_win(empty, true, {
@@ -1215,7 +1216,7 @@ function M.open_output_float(state, cell_idx)
   -- Keymaps for the output float
   local close = function()
     if vim.api.nvim_win_is_valid(win) then
-      vim.api.nvim_win_close(win, true)
+      require('ipynb.util').close_float(win, parent)
     end
   end
 

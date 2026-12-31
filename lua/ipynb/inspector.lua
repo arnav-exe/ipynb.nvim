@@ -412,6 +412,7 @@ function M.show_inspect_float(name, sections, lang)
 	local current_idx = 1
 	local buf = nil
 	local win = nil
+	local parent = vim.api.nvim_get_current_win()
 	local fixed_width = nil
 
 	-- Forward declarations
@@ -550,7 +551,7 @@ function M.show_inspect_float(name, sections, lang)
 
 	close = function()
 		if win and vim.api.nvim_win_is_valid(win) then
-			vim.api.nvim_win_close(win, true)
+			require("ipynb.util").close_float(win, parent)
 		end
 	end
 
@@ -602,6 +603,7 @@ function M.show_variables_float(lines, cell_idx, var_data, lang)
 	local row = math.floor((vim.o.lines - height) / 2)
 	local col = math.floor((vim.o.columns - width) / 2)
 
+	local parent = vim.api.nvim_get_current_win()
 	local win = vim.api.nvim_open_win(buf, true, {
 		relative = "editor",
 		row = row,
@@ -623,7 +625,7 @@ function M.show_variables_float(lines, cell_idx, var_data, lang)
 	local opts = { buffer = buf, silent = true, nowait = true }
 	local close = function()
 		if vim.api.nvim_win_is_valid(win) then
-			vim.api.nvim_win_close(win, true)
+			require("ipynb.util").close_float(win, parent)
 		end
 	end
 
