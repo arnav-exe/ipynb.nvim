@@ -980,6 +980,21 @@ h.run_test('cleared_output_leaves_the_screen_when_it_ran_past_the_window', funct
   end
 end)
 
+h.run_test('output_of_a_cell_that_redo_converts_leaves_the_screen', function()
+  local rows = {}
+  for i = 1, vim.o.lines do
+    rows[i] = 'row ' .. i
+    local state = open_with_outputs({ 'A', table.concat(rows, '\n'), 'C' })
+    h.feedkeys(']]\\km')
+    h.undo()
+    h.assert_true(visible_rows() > 0, 'The output should be on screen')
+    h.redo()
+    h.assert_eq(state.cells[2].type, 'markdown')
+    h.assert_eq(visible_rows(), 0, 'Rows left on screen of ' .. i)
+    h.close_all_notebooks()
+  end
+end)
+
 ---Get numbered lines
 local function numbered(text, first, last)
   local lines = {}

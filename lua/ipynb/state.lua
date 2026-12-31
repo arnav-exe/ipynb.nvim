@@ -260,10 +260,20 @@ function M.remove(buf)
       folding_mod.clear_cache(buf)
     end
 
+    -- Their callbacks hold the state too
+    for _, name in ipairs({ 'NotebookFacade', 'NotebookActive', 'NotebookVarHover_' }) do
+      pcall(vim.api.nvim_del_augroup_by_name, name .. buf)
+    end
     require('ipynb.visuals').cleanup_throttle(buf)
     require('ipynb.lsp.util').detach_clients(buf)
     require('ipynb.lsp.shadow').remove(state)
     M.notebooks[buf] = nil
+
+    -- The buffers of its cells stay, and their keys and autocommands hold the state. That must not keep the outputs in
+    -- memory. Later, because a cell that is still open closes only then.
+    vim.schedule(function()
+      state.cells, state.undo = {}, { seq = 0, cells = {}, steps = {} }
+    end)
   end
 end
 

@@ -152,7 +152,9 @@ end
 
 ---Update the folds after the notebook's text changed, and fold the same cells as before. Cells that are new are open.
 ---@param state NotebookState
-function M.restore(state)
+---@param all boolean|nil Whether cells were added, removed or moved. Neovim updates the folds only around the lines that
+---changed, and can then cut off the fold of the next cell.
+function M.restore(state, all)
   if vim.fn.mode():match('^[iR]') then
     -- Neovim does not update folds in Insert mode, so do it afterwards
     if not state.folds_outdated then
@@ -173,7 +175,7 @@ function M.restore(state)
   state.folds_outdated = nil
   for _, win in ipairs(vim.fn.win_findbuf(state.facade_buf)) do
     if vim.wo[win].foldmethod == 'expr' then
-      if outdated then
+      if outdated or all then
         vim.wo[win][0].foldmethod = 'expr' -- makes Neovim compute all folds again
       end
       local folded = state.folded[win] or {}

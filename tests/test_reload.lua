@@ -93,6 +93,37 @@ for _, reload in ipairs({ { name = 'edit_bang', cmd = 'edit!' }, { name = 'autor
   end)
 end
 
+for name, load in pairs({
+  reload = function() vim.cmd('edit!') end,
+  reopen = function(path)
+    vim.cmd('bdelete | edit ' .. vim.fn.fnameescape(path))
+    vim.cmd('normal! ' .. vim.keycode('<C-o>')) -- to where the cursor is after opening
+  end,
+}) do
+  h.run_test(name .. '_keeps_marks_and_jumps', function()
+    local cells = {}
+    for i = 1, 9 do cells[i] = code_cell('c' .. i, 'x = ' .. i) end
+    local _, path = open(cells)
+    vim.cmd('clearjumps')
+    h.feedkeys('gg]]]]majGmA')
+    h.feedkeys('10G20G30G')
+    load(path)
+    vim.cmd('keepjumps normal! `A')
+    h.assert_eq(vim.fn.line('.'), vim.api.nvim_buf_line_count(0), 'Mark A')
+    if name == 'reload' then -- :bdelete forgets the other marks
+      vim.cmd('keepjumps normal! `a')
+      h.assert_eq(vim.fn.line('.'), 10, 'Mark a')
+    end
+    vim.cmd('keepjumps normal! 5G')
+    local lines = {}
+    for _ = 1, 3 do
+      vim.cmd('normal! ' .. vim.keycode('<C-o>'))
+      table.insert(lines, vim.fn.line('.'))
+    end
+    h.assert_eq(vim.inspect(lines), vim.inspect({ 30, 20, 10 }), 'Jumps')
+  end)
+end
+
 -- Start a headless-nvim stand-in for the kernel bridge on the notebook, going
 -- through the production job options; only the command is substituted. The
 -- echo bridge answers each execute after delay_ms.

@@ -248,9 +248,17 @@ local function update_execution(state, msg)
   redraw_execution(state)
 end
 
+---Get Neovim's name for a language. Its names have only letters, digits and `_.-`.
+---@param lang string e.g., "R", "C#" or "C++17"
+---@return string filetype
+local function to_filetype(lang)
+  lang = lang:lower():gsub("^c%+%+.*", "cpp"):gsub("^c#$", "cs"):gsub("^f#$", "fsharp")
+  return (lang:gsub("[^%w_.-]", "_"))
+end
+
 ---Highlight the notebook as this language, and choose the LSP servers for it
 ---@param state NotebookState
----@param lang string Language name in lowercase
+---@param lang string Language name as from get_language()
 local function show_language(state, lang)
   -- Update treesitter injection
   local buf = state.facade_buf
@@ -301,7 +309,7 @@ local function set_language(state, lang)
     state.metadata.kernelspec.language = lang
   end
 
-  show_language(state, lang:lower())
+  show_language(state, to_filetype(lang))
 end
 
 ---Describe a failed start: which Python was tried, and what to install if that is the problem
@@ -946,7 +954,7 @@ end
 ---@return string language in lowercase, for treesitter and filetypes
 function M.get_language(state)
   local info = state.metadata and state.metadata.language_info
-  return (kernel_language(state) or info and info.name or "python"):lower()
+  return to_filetype(kernel_language(state) or info and info.name or "python")
 end
 
 ---Before saving, add the language of the kernel if the file names none

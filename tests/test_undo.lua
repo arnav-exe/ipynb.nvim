@@ -571,6 +571,57 @@ h.run_test("typed_cell_marker_stays_in_its_cell", function()
 	h.assert_eq(snapshot(), original)
 end)
 
+for name, keys in pairs({ cut = "dd", add = "\\kb<Esc>", move = "<M-j>", convert = "\\km" }) do
+	h.run_test("changing_and_undoing_a_cell_leaves_other_windows_and_marks_alone " .. name, function()
+		local cells = {}
+		for i = 1, 40 do
+			cells[i] = code("c" .. i, ("a = %d\nb = %d\nc = %d"):format(i, i, i))
+		end
+		open_cells(cells)
+		vim.o.lines = 24
+		-- One window above and one below the cell that changes
+		local others = {}
+		for _, idx in ipairs({ 5, 35 }) do
+			vim.cmd("split")
+			goto_cell(idx)
+			vim.cmd("normal! zt")
+			table.insert(others, vim.api.nvim_get_current_win())
+			vim.cmd("normal! m" .. (idx == 5 and "a" or "b"))
+			vim.cmd("wincmd p")
+		end
+		vim.cmd("clearjumps")
+		goto_cell(30)
+		vim.cmd("normal! " .. h.get_all_cell_ranges()[20].content_start + 2 .. "G")
+
+		local function look()
+			local seen = { vim.fn.getline("'a"), vim.fn.getline("'b"), vim.fn.getline(vim.fn.getjumplist()[1][1].lnum) }
+			for _, win in ipairs(others) do
+				local info = vim.fn.getwininfo(win)[1]
+				vim.list_extend(seen, vim.api.nvim_buf_get_lines(info.bufnr, info.topline - 1, info.topline, false))
+				local line = vim.api.nvim_win_get_cursor(win)[1]
+				vim.list_extend(seen, vim.api.nvim_buf_get_lines(info.bufnr, line - 1, line, false))
+			end
+			return vim.inspect(seen)
+		end
+		local before, cursor = look(), vim.api.nvim_win_get_cursor(0)
+		for _, line in ipairs({ "a = 5", "a = 35", "a = 30" }) do
+			h.assert_true(before:find(line, 1, true) ~= nil, before)
+		end
+		h.feedkeys(keys)
+		if h.get_state().edit_state then
+			h.exit_cell()
+		end
+		vim.wait(50)
+		h.assert_eq(look(), before, "After the change")
+		h.undo()
+		h.assert_eq(look(), before, "After undo")
+		h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], cursor[1], "The cursor should be back")
+		h.redo()
+		h.assert_eq(look(), before, "After redo")
+		vim.cmd("only")
+	end)
+end
+
 ---Several undo steps at once
 local function go_back(count)
 	h.feedkeys((":earlier %d<CR>"):format(count))

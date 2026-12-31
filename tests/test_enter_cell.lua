@@ -186,6 +186,49 @@ for _, speed in ipairs({ 'burst', 'slow' }) do
   end
 end
 
+run_test('count_before_a_key_that_opens_a_cell', function()
+  local text = 'one\n  two'
+  start({ 'a', text, 'c' })
+  for _, key in ipairs({ 'i', 'I', 'a', 'A', 'o', 'O' }) do
+    for _, count in ipairs({ '1', '3', '12' }) do
+      press('gg]]j')
+      press(count .. key .. 'x<Esc>')
+      assert_same(cells(), { 'a', (in_vim('python', text, 2, 0, count .. key .. 'x')), 'c' }, count .. key)
+      press('<Esc>u')
+      assert_same(cells(), { 'a', text, 'c' }, 'undo after ' .. count .. key)
+    end
+  end
+  -- A count for another command must not be used again
+  press('gg3jgg]]ix<Esc>')
+  h.assert_eq(cells()[2], 'xone\n  two')
+  no_error()
+end)
+
+-- Keys that run a cell and close it while text is being typed (issue #130)
+
+for keys, expected in pairs({
+  ['<S-CR>'] = { 'a\nif a:\n', '    \nb' },
+  ['<M-CR>'] = { 'a\nif a:\n', '', '    \nb' },
+}) do
+  run_test('key_that_closes_a_cell_removes_automatic_indentation ' .. keys, function()
+    start({ 'a', '    \nb' })
+    press('ggjoif a:<CR>')
+    h.assert_eq(lua('return vim.api.nvim_get_current_line()'), '    ')
+    press(keys)
+    assert_same(cells(), expected)
+    h.assert_eq(where().mode, 'n')
+    no_error()
+
+    -- What is typed next goes where it belongs
+    press('<Esc>gg<CR>')
+    press('A # x' .. keys .. 'Ay<Esc>')
+    local text = cells()
+    h.assert_eq(text[1], 'a # x\nif a:\n')
+    h.assert_eq(text[2]:gsub('%s', '') .. text[#text]:gsub('%s', ''), keys == '<S-CR>' and 'ybyb' or 'yb')
+    no_error()
+  end)
+end
+
 -- Keys that follow at once (issue #66)
 
 for keys, expected in pairs({

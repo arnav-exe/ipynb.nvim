@@ -311,6 +311,7 @@ function M.setup_facade_keymaps(state)
 
   -- Catch any insert mode attempts (facade.lua ends insert mode, modifiable=false handles the rest)
   vim.api.nvim_create_autocmd('InsertEnter', {
+    group = 'NotebookFacade' .. buf,
     buffer = buf,
     callback = function()
       vim.notify('Press i, a, o, or <CR> to edit cell', vim.log.levels.INFO)
