@@ -700,6 +700,124 @@ h.run_test('format_keeps_folded_cells_folded', function()
   assert_folded('After formatting a range below a folded cell', 2)
 end)
 
+-- Issue #200. The formatter splits lines at `; `, so the text below moves down, and undo moves it up again.
+local LONG = 'a=1; b=2; c=3\n\nd=4\ne=5; f=6\ng=7\nh=8'
+
+h.run_test('format_keeps_the_cursor_on_its_text', function()
+  for _, case in ipairs({
+    { 'NotebookFormatCell', 'notebook' }, { 'NotebookFormatCell', 'cell' }, { 'lua vim.lsp.buf.format()', 'cell' },
+    { 'NotebookFormatAll', 'notebook' }, { 'NotebookFormatAll', 'other window' },
+  }) do
+    local command, mode = unpack(case)
+    h.close_all_notebooks()
+    local state = open_with_formatter({ 'x=1; y=2', LONG, 'z=1' })
+    local win = vim.api.nvim_get_current_win()
+    if mode == 'other window' then vim.cmd('split') end
+    for row, line in ipairs(vim.split(LONG, '\n')) do
+      local what = ('%s, %s, line %d'):format(command, mode, row)
+      vim.api.nvim_win_set_cursor(win, { require('ipynb.cells').get_content_range(state, 2) + row, 0 })
+      if mode == 'cell' then h.feedkeys('<CR>') end
+      local function assert_text(expected, action)
+        local cursor = vim.api.nvim_win_call(mode == 'cell' and state.edit_state.win or win, vim.api.nvim_get_current_line)
+        h.assert_eq(state.cells[2].source, expected, what)
+        -- After undoing several cells, it is where Neovim puts it: in the first one
+        if action == 'undo' and command == 'NotebookFormatAll' then return end
+        -- The first part of a line that is split stays where it was
+        h.assert_eq((cursor:gsub(' ', ''):gsub(';.*', '')), (line:gsub(';.*', '')), 'Cursor after ' .. action .. ', ' .. what)
+      end
+      run(command)
+      assert_text('a = 1\nb = 2\nc = 3\n\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8', 'formatting')
+      h.undo()
+      assert_text(LONG, 'undo')
+      h.exit_cell()
+    end
+    vim.cmd('silent only')
+  end
+end)
+
+h.run_test('formatting_a_range_keeps_the_cursor_on_its_text', function()
+  for _, mode in ipairs({ 'notebook', 'cell' }) do
+    h.close_all_notebooks()
+    local state = open_with_formatter({ 'x=1; y=2', LONG, 'z=1' })
+    local first = require('ipynb.cells').get_content_range(state, 2)
+    vim.api.nvim_win_set_cursor(0, { first + 6, 0 }) -- h=8
+    if mode == 'cell' then h.feedkeys('<CR>') end
+    -- As from formatexpr(): the first line
+    local params = vim.lsp.util.make_formatting_params()
+    local line = mode == 'cell' and 0 or first
+    params.range = { start = { line = line, character = 0 }, ['end'] = { line = line + 1, character = 0 } }
+    vim.lsp.get_clients({ bufnr = 0 })[1]:request('textDocument/rangeFormatting', params, function() end, 0)
+    vim.wait(2000, function() return state.cells[2].source ~= LONG end)
+    h.assert_eq(state.cells[2].source, (LONG:gsub('^[^\n]*', 'a = 1\nb = 2\nc = 3\n')), mode)
+    h.assert_eq(vim.api.nvim_get_current_line(), 'h=8', 'After formatting, ' .. mode)
+    h.undo()
+    assert_cell(state, 2, LONG)
+    h.assert_eq(vim.api.nvim_get_current_line(), 'h=8', 'After undo, ' .. mode)
+    h.exit_cell()
+  end
+end)
+
+h.run_test('format_does_not_scroll_a_tall_cell', function()
+  local lines = { 'a=1; b=2; c=3' }
+  for i = 2, 60 do lines[i] = 'line_' .. i .. ' = 1' end
+  for _, mode in ipairs({ 'notebook', 'cell' }) do
+    h.close_all_notebooks()
+    local state = open_with_formatter({ table.concat(lines, '\n') })
+    if mode == 'cell' then h.feedkeys('2G<CR>') end
+    h.feedkeys('40Gzt5j')
+    local text, row = vim.api.nvim_get_current_line(), vim.fn.winline()
+    run('NotebookFormatCell')
+    h.assert_eq(#vim.split(state.cells[1].source, '\n'), 62, mode)
+    h.assert_eq(vim.api.nvim_get_current_line(), text, 'Line of the cursor, ' .. mode)
+    h.assert_eq(vim.fn.winline(), row, 'Its place in the window, ' .. mode)
+    h.exit_cell()
+  end
+end)
+
+-- Neovim updates the folds only around the lines that change, and can cut off those of a long cell below
+h.run_test('format_keeps_every_fold_whole', function()
+  local counts = { 1, 4, 7, 8, 12, 20 } -- lines of the cells below those that change
+  for _, source in ipairs({ 'a=1; b=2; c=3', 'a=1; b=2\nc=3', LONG, 'k=1\nk=1\nk=1\nk=1\nk=1\nk=1\nk=1\nk=1' }) do
+    h.close_all_notebooks()
+    local sources = {}
+    for _, count in ipairs(counts) do
+      vim.list_extend(sources, { source, table.concat(vim.fn['repeat']({ 'k = 1' }, count), '\n') })
+    end
+    local state = open_with_formatter(sources)
+    local cells = require('ipynb.cells')
+    vim.cmd('NotebookFoldAll')
+    local function assert_folds(what)
+      for row = 1, vim.api.nvim_buf_line_count(0) do
+        local i = cells.get_cell_at_line(state, row - 1)
+        local first, last = 0, 0
+        if i then first, last = cells.get_content_range(state, i) end
+        local inside = last > first and row - 1 >= first and row - 1 <= last
+        what = ('%s, line %d of cells like %s'):format(what:gsub(', line.*', ''), row, source)
+        h.assert_eq(vim.fn.foldlevel(row), inside and 1 or 0, 'Fold level after ' .. what)
+        h.assert_eq(vim.fn.foldclosedend(row), inside and i % 2 == 0 and last + 1 or -1, 'End of the fold after ' .. what)
+      end
+    end
+    for i = 1, #sources, 2 do
+      vim.api.nvim_win_set_cursor(0, { cells.get_content_range(state, i) + 1, 0 })
+      pcall(vim.cmd, 'normal! zo') -- an error if the cell has one line
+    end
+    assert_folds('folding')
+    for i = 1, #sources, 2 do
+      vim.api.nvim_win_set_cursor(0, { cells.get_content_range(state, i) + 1, 0 })
+      run('NotebookFormatCell')
+      assert_folds('formatting cell ' .. i)
+      h.undo()
+      assert_folds('undo in cell ' .. i)
+    end
+    run('NotebookFormatAll')
+    assert_folds('formatting all cells')
+    h.undo()
+    assert_folds('undo of all cells')
+    h.redo()
+    assert_folds('redo of all cells')
+  end
+end)
+
 h.run_test('format_uses_the_position_encoding_of_the_server', function()
   for _, encoding in ipairs({ 'utf-8', 'utf-16', 'utf-32' }) do
     local state = open({ 'a = 1', '"é🎉"  ..x' })

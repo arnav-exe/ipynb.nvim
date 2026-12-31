@@ -767,6 +767,7 @@ function M.open(state, mode)
     end_line = content_end,
     last_changedtick = vim.api.nvim_buf_get_changedtick(buf),  -- Track for spurious TextChangedI detection
     snacks_scroll = vim.b[state.facade_buf].snacks_scroll,
+    format_cursors = {},
   }
   -- snacks.nvim would animate both windows, and each would then follow the other one
   vim.b[state.facade_buf].snacks_scroll = false
@@ -1414,6 +1415,9 @@ local function global_undo_redo(state, cmd)
     return
   end
   M.refresh_after_undo(state)
+
+  local cursor = cmd == 'undo' and state.edit_state and state.edit_state.format_cursors[seq_before]
+  if cursor then vim.api.nvim_win_set_cursor(state.edit_state.win, cursor) end
 end
 
 ---Bring everything else in line with the text that undo or redo left in the facade buffer
