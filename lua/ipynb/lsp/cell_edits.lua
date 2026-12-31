@@ -32,6 +32,7 @@ function M.apply(state, updates)
   end)
   vim.bo[buf].modifiable = modifiable
   if not ok then error(err) end
+  require('ipynb.edit').end_undo_step(state)
   cells.place_markers(state)
   folding.restore(state)
   require('ipynb.edit').refresh_after_cell_edits(state, updates)

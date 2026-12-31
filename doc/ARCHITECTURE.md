@@ -435,6 +435,7 @@ end
 - Each insert session (enter insert → leave insert) creates ONE undo entry
 - `undojoin` merges all TextChangedI syncs within a session
 - Normal mode changes (dd, p, etc.) each create their own undo entry
+- Neovim ends the undo step of the current buffer only. In Cell mode that is not the facade, so everything that changes the facade there calls `end_undo_step`
 
 **Closing the editor:**
 
