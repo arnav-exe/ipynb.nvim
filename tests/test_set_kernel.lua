@@ -25,6 +25,7 @@ for name, spec in pairs({
   rapids = { display_name = 'RAPIDS', language = 'python' },
   stats = { display_name = 'R stats', language = 'R' },
   nolang = { display_name = 'No language' },
+  dotnet = { display_name = '.NET (C#)', language = 'C#' },
 }) do
   spec.argv = { 'false' }
   local dir = jupyter_path .. '/kernels/' .. name
@@ -76,6 +77,27 @@ h.run_test('set_kernel_uses_the_language_and_title_of_the_kernelspec', function(
     set('NotebookSetKernel ' .. k[1])
     check(unpack(k))
   end
+end)
+
+-- Neovim does not accept these names as a filetype
+h.run_test('languages_with_other_names_in_neovim', function()
+  for name, filetype in pairs({ ['C#'] = 'cs', ['F#'] = 'fsharp', ['C++'] = 'cpp', ['C++17'] = 'cpp', ['Wolfram Language'] = 'wolfram_language' }) do
+    local path = vim.fn.tempname() .. '.ipynb'
+    local notebook = vim.json.decode(table.concat(vim.fn.readfile(h.fixture_path('simple.ipynb')), '\n'))
+    notebook.metadata.language_info = { name = name }
+    vim.fn.writefile({ vim.json.encode(notebook) }, path)
+    local state = h.open_notebook_path(path)
+    h.assert_eq(vim.bo[state.shadow_buf].filetype, filetype)
+    h.enter_cell(1)
+    h.assert_eq(vim.bo.filetype, filetype)
+    h.exit_cell()
+    vim.cmd('write')
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(path), '\n')).metadata
+    h.assert_eq(saved.language_info.name, name, 'The file should keep the name')
+  end
+  local state = open()
+  set('NotebookSetKernel dotnet')
+  h.assert_eq(vim.bo[state.shadow_buf].filetype, 'cs')
 end)
 
 -- Language servers do not get the magics of a Python notebook. In R, `%` is an operator.
