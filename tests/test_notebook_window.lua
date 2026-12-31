@@ -302,6 +302,20 @@ for name, keys in pairs({
   end)
 end
 
+run_test('output_window_does_not_use_the_folds_of_the_user', function()
+  lua([[
+    vim.g.calls = 0
+    function _G.FoldLevel()
+      if vim.bo.filetype == 'notebook_output' then vim.g.calls = vim.g.calls + 1 end
+      return 0
+    end
+    vim.cmd('set foldmethod=expr foldexpr=v:lua.FoldLevel()')
+  ]])
+  press(':e one.ipynb<CR>', ']]:NotebookOutput<CR>')
+  h.assert_eq(lua('return vim.bo.filetype .. " " .. vim.wo.foldmethod .. " " .. vim.go.foldmethod'), 'notebook_output manual expr')
+  h.assert_eq(lua('return vim.g.calls'), 0, 'With a long output this would be slow')
+end)
+
 run_test('foldmethod_can_be_set_in_other_files', function()
   press(':e one.ipynb<CR>', ':split other.txt<CR>', ':set foldmethod=expr<CR>')
   h.assert_eq(lua('return vim.wo.foldmethod .. " " .. vim.go.foldmethod'), 'expr expr')
