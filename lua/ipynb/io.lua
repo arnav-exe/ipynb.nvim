@@ -3,6 +3,7 @@
 local M = {}
 
 local state_mod = require('ipynb.state')
+local noting_time = false -- see M.note_file_time()
 
 ---Force an empty table to encode as a JSON object ({}) rather than an array ([])
 ---@param t table|nil
@@ -973,15 +974,24 @@ local function show_error(message)
 end
 M.show_error = show_error
 
----Run a write command in a buffer. If it fails, show only the reason, without stack traces and the names of
+---Run a write command in a buffer. If it fails, get only the reason, without stack traces and the names of
 ---nested commands.
 ---@param buf number
 ---@param cmd table see nvim_cmd()
-function M.run_write(buf, cmd)
+---@return string|nil err
+function M.try_write(buf, cmd)
   local ok, err
   vim.api.nvim_buf_call(buf, function() ok, err = pcall(vim.cmd, cmd) end)
-  if not ok then
-    show_error((err:gsub('\nstack traceback.*', ''):gsub('^.*Vim%b():', ''):gsub('^Vim:', '')))
+  return not ok and err:gsub('\nstack traceback.*', ''):gsub('^.*Vim%b():', ''):gsub('^Vim:', '') or nil
+end
+
+---Run a write command in a buffer, and show why if it fails
+---@param buf number
+---@param cmd table see nvim_cmd()
+function M.run_write(buf, cmd)
+  local err = M.try_write(buf, cmd)
+  if err then
+    show_error(err)
   end
 end
 
@@ -1035,11 +1045,13 @@ function M.open_notebook(buf, path)
   -- BufReadCmd re-fires on an open notebook when it is reloaded from disk
   -- (:edit!, or autoread after an external change).
   local existing = state_mod.notebooks[buf]
+  local stat = vim.uv.fs_stat(path)
   local ok, disk_hash, cells, metadata, cell_ids, generated_ids = pcall(load_file, path, existing)
   if not ok then
     local reason = vim.fn.fnamemodify(path, ':t') .. (' was not %s: %s'):format(existing and 'reloaded' or 'opened', disk_hash)
     if not existing then
       vim.b[buf].ipynb_load_error = reason
+      M.protect(buf)
       local backup = find_backup(path)
       show_error(backup and reason .. '. An older version is in ' .. backup or reason)
       return
@@ -1059,6 +1071,7 @@ function M.open_notebook(buf, path)
     existing.disk_hash = disk_hash
     existing.reload_failed = nil
     reload_notebook(existing, cells, metadata, cell_ids, generated_ids)
+    M.note_file_time(buf, stat)
     return
   end
 
@@ -1099,37 +1112,78 @@ function M.open_notebook(buf, path)
   commands.setup_buffer(state)
 end
 
+---Let Neovim note the time of the notebook's file, so that it does not take what is there now for a change by another
+---program. `:write` does that, and M.save_notebook() leaves the file alone meanwhile. Later, because no autocommand runs
+---inside this one.
+---@param buf number
+---@param stat table|nil Only if the file is still like this
+function M.note_file_time(buf, stat)
+  vim.schedule(function()
+    if not vim.api.nvim_buf_is_loaded(buf) then return end
+    local name = vim.api.nvim_buf_get_name(buf)
+    local now = vim.uv.fs_stat(name) -- Without a file, Neovim would no longer look if there is one again
+    -- M.save_notebook() is only called for these names (see init.lua)
+    if now and name:match('%.ipynb$') and (not stat or vim.deep_equal(now.mtime, stat.mtime)) then
+      noting_time = true
+      pcall(vim.api.nvim_buf_call, buf, function() vim.cmd('silent! lockmarks write') end)
+      noting_time = false
+    end
+  end)
+end
+
+---Save a notebook when its text has not changed for half a second
+---@param buf number
+local function save_after_typing(buf)
+  vim.schedule(function() -- when Neovim is done with this write, which also changes the tick
+    local tick = vim.api.nvim_buf_is_loaded(buf) and vim.api.nvim_buf_get_changedtick(buf)
+    vim.defer_fn(function()
+      local state = state_mod.get(buf)
+      if state and vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified and vim.api.nvim_buf_get_changedtick(buf) == tick then
+        M.run_write(state.edit_state and state.edit_state.buf or buf, { cmd = 'write' })
+      end
+    end, 500)
+  end)
+end
+
+---Check if a path is that of the notebook. Neovim passes the short name of the buffer for its own file. Any other name counts
+---as a copy, unless it leads to the same existing file (through a symlink).
+---@param buf number
+---@param path string
+---@return boolean
+local function is_own_file(buf, path)
+  local real = vim.uv.fs_realpath(path)
+  return path == vim.fn.bufname(buf) or (real ~= nil and real == vim.uv.fs_realpath(vim.api.nvim_buf_get_name(buf)))
+end
+
 ---Save a notebook file
 ---@param buf number Buffer number
----@param path string|nil Path to save to (defaults to the buffer's name)
-function M.save_notebook(buf, path)
+---@param path string Path to save to
+---@param bang boolean Overwrite the notebook's own file even if another program has changed it
+---@return string|nil err Why it was not saved
+---@return boolean|nil later It will be saved later
+local function save(buf, path, bang)
   local state = state_mod.get(buf)
   if not state then
     local reason = vim.b[buf].ipynb_load_error
-    show_error(reason and 'Not saved, because ' .. reason or 'No notebook state found for buffer')
-    return
+    return reason and 'Not saved, because ' .. reason or 'No notebook state found for buffer'
   end
 
   -- Without its cells, the buffer shows something else, like the raw file after `:noautocmd edit`
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   if #M.jupytext_to_cells(lines) == 0 and (#state.cells > 0 or table.concat(lines) ~= '') then
-    show_error('Not saved, because this buffer does not show the notebook. Load it with :e!')
-    return
+    return 'Not saved, because this buffer does not show the notebook. Load it with :e!'
   end
 
-  path = path or vim.fn.bufname(buf)
-
-  -- For the notebook's own file Neovim passes the short name of the buffer. Any other name counts as
-  -- a copy, unless it leads to the same existing file (through a symlink).
-  local real = vim.uv.fs_realpath(path)
-  local source_file = path == vim.fn.bufname(buf)
-    or (real ~= nil and real == vim.uv.fs_realpath(vim.api.nvim_buf_get_name(buf)))
-  if source_file and vim.v.cmdbang == 0 then
+  local source_file = is_own_file(buf, path)
+  if source_file and vim.fn.getfsize(path) > 2e5 and require('ipynb.edit').is_typing() then
+    save_after_typing(buf) -- it takes too long to do it for each key
+    return nil, true
+  end
+  if source_file and not bang then
     local current = vim.fn.filereadable(path) == 1
       and vim.fn.sha256(table.concat(vim.fn.readfile(path, 'b'), '\n')) or nil
     if current ~= state.disk_hash then
-      show_error('Notebook changed on disk. Reload it or use :write! to overwrite.')
-      return
+      return 'Notebook changed on disk. Reload it or use :write! to overwrite.'
     end
   end
 
@@ -1145,24 +1199,10 @@ function M.save_notebook(buf, path)
     if source_file then
       -- Otherwise :wq would close a notebook without changes, even if its file is gone
       vim.bo[buf].modified = true
-      -- Restoring the file changed its time, so Neovim would ask whether to load it. With this autocommand it only
-      -- notes the new time, also if another autocommand wants to reload every changed file. Later, because no
-      -- autocommand runs inside this one.
-      vim.schedule(function()
-        if vim.api.nvim_buf_is_loaded(buf) then
-          local autocmd = vim.api.nvim_create_autocmd('FileChangedShell', {
-            buffer = buf,
-            callback = function() vim.v.fcs_choice = '' end,
-          })
-          vim.cmd.checktime(buf)
-          vim.api.nvim_del_autocmd(autocmd)
-        end
-      end)
+      M.note_file_time(buf) -- restoring the file changed it
     end
-    show_error('Not saved: ' .. hash)
-    return
+    return 'Not saved: ' .. hash
   end
-  vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
 
   -- After writing a copy (:w other.ipynb) the notebook itself is still unsaved
   if not source_file then return end
@@ -1175,6 +1215,200 @@ function M.save_notebook(buf, path)
   end
   state.metadata_unsaved = nil
   state.reload_failed = nil
+  vim.b[buf].ipynb_not_saved = nil
+end
+
+---Save a notebook file for BufWriteCmd
+---@param buf number Buffer number
+---@param path string|nil Path to save to (defaults to the buffer's name)
+function M.save_notebook(buf, path)
+  if noting_time then return end
+  path = path or vim.fn.bufname(buf)
+  local err, later = save(buf, path, vim.v.cmdbang == 1)
+  if err then
+    vim.b[buf].ipynb_not_saved = err
+    show_error(err)
+  elseif not later then
+    vim.notify('Saved notebook: ' .. path, vim.log.levels.INFO)
+  end
+end
+
+---Check if writing a buffer to a file is to save a notebook
+---@param buf number The buffer of a notebook or of a cell
+---@param path string The name of the buffer, or another file
+---@return boolean
+local function is_for_notebook(buf, path)
+  return (vim.uv.fs_realpath(path) or path):match('%.ipynb$') ~= nil -- also through a link with another name
+    or vim.b[buf].ipynb_is_edit_buffer and path == vim.fn.bufname(buf) or false
+end
+
+---@param buf number
+---@param encoding string
+local function set_encoding(buf, encoding)
+  if vim.bo[buf].fileencoding == encoding then return end
+  local modified, modifiable = vim.bo[buf].modified, vim.bo[buf].modifiable
+  vim.bo[buf].modifiable = true -- or the option cannot be set
+  vim.bo[buf].fileencoding = encoding
+  vim.bo[buf].modifiable = modifiable
+  vim.bo[buf].modified = modified -- another encoding counts as a change
+end
+
+-- Only this one value means that the notebook is saved. Neovim would take the result of a function that raised an error for
+-- success.
+local CONVERT = "v:lua.require'ipynb.io'.convert() isnot# 'saved'"
+local user_charconvert = ''
+
+---Set the options that keep Neovim from writing the text of a notebook's buffer to a file again if something has changed them
+local function keep_options()
+  if vim.o.charconvert ~= CONVERT then
+    user_charconvert, vim.o.charconvert = vim.o.charconvert, CONVERT
+  end
+  for buf, state in pairs(state_mod.notebooks) do
+    for _, b in ipairs({ buf, state.edit_state and state.edit_state.buf }) do
+      if vim.api.nvim_buf_is_valid(b) then set_encoding(b, 'ipynb-' .. b) end
+    end
+  end
+end
+
+---Make sure that the text of a notebook's buffer never gets into a notebook file. BufWriteCmd does not run inside another
+---autocommand, unless that has ++nested, nor after :noautocmd. Neovim then writes the text itself, and many people save
+---automatically like that. But it leaves a file in an encoding that it does not know to 'charconvert'.
+---@param buf number The buffer of a notebook or of a cell
+function M.protect(buf)
+  set_encoding(buf, 'ipynb-' .. buf)
+  vim.bo[buf].undofile = false -- Nothing reads it
+  vim.bo[buf].backupcopy = 'yes' -- With "auto", Neovim can rename a file first, and M.convert() would not see that it exists
+  -- write_file() makes its own backup. Neovim's would replace the file even if save() has refused to touch it.
+  vim.opt.backupskip:append('*.ipynb')
+  keep_options()
+  local options = vim.api.nvim_create_augroup('NotebookOptions', { clear = true })
+  vim.api.nvim_create_autocmd('OptionSet', { group = options, pattern = { 'charconvert', 'fileencoding' }, callback = keep_options })
+  -- OptionSet does not come either inside another autocommand. So look again when Neovim is idle, and before each key, because
+  -- it is not idle while more keys are waiting.
+  vim.api.nvim_create_autocmd('SafeState', { group = options, callback = keep_options })
+  vim.on_key(function() keep_options() end, vim.api.nvim_create_namespace('ipynb_options'))
+
+  -- Any other file gets the text without that detour. For notebooks BufWriteCmd and the like run instead of these events.
+  local group = vim.api.nvim_create_augroup('NotebookOtherFile' .. buf, { clear = true })
+  local function restore_encoding()
+    if vim.api.nvim_buf_is_valid(buf) then set_encoding(buf, 'ipynb-' .. buf) end
+  end
+  vim.api.nvim_create_autocmd({ 'BufWritePre', 'FileWritePre', 'FileAppendPre' }, {
+    group = group,
+    buffer = buf,
+    callback = function(args)
+      if is_for_notebook(buf, args.file) then return end
+      set_encoding(buf, '')
+      vim.schedule(restore_encoding) -- if the write fails, the events below do not come
+    end,
+  })
+  vim.api.nvim_create_autocmd({ 'BufWritePost', 'FileWritePost', 'FileAppendPost' }, {
+    group = group,
+    buffer = buf,
+    callback = restore_encoding,
+  })
+end
+
+local unsaved ---@type number|nil
+
+---Called when Neovim has just reset 'modified' of a buffer that is not saved yet, because that changes b:changedtick
+function M.on_reset()
+  vim.bo[unsaved].modified = true
+end
+
+---Let a buffer stay modified, although Neovim takes it for written when M.convert() is done
+---@param buf number
+local function stay_modified(buf)
+  local watcher = "(b:, 'changedtick', \"v:lua.require'ipynb.io'.on_reset\")"
+  local function call(name) vim.api.nvim_buf_call(buf, function() vim.cmd('call ' .. name .. watcher) end) end
+  unsaved = buf
+  call('dictwatcheradd')
+  vim.schedule(function()
+    if vim.api.nvim_buf_is_valid(buf) then call('dictwatcherdel') end
+  end)
+end
+
+-- Nothing tells `:write! file` and `:write! >> file` apart here
+local EXISTS = 'Not written, because the file exists. Use :write without :noautocmd, or ++nested in an autocommand'
+
+---Check if a file is an older copy of a notebook, which can be overwritten without asking
+---@param buf number
+---@param path string
+---@return boolean
+local function is_copy(buf, path)
+  local contents, state = read_all(path), state_mod.get(buf)
+  for _, cell in ipairs(contents and state and state.cells or {}) do
+    if contents:find('"id"%s*:%s*"' .. vim.pesc(cell.id) .. '"') then return true end
+  end
+  return false
+end
+
+---Write what Neovim wants to write from the buffer of a notebook or of a cell
+---@param buf number
+---@param source string The text of the buffer, or a part of it
+---@param path string The file for it
+---@return string|nil err
+local function write_for_neovim(buf, source, path)
+  local count = #vim.fn.readfile(source)
+  local part = count > 0 and count < vim.api.nvim_buf_line_count(buf) -- 0 for an empty buffer
+  if not is_for_notebook(buf, path) then
+    -- Plugins overwrite their files in Neovim's own temporary folder, for example to run a linter
+    if vim.uv.fs_stat(path) and not vim.startswith(path, vim.fs.dirname(source) .. '/') then return EXISTS end
+    return write_all(path, read_all(source))
+  elseif part then
+    return 'Only the whole notebook can be written'
+  end
+
+  local edit = require('ipynb.edit')
+  local state = vim.b[buf].ipynb_is_edit_buffer and edit.find_cell(buf)
+  if not state then
+    if vim.uv.fs_stat(path) and not is_own_file(buf, path) and not is_copy(buf, path) then return EXISTS end
+    local err, later = save(buf, path, false)
+    if later then stay_modified(buf) end
+    return err
+  end
+  local own = path == vim.fn.bufname(buf)
+  local writable = vim.fn.filewritable(state.source_path) == 1 or not vim.uv.fs_stat(state.source_path)
+  if own and (vim.bo[state.facade_buf].readonly or not writable) then
+    return 'Not saved, because the notebook is read-only. Use :write! to save it'
+  end
+  -- With `!`, because Neovim has already checked if it may overwrite another file, and would ask here if the notebook was
+  -- changed by another program. save() refuses in that case.
+  local err = edit.write(state, buf, path, true, true)
+  if err then
+    return vim.b[state.facade_buf].ipynb_not_saved or err
+  end
+  if own and vim.bo[state.facade_buf].modified then stay_modified(buf) end
+end
+
+---Write a file for 'charconvert'. Neovim has written the text of a buffer to another file, and wants it to be converted.
+---@return "saved"|nil
+function M.convert()
+  local source, path = vim.v.fname_in, vim.v.fname_out
+  local buf = tonumber(vim.v.charconvert_to:match('^ipynb%-(%d+)$'))
+  if vim.v.charconvert_from:match('^ipynb%-') then
+    return not write_all(path, read_all(source)) and 'saved' or nil -- to compare a file with the buffer
+  elseif not buf then
+    return user_charconvert ~= '' and vim.api.nvim_eval('0 == (' .. user_charconvert .. ')') == 1 and 'saved' or nil
+  elseif noting_time then
+    return
+  end
+
+  local rights, now = vim.uv.fs_stat(source), vim.uv.fs_stat(path)
+  local ok, err = pcall(write_for_neovim, buf, source, path)
+  if rights and now and bit.band(rights.mode, 128) == 0 and bit.band(now.mode, 128) ~= 0 then
+    vim.uv.fs_chmod(path, bit.band(now.mode, bit.bnot(128))) -- `!` has made a read-only file writable
+  end
+  if ok and not err then return 'saved' end
+  err = ok and err or 'Not saved: ' .. err
+
+  -- Once, because the next automatic save can come with the next key
+  local state = vim.b[buf].ipynb_is_edit_buffer and require('ipynb.edit').find_cell(buf)
+  local notebook = state and state.facade_buf or buf
+  if err ~= vim.b[notebook].ipynb_not_saved then
+    vim.b[notebook].ipynb_not_saved = err
+    vim.schedule(function() show_error(err) end)
+  end
 end
 
 return M

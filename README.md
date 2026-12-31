@@ -565,6 +565,7 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 ✅ **Working:**
 
 - [x] Read/write .ipynb files
+- [x] Saving automatically, with a plugin or an autocommand of your own
 - [x] Cell navigation and editing
 - [x] Kernel execution and output capture
 - [x] Blocking stdin input prompts (`input()` / `getpass`)
@@ -590,6 +591,6 @@ If `:lua print(require("snacks").image.supports_terminal())` returns `true` but 
 
 - Notebook code actions outside the allowlist. Fix All is disabled by default.
 - Recovery after a crash. Neovim keeps no swap file for a notebook, so if it crashes, everything since the last save is lost. Save often.
-- Saving with `:w !sudo tee %`. It replaces the notebook with the plugin's internal text of the cells, without outputs, which is not a notebook any more. If you can't write the file, save a copy with `:w copy.ipynb`.
+- Saving with `:w !sudo tee %` or `:noautocmd w ++enc=...`. It replaces the notebook with the plugin's internal text of the cells, without outputs, which is not a notebook any more. If you can't write the file, save a copy with `:w copy.ipynb`.
 - Notebooks in format 3 or older, from before 2015. Convert them with `jupyter nbconvert --to notebook --nbformat 4 old.ipynb`, which writes `old.nbconvert.ipynb`.
 - Cell types other than code, Markdown and raw, which some tools add. Such a cell is shown as a raw cell and saved with everything it had.

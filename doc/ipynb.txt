@@ -712,6 +712,17 @@ Unsaved work is lost after a crash ~
     Neovim keeps no swap file for a notebook, so if it crashes, everything
     since the last save is lost. Save often.
 
+Saving automatically ~
+
+    Plugins and autocommands that save files work for notebooks too, in both
+    modes, also without `++nested`.
+
+    A notebook of more than 200 KB is not saved after each key, but half
+    a second after you stop typing.
+
+    If a notebook cannot be saved, for example because another program has
+    changed the file, it stays modified, and a message says why once.
+
 A notebook that you can't write ~
 
     Save a copy with `:w copy.ipynb`. Do not use `:w !sudo tee %`: it replaces

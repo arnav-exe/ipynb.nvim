@@ -416,6 +416,38 @@ local function find_cell(buf)
   end
 end
 
+M.find_cell = find_cell
+
+---Repeat a write command given in the buffer of a cell in the buffer of its notebook
+---@param state NotebookState
+---@param buf number
+---@param file string
+---@param bang boolean
+---@param silent boolean|nil
+---@return string|nil err
+function M.write(state, buf, file, bang, silent)
+  -- In `:s/a/b/ | w` the change has not reached the notebook yet: TextChanged fires after the whole line
+  M.sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+
+  -- Compare with bufname(), not the full path: :cd does not update the short name of this buffer.
+  local to_other_file = file ~= vim.fn.bufname(buf)
+  local name = vim.api.nvim_buf_get_name(buf)
+  local cmd = { cmd = 'write', bang = bang, mods = { silent = silent } }
+  if to_other_file then
+    cmd.args = { vim.fn.fnameescape(file) }
+  elseif name ~= vim.b[buf].ipynb_edit_name then
+    -- :saveas (or :file) gave the new name to this buffer, but it belongs to the notebook.
+    -- Neovim has checked for an existing file.
+    vim.api.nvim_buf_set_name(buf, vim.b[buf].ipynb_edit_name)
+    cmd.cmd, cmd.bang, cmd.args = 'saveas', true, { vim.fn.fnameescape(name) }
+  end
+  local err = require('ipynb.io').try_write(state.facade_buf, cmd)
+
+  -- If the notebook was saved, clear the modified flag of the edit buffer too
+  if not to_other_file then vim.bo[buf].modified = vim.bo[state.facade_buf].modified end
+  return err
+end
+
 ---Show the notebook in a window that has the buffer of a cell but is not the editor of that cell
 ---@param win number
 ---@param buf number
@@ -472,7 +504,11 @@ local function set_edit_language(buf, lang)
   -- Our buffer name pattern [notebook.ipynb:cell_id] doesn't match lspconfig's
   -- bufname_valid() check, so LSP won't try to attach directly
   -- Our get_clients/buf_request wrappers proxy LSP requests to the shadow buffer
+  -- With a 'buftype', handlers do not take the buffer for a file. But then Neovim refuses to write it itself (see io.protect).
+  vim.bo[buf].buftype = 'acwrite'
   vim.bo[buf].filetype = lang
+  vim.bo[buf].buftype = ''
+  require('ipynb.io').protect(buf)
 
   -- Also start treesitter explicitly in case filetype autocmd doesn't
   pcall(vim.treesitter.start, buf, lang)
@@ -482,6 +518,25 @@ local function set_edit_language(buf, lang)
 
   -- Filetype plugins can map the same keys as M.open, which therefore has to map its own again
   vim.b[buf].notebook_keymaps_set = nil
+end
+
+local typing = false
+
+---Check if Neovim is still busy with a key that has changed the text of a cell in Insert mode. A save then comes from an
+---autocommand that runs for each key.
+---@return boolean
+function M.is_typing()
+  return typing and vim.fn.mode():match('^[iR]') ~= nil
+end
+
+---@param buf number
+local function watch_typing(buf)
+  vim.api.nvim_buf_attach(buf, false, {
+    on_lines = function()
+      typing = true
+      vim.schedule(function() typing = false end)
+    end,
+  })
 end
 
 local function get_or_create_edit_buf(cell, lines)
@@ -510,7 +565,6 @@ local function get_or_create_edit_buf(cell, lines)
   if existing and vim.api.nvim_buf_is_valid(existing) then
     M.register_edit_buffer(existing)
     vim.bo[existing].bufhidden = 'hide'
-    vim.bo[existing].buftype = 'acwrite'
     vim.bo[existing].swapfile = false
     set_edit_language(existing, lang)
     local current = vim.api.nvim_buf_get_lines(existing, 0, -1, false)
@@ -526,7 +580,7 @@ local function get_or_create_edit_buf(cell, lines)
     return existing
   end
 
-  -- Create new buffer (unlisted, not scratch - we'll set buftype manually)
+  -- Create new buffer (unlisted, not scratch - set_edit_language sets buftype)
   local buf = vim.api.nvim_create_buf(false, false)
 
   -- Register as edit buffer to suppress change tracking errors
@@ -535,8 +589,6 @@ local function get_or_create_edit_buf(cell, lines)
   set_edit_buffer_name(buf, state and state.source_path, cell.id)
 
   vim.bo[buf].bufhidden = 'hide' -- Keep buffer when window closes
-  -- Use 'acwrite' so :w triggers BufWriteCmd instead of E382 error
-  vim.bo[buf].buftype = 'acwrite'
   vim.bo[buf].swapfile = false
 
   set_edit_language(buf, lang)
@@ -546,8 +598,7 @@ local function get_or_create_edit_buf(cell, lines)
   -- names as in notebook mode, and knows that the notebook was written and not changed by others.
   vim.api.nvim_create_autocmd('BufWriteCmd', {
     buffer = buf,
-    -- Without nested, the write below would skip the notebook's own BufWriteCmd and put the raw text
-    -- of the notebook buffer into the .ipynb file.
+    -- Without nested, the write below would skip the notebook's own BufWriteCmd (see io.protect).
     nested = true,
     callback = function(args)
       -- Use get_from_edit_buf since we're in the edit buffer, not facade
@@ -556,30 +607,10 @@ local function get_or_create_edit_buf(cell, lines)
         vim.notify('Nothing was saved: this cell is not in an open notebook', vim.log.levels.ERROR)
         return
       end
-
-      -- In `:s/a/b/ | w` the change has not reached the notebook yet: TextChanged fires after the whole line
-      M.sync_edit(current_state, vim.fn.mode():match('^[iR]') ~= nil)
-
-      -- Compare with bufname(), not the full path: :cd does not update the short name of this buffer.
-      local to_other_file = args.file ~= vim.fn.bufname(args.buf)
-      local name = vim.api.nvim_buf_get_name(args.buf)
-      local cmd = { cmd = 'write', bang = vim.v.cmdbang == 1 }
-      if to_other_file then
-        cmd.args = { vim.fn.fnameescape(args.file) }
-      elseif name ~= vim.b[args.buf].ipynb_edit_name then
-        -- :saveas (or :file) gave the new name to this buffer, but it belongs to the notebook.
-        -- Neovim has checked for an existing file after :saveas, but not after :file.
-        if not cmd.bang and not vim.o.writeany and vim.fn.filereadable(name) == 1 then
-          require('ipynb.io').show_error('E13: File exists (add ! to override)')
-          return
-        end
-        vim.api.nvim_buf_set_name(args.buf, vim.b[args.buf].ipynb_edit_name)
-        cmd = { cmd = 'saveas', bang = true, args = { vim.fn.fnameescape(name) } }
+      local err = M.write(current_state, args.buf, args.file, vim.v.cmdbang == 1)
+      if err then
+        require('ipynb.io').show_error(err)
       end
-      require('ipynb.io').run_write(current_state.facade_buf, cmd)
-
-      -- If the notebook was saved, clear the modified flag of the edit buffer too
-      if not to_other_file then vim.bo[args.buf].modified = vim.bo[current_state.facade_buf].modified end
     end,
   })
 
@@ -595,6 +626,7 @@ local function get_or_create_edit_buf(cell, lines)
       end
       -- Unloading the buffer, also with `:q!`, stopped its highlighting.
       pcall(vim.treesitter.start, args.buf)
+      watch_typing(args.buf)
     end,
   })
 
@@ -624,6 +656,7 @@ local function get_or_create_edit_buf(cell, lines)
   -- Enable undo in edit buffers for natural undo behavior while typing
   -- Facade undo syncs at natural break points (InsertLeave, etc.)
   replace_buf_lines(buf, lines)
+  watch_typing(buf)
 
   -- Store in cell for reuse
   cell.edit_buf = buf
@@ -1572,7 +1605,6 @@ function M.close(state)
         and vim.api.nvim_win_get_buf(edit.parent_win) == state.facade_buf then
       follow_editor(edit)
     end
-    vim.bo[edit.buf].modified = false
     -- From here on nothing copies this buffer to the notebook, so nothing may be typed in it.
     vim.bo[edit.buf].modifiable = false
   end
@@ -1588,6 +1620,8 @@ function M.close(state)
   if vim.api.nvim_win_is_valid(edit.win) then
     require('ipynb.util').close_float(edit.win, edit.parent_win)
   end
+  -- Only now, because `autocmd BufLeave * update` saves nothing without changes
+  if vim.api.nvim_buf_is_valid(edit.buf) then vim.bo[edit.buf].modified = false end
   if not facade_valid then return end
 
   -- Refresh facade markers and visuals

@@ -55,6 +55,15 @@ function M.install_global_proxy()
   end
   M._installed = true
 
+  -- vim.lsp.enable() takes every buffer without 'buftype' for a file, also a cell (see edit.lua)
+  local start = vim.lsp.start
+  vim.lsp.start = function(config, opts)
+    local buf = require('ipynb.lsp.util').resolve_bufnr(opts and opts.bufnr)
+    -- The first versions of Neovim 0.11 do not have is_enabled()
+    local enabled = not vim.lsp.is_enabled or vim.lsp.is_enabled(config.name)
+    if not (enabled and vim.b[buf].ipynb_is_edit_buffer) then return start(config, opts) end
+  end
+
   -- Install in order (some modules depend on others being ready)
   -- 1. URI scheme (BufReadCmd for nb://)
   uri.install()
