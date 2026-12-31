@@ -71,39 +71,80 @@ local function encode_number(num)
   return text
 end
 
+-- Python's splitlines(), which nbformat uses, ends lines at more than \n
+local line_end = vim.lpeg.P('\r\n') + vim.lpeg.S('\n\r\v\f\28\29\30') + '\194\133' + '\226\128\168' + '\226\128\169'
+
+---@param chars string
+---@return string
+local function escape(chars)
+  return encode_string(chars):sub(2, -2)
+end
+
+-- Escapes text for JSON, and puts the first argument of match() between its lines
+local special = vim.lpeg.R('\0\31') + vim.lpeg.S('"\\')
+local json_lines = vim.lpeg.Cs((
+  (1 - special - vim.lpeg.S('\194\226')) ^ 1
+  + line_end / escape * (-vim.lpeg.P(1) + vim.lpeg.Carg(1))
+  + (special - line_end) ^ 1 / escape
+  + 1
+) ^ 0)
+
+local lines_mt = {} -- marks { text = string }, which is written as a list of lines
+
+---Encode text as a list of lines. A part at a time, and not with split_source(), because a string for each
+---of a million lines would need much memory.
+---@param text string
+---@param nl string Line break plus the indentation of the lines
+---@param out string[]
+local function encode_lines(text, nl, out)
+  local separator = '",' .. nl .. '"'
+  local start = 1
+  while start <= #text do
+    local stop = text:find('\n', start + 2 ^ 20, true) or #text
+    table.insert(out, start == 1 and '[' .. nl .. '"' or separator)
+    table.insert(out, json_lines:match(text:sub(start, stop), 1, separator))
+    start = stop + 1
+  end
+end
+
 ---Encode like nbformat.write (sorted keys, 1-space indent, compact empty
 ---containers), except for what the file had in another style
 ---@param value any
 ---@param nl string Line break plus the current indentation
 ---@param style JsonStyle
----@return string
-local function encode_json(value, nl, style)
+---@param out string[] Gets the parts of the text. Joining them at each level would copy long output each time
+local function encode_json(value, nl, style, out)
   if type(value) == 'string' then
-    return style.strings[value] or encode_string(value)
+    return table.insert(out, style.strings[value] or encode_string(value))
   elseif type(value) == 'number' then
-    return encode_number(value)
+    return table.insert(out, encode_number(value))
   elseif type(value) ~= 'table' then
-    return vim.json.encode(value)
-  elseif next(value) == nil then
-    return getmetatable(value) == empty_dict_mt and '{}' or '[]'
+    return table.insert(out, vim.json.encode(value))
+  elseif next(value) == nil or value.text == '' and getmetatable(value) == lines_mt then
+    return table.insert(out, getmetatable(value) == empty_dict_mt and '{}' or '[]')
   end
 
   local inner = nl .. style.indent
+  if getmetatable(value) == lines_mt then
+    encode_lines(value.text, inner, out)
+    return table.insert(out, '"' .. nl .. ']')
+  end
+
   local texts = number_texts[value] or {}
   local function encode_item(key)
     -- The text is outdated if the number was changed since
     if texts[key] and tonumber(texts[key]) == value[key] then
-      return texts[key]
+      return table.insert(out, texts[key])
     end
-    return encode_json(value[key], inner, style)
+    encode_json(value[key], inner, style, out)
   end
 
-  local items = {}
   if vim.islist(value) then
     for i = 1, #value do
-      items[i] = encode_item(i)
+      table.insert(out, (i == 1 and '[' or ',') .. inner)
+      encode_item(i)
     end
-    return '[' .. inner .. table.concat(items, ',' .. inner) .. nl .. ']'
+    return table.insert(out, nl .. ']')
   end
 
   local keys = vim.tbl_keys(value)
@@ -116,9 +157,12 @@ local function encode_json(value, nl, style)
     return rank_a < rank_b
   end)
   for i, key in ipairs(keys) do
-    items[i] = encode_json(key, inner, style) .. ': ' .. encode_item(key)
+    table.insert(out, (i == 1 and '{' or ',') .. inner)
+    encode_json(key, inner, style, out)
+    table.insert(out, ': ')
+    encode_item(key)
   end
-  return '{' .. inner .. table.concat(items, ',' .. inner) .. nl .. '}'
+  table.insert(out, nl .. '}')
 end
 
 ---Record how a notebook is written: fills key_ranks and number_texts
@@ -410,8 +454,6 @@ function M.read_ipynb(path, json_str)
   return cells, metadata, existing_ids, generated_ids
 end
 
--- Python's splitlines(), which nbformat uses, ends lines at more than \n
-local line_end = vim.lpeg.P('\r\n') + vim.lpeg.S('\n\r\v\f\28\29\30') + '\194\133' + '\226\128\168' + '\226\128\169'
 local line = vim.lpeg.C((1 - line_end) ^ 0 * line_end + (1 - line_end) ^ 1)
 local source_lines = vim.lpeg.Ct(line ^ 0)
 
@@ -431,7 +473,7 @@ local function is_new_text(output)
 end
 
 ---Get outputs as nbformat writes them: text as a list of lines, and text that was kept in parts (see append_output
----in output.lua) as one. What is still as it was in the file stays like that.
+---in output.lua) as one, unless a part ends without a line break. What is still as it was in the file stays like that.
 ---@param outputs Output[]
 ---@return Output[]
 local function split_outputs(outputs)
@@ -443,15 +485,15 @@ local function split_outputs(outputs)
     local changes = {}
     if is_new_text(output) then
       table.insert(parts, output.text)
-      if not (is_new_text(outputs[i + 1]) and outputs[i + 1].name == output.name) then
-        changes.text = split_source(table.concat(parts))
+      if not (is_new_text(outputs[i + 1]) and outputs[i + 1].name == output.name and output.text:sub(-1) == '\n') then
+        changes.text = setmetatable({ text = table.concat(parts) }, lines_mt)
         parts = {}
       end
     elseif output.data and not file_texts[output.data] then
       changes.data = vim.empty_dict()
       for mime, value in pairs(output.data) do
         local has_lines = mime:find('^text/') or mime == 'image/svg+xml' or mime == 'application/javascript'
-        changes.data[mime] = has_lines and type(value) == 'string' and split_source(value) or value
+        changes.data[mime] = has_lines and type(value) == 'string' and setmetatable({ text = value }, lines_mt) or value
       end
       copy_layout(output.data, changes.data)
     end
@@ -687,7 +729,10 @@ function M.write_ipynb(path, cells, metadata)
 
   local style = styles[metadata] or nbformat_style
   key_ranks[notebook] = style.rank
-  local json_str = encode_json(notebook, style.newline, style) .. style.eof
+  local parts = {}
+  encode_json(notebook, style.newline, style, parts)
+  table.insert(parts, style.eof)
+  local json_str = table.concat(parts)
 
   write_file(path, json_str)
   return vim.fn.sha256(json_str)

@@ -59,6 +59,7 @@ local function drawn(state)
   local ns, at = vim.api.nvim_create_namespace('notebook_outputs'), {}
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(state.facade_buf, ns, 0, -1, { details = true })) do
     local rows = vim.tbl_map(function(chunks) return chunks[1][1] end, vim.list_slice(mark[4].virt_lines, 2))
+    if #rows == 0 then rows = { 'only the separator' } end
     at[mark[2]] = (at[mark[2]] or '') .. table.concat(rows, '/')
   end
   local result = {}

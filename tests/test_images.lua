@@ -527,6 +527,57 @@ h.run_test('a_display_that_is_updated_while_its_figure_loads_shows_the_new_figur
   wait_shown(state, '40')
 end)
 
+h.run_test('a_display_in_two_cells_ends_with_the_same_figure_in_both', function()
+  local output = require('ipynb.output')
+  local state = open_with_outputs({ { figure(20, 5) }, { figure(20, 5) } })
+  local display = {}
+  for _, cell in ipairs(state.cells) do setmetatable(cell.outputs[1], display) end
+  local first, last = figure(30, 6).data, figure(40, 7).data
+  loading = true
+  vim.defer_fn(function() output.update_display(state, display, last, {}) end, 20) -- while the first cell is drawn
+  vim.defer_fn(function() loading = false end, 60)
+  output.update_display(state, display, first, {})
+  loading = false
+  wait_shown(state, '40, 40')
+  for i, cell in ipairs(state.cells) do h.assert_true(cell.outputs[1].data == last, 'What is saved for cell ' .. i) end
+end)
+
+h.run_test('the_id_of_a_replaced_figure_is_never_given_to_another_cell', function()
+  local state = open_with_outputs({ { figure(20, 5) }, { figure(30, 6) }, {} })
+  h.feedkeys('\\ko') -- shows the figure of cell 1 by its id
+  local in_window = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace('notebook_outputs'), 0, -1, { details = true })[1]
+  local ids_of_cell = { {}, {}, {} }
+  local function note()
+    for i, cell in ipairs(state.cells) do
+      for _, entry in ipairs(state.images[cell.id] or {}) do ids_of_cell[i][entry.placement_id] = true end
+    end
+  end
+  note()
+  replace_outputs(state, 1, { text('no figure') })
+  vim.wait(150)
+  for i = 1, 6 do
+    replace_outputs(state, 2 + i % 2, { figure(40 + i, 5), figure(50 + i, 5) })
+    note()
+    vim.wait(60)
+    replace_outputs(state, 2 + i % 2, { i % 3 == 0 and figure(60 + i, 5) or text('no figure') })
+    note()
+    vim.wait(60)
+  end
+  for a = 1, 2 do
+    for b = a + 1, 3 do
+      for id in pairs(ids_of_cell[a]) do
+        h.assert_false(ids_of_cell[b][id], ('Cells %d and %d both had the id %d'):format(a, b, id))
+      end
+    end
+  end
+  local hl = vim.api.nvim_get_hl(0, { name = in_window[4].hl_group })
+  h.assert_eq(hl.fg, 1200, 'The output window of cell 1 should not show a figure of another cell')
+  replace_outputs(state, 1, { figure(70, 5) })
+  note()
+  vim.wait(60)
+  h.assert_eq(vim.tbl_count(ids_of_cell[1]), 1, 'Cell 1 should use its own id again')
+end)
+
 h.run_test('figures_that_come_faster_than_they_load_are_still_shown', function()
   local state = open_with_outputs({ { figure(20, 5) } })
   local image = package.loaded.snacks.image.image

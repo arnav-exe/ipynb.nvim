@@ -892,6 +892,7 @@ end
 ---@param data table
 ---@param metadata table
 function M.update_display(state, display, data, metadata)
+  local changed = {}
   for _, cell in ipairs(state.cells) do
     local found, kept = false, kept_outputs[cell.outputs or {}]
     for i, output in ipairs(cell.outputs or {}) do
@@ -905,10 +906,14 @@ function M.update_display(state, display, data, metadata)
     end
     if found then
       cell.outputs_unsaved = true
-      M.render_new_output(state, cell.id)
+      table.insert(changed, cell.id)
     end
   end
   require('ipynb.state').mark_if_unsaved(state)
+  -- Only now, because loading a figure runs the event loop, where the next update can arrive
+  for _, cell_id in ipairs(changed) do
+    M.render_new_output(state, cell_id)
+  end
 end
 
 ---Clear outputs for a cell
