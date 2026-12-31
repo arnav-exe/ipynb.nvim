@@ -25,7 +25,7 @@ local PYTHON_CELL_MAGICS = { capture = true, debug = true, ipytest = true, prun 
 ---@param line string
 ---@param open string|nil Quotes of a string that began on an earlier line
 ---@param depth number Open brackets
----@return {open: string|nil, depth: number, continued: boolean|nil, comment: boolean|nil, assigned: number|nil} result `assigned` is where the magic starts in `x = !cmd` and `x = %magic`
+---@return {open: string|nil, depth: number, continued: boolean|nil, comment: number|nil, assigned: number|nil} result `comment` is where a comment starts, and `assigned` the magic in `x = !cmd` and `x = %magic`
 local function scan(line, open, depth)
   local at, assigned = 1, nil
   while true do
@@ -40,7 +40,7 @@ local function scan(line, open, depth)
         length, open = #open, nil
       end
     elseif char == '#' then
-      return { depth = depth, comment = true, assigned = assigned }
+      return { depth = depth, comment = at, assigned = assigned }
     elseif char == '"' or char == "'" then
       open = line:sub(at, at + 2) == char:rep(3) and char:rep(3) or char
       length = #open
@@ -260,6 +260,50 @@ function M.unmask(state, lines, edited)
     table.insert(restored, line)
   end
   return M.are_kept(state, { lines }, { restored }) and restored or nil
+end
+
+---Where the code of a cell ends
+---@param lines string[] Lines without magics
+---@return number|nil row Line of the last character that is not in a comment
+---@return number|nil col
+---@return boolean|nil in_block Whether the last statement is part of a block
+local function code_end(lines)
+  local at, row, col, in_block = { depth = 0 }, nil, nil, nil
+  for i, line in ipairs(lines) do
+    local goes_on = at.open or at.depth > 0 or at.continued
+    at = scan(line, at.open, at.depth)
+    local code = line:sub(1, at.comment and at.comment - 1 or -1):match('^.*%S')
+    if code then
+      row, col = i, #code
+      if not goes_on then in_block = code:find('^%s') ~= nil end
+    end
+  end
+  return row, col, in_block
+end
+
+---Put back the `;` at the end of a cell, which hides the value of its last statement. In a Python file
+---it has no meaning, so formatters remove it.
+---@param state NotebookState
+---@param lines string[] The lines of the cell in the notebook
+---@param edited string[] `M.mask(state, lines)` with the edits of the formatter (modified in place)
+---@return string[] edited
+function M.keep_semicolon(state, lines, edited)
+  if state.shadow_lang ~= 'python' then return edited end
+  local masked = M.mask(state, lines)
+  local row, col = code_end(masked)
+  if not row or masked[row]:sub(col, col) ~= ';' then return edited end
+  local new_row, new_col, in_block = code_end(edited)
+  if new_row and not in_block and edited[new_row]:sub(new_col, new_col) ~= ';' then
+    edited[new_row] = edited[new_row]:sub(1, new_col) .. ';' .. edited[new_row]:sub(new_col + 1)
+  end
+  return edited
+end
+
+---Whether servers get nothing of a line
+---@param masked string The line of the shadow buffer
+---@return boolean
+function M.is_magic(masked)
+  return masked:find('^%s*' .. literal(VALUE) .. '%s*' .. literal(COMMENT) .. '%d+$') ~= nil
 end
 
 ---Whether a position is in a part of a line that servers do not get

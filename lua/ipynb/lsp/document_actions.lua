@@ -26,6 +26,14 @@ function M.run(state, client, kind, mode, title, offered_tick)
         table.insert(docs, { uri = vim.uri_from_fname(path), cell = i, version = 1 })
       end
     end
+  elseif state.shadow_lang == 'python' then
+    -- A copy of the shadow buffer with a line of code between the cells. A server can answer with one edit
+    -- for several cells, which could not be divided among them otherwise, and imports stay in their cell.
+    if vim.iter(state.cells):any(function(cell) return cell.type == 'code' end) then
+      local path = state.shadow_path:gsub('%.%w+$', '-' .. scratch .. '%0')
+      local lines, border = require('ipynb.lsp.action_edits').join_cells(state)
+      docs[1] = { uri = vim.uri_from_fname(path), version = 1, lines = lines, border = border }
+    end
   else
     require('ipynb.lsp.shadow').flush_shadow_write(state)
     docs[1] = { uri = vim.uri_from_fname(state.shadow_path), version = vim.lsp.util.buf_versions[state.shadow_buf] }
@@ -91,7 +99,7 @@ function M.run(state, client, kind, mode, title, offered_tick)
       lines = require('ipynb.lsp.magics').mask(state, vim.split(source, '\n', { plain = true }))
       if doc.synthetic_eol then table.insert(lines, '') end
     else
-      lines = api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
+      lines = doc.lines or api.nvim_buf_get_lines(state.shadow_buf, 0, -1, false)
     end
     api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
     local last = #lines - 1
@@ -150,11 +158,11 @@ function M.run(state, client, kind, mode, title, offered_tick)
         end,
       })
     end
-    if doc.cell then
+    if doc.cell or doc.lines then
       local sent = client:notify('textDocument/didOpen', { textDocument = {
         uri = doc.uri, languageId = vim.bo[state.shadow_buf].filetype, version = doc.version, text = table.concat(lines, '\n'),
       } })
-      if not sent then return finish('Language server could not open a cell document') end
+      if not sent then return finish('Language server could not open the document') end
       opened = doc.uri
     end
     if pull then

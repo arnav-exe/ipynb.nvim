@@ -188,6 +188,15 @@ function M.create(state, buf)
     end),
   })
 
+  -- The plugin sets these diagnostics itself, so Neovim does not remove them with the buffer. They are
+  -- shown again if the notebook is loaded again.
+  vim.api.nvim_create_autocmd('BufUnload', {
+    buffer = buf,
+    callback = function()
+      vim.diagnostic.reset(require('ipynb.lsp.diagnostics').diag_ns, buf)
+    end,
+  })
+
   return buf
 end
 

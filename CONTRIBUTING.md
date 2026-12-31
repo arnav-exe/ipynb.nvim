@@ -53,7 +53,7 @@ This is also the check that every pull request has to pass (on Neovim 0.11.6). N
 2. Add the same entry to `codeActions` in the plugin defaults. Use the Neovim client name and the exact LSP action kind. You can omit a trailing client name, as in `ruff = { ["source.organizeImports"] = "each_cell" }`. [Plugin defaults](lua/ipynb/config.lua)
 3. Exercise the action with the real server in a notebook with at least two code cells. Choose a case that distinguishes the modes, such as an import in one cell used only in another. Check the saved cell contents and verify that one undo restores the changes. [LSP tests](tests/test_lsp.lua)
 
-The allowlist supports text edits contained within code cells. The runner rejects actions that execute a server command, modify another file, or replace text across a cell boundary.
+The allowlist supports text edits contained within code cells. The runner rejects actions that execute a server command, modify another file, or remove the boundary between two cells.
 
 ## Pull Requests
 
