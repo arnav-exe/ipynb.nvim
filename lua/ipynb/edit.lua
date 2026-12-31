@@ -162,9 +162,78 @@ local function move_buffer_to_parent(state)
   M.close(state)
 end
 
+---Give the editor a size and view. Its view can put the cursor closer to the edge than 'scrolloff' allows, and Neovim keeps
+---that if 'scrolloff' is set later.
+---@param edit EditState
+---@param config table
+---@param view table
+---@return table view What it really shows
+local function show_view(edit, config, view)
+  vim.wo[edit.win][0].scrolloff = 0
+  vim.api.nvim_win_set_config(edit.win, config)
+  view = vim.api.nvim_win_call(edit.win, function()
+    vim.fn.winrestview(view)
+    vim.fn.winline() -- if the cursor is outside of the view, Neovim scrolls now and not later, when it would look like a key
+    local shown = vim.fn.winsaveview()
+    shown.botline = vim.fn.line('w$')
+    return shown
+  end)
+  vim.wo[edit.win][0].scrolloff = vim.wo[edit.parent_win].scrolloff
+  return view
+end
+
+---Get the view of the editor if its text or cursor changed or it was scrolled since the last refresh
+---@param edit EditState
+---@return table|nil view, boolean|nil scrolled
+local function get_changed_view(edit)
+  local old = edit.view
+  local tick = vim.api.nvim_buf_get_changedtick(edit.buf)
+  -- Before TextChanged, the notebook may not have the line or column yet. M.sync_edit comes back here.
+  if not old or tick ~= edit.last_changedtick then return end
+  local view = vim.api.nvim_win_call(edit.win, vim.fn.winsaveview)
+  local scrolled = view.topline ~= old.topline or view.skipcol ~= old.skipcol or view.leftcol ~= old.leftcol
+  if scrolled or view.lnum ~= old.lnum or view.col ~= old.col or tick ~= old.tick then return view, scrolled end
+end
+
+---Give the notebook's window the cursor of the editor, and scroll it along if the editor was scrolled.
+---@param edit EditState
+---@param page boolean? The editor was scrolled by a page key (see scroll_page)
+---@return boolean changed Whether there was anything to do
+local function follow_editor(edit, page)
+  local old = edit.view
+  local view, scrolled = get_changed_view(edit)
+  if not view then return false end
+
+  local height = vim.fn.getwininfo(edit.parent_win)[1].height
+  if scrolled and not page and (view.lnum < old.topline or view.lnum > old.botline)
+      and vim.api.nvim_win_get_height(edit.win) < height then
+    -- A jump out of the view, as with `n` or `G`: how far it scrolls depends on the height as well
+    vim.api.nvim_win_set_config(edit.win, { height = height })
+    view = vim.api.nvim_win_call(edit.win, function()
+      vim.fn.winrestview({ topline = old.topline, skipcol = old.skipcol })
+      vim.fn.winline()
+      return vim.fn.winsaveview()
+    end)
+    page, scrolled = true, view.topline ~= old.topline
+  end
+  if scrolled then
+    vim.api.nvim_win_call(edit.parent_win, function()
+      local parent = { leftcol = view.leftcol }
+      if page or vim.fn.winsaveview().topline > edit.start_line then
+        parent.topline, parent.topfill, parent.skipcol = edit.start_line + view.topline, 0, view.skipcol
+      elseif view.topline > old.topline then
+        vim.cmd.normal({ args = { (view.topline - old.topline) .. vim.keycode('<C-e>') }, bang = true })
+      end
+      vim.fn.winrestview(parent)
+    end)
+  end
+  vim.api.nvim_win_set_cursor(edit.parent_win, { edit.start_line + view.lnum, view.col })
+  return true
+end
+
 ---Realign the edit overlay to its parent window or close it if detached.
 ---@param state NotebookState
----@param reason? 'parent_cursor'|'output'
+---@param reason? 'parent_cursor'|'output'|'page'
 local function refresh_edit_window(state, reason)
   local edit = state.edit_state
   if not edit then
@@ -191,6 +260,8 @@ local function refresh_edit_window(state, reason)
     return
   end
 
+  local old = edit.view
+  local changed = follow_editor(edit, reason == 'page')
   local config = require('ipynb.config').get()
   local geometry, view = edit_geometry(edit.parent_win, edit.start_line, edit.end_line, config.float.show_line_numbers)
   if not geometry and reason == 'output' then
@@ -208,14 +279,21 @@ local function refresh_edit_window(state, reason)
     M.close(state)
     return
   end
+  -- Setting these options makes Neovim forget the column that `j` and `k` return to after a shorter line
+  view.curswant = vim.api.nvim_win_call(edit.win, vim.fn.winsaveview).curswant
   sync_edit_window_chrome(edit.parent_win, edit.win, config.float.show_line_numbers)
-  vim.api.nvim_win_set_config(edit.win, geometry)
-  if reason == 'parent_cursor' then
-    local cursor = vim.api.nvim_win_get_cursor(edit.parent_win)
-    local line = math.max(1, math.min(cursor[1] - edit.start_line, vim.api.nvim_buf_line_count(edit.buf)))
-    vim.api.nvim_win_set_cursor(edit.win, { line, cursor[2] })
+  local cursor = vim.api.nvim_win_get_cursor(edit.parent_win)
+  -- Only if the notebook's cursor moved, and the editor's did not: keys can arrive before the callbacks for the last ones,
+  -- and the notebook's cursor is then outdated.
+  if reason == 'parent_cursor' and not changed and not (old and vim.deep_equal(cursor, old.parent_cursor)) then
+    view.lnum = math.max(1, math.min(cursor[1] - edit.start_line, vim.api.nvim_buf_line_count(edit.buf)))
+    view.col = cursor[2]
+    view.curswant = vim.api.nvim_win_call(edit.parent_win, vim.fn.winsaveview).curswant
   end
-  vim.api.nvim_win_call(edit.win, function() vim.fn.winrestview(view) end)
+  edit.view = show_view(edit, geometry, view)
+  local tick = vim.api.nvim_buf_get_changedtick(edit.buf)
+  edit.view.tick = tick == edit.last_changedtick and tick or nil -- nil: the notebook still has to get the text and cursor
+  edit.view.parent_cursor = vim.api.nvim_win_get_cursor(edit.parent_win)
 end
 
 -- Output virtual lines can move the edited cell without triggering WinScrolled.
@@ -670,7 +748,6 @@ function M.open(state, mode)
   end
   vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, geometry)
-  vim.wo[win].scrolloff = 0
   vim.wo[win].smoothscroll = vim.wo[parent_win].smoothscroll
   vim.wo[win].winfixbuf = vim.wo[parent_win].winfixbuf
 
@@ -687,7 +764,10 @@ function M.open(state, mode)
     start_line = content_start,
     end_line = content_end,
     last_changedtick = vim.api.nvim_buf_get_changedtick(buf),  -- Track for spurious TextChangedI detection
+    snacks_scroll = vim.b[state.facade_buf].snacks_scroll,
   }
+  -- snacks.nvim would animate both windows, and each would then follow the other one
+  vim.b[state.facade_buf].snacks_scroll = false
   refresh_edit_window(state, 'parent_cursor')
 
   -- Re-render visuals to show active border (must be after edit_state is set)
@@ -731,6 +811,7 @@ function M.open(state, mode)
 
   -- Position cursor and enter appropriate mode
   vim.api.nvim_win_set_cursor(state.edit_state.win, { relative_line, target_col })
+  state.edit_state.view.tick = nil -- the notebook's cursor can still be on a border, and has to follow
 
   -- On a border, 'o' and 'O' must stay inside the cell
   if mode == 'o' and was_before_content then
@@ -875,22 +956,79 @@ function M.setup_cursor_sync(state)
           return
         end
 
-        -- Get cursor position in edit buffer (1-indexed)
-        local edit_cursor = vim.api.nvim_win_get_cursor(current_edit.win)
-        local edit_line = edit_cursor[1]
-        local edit_col = edit_cursor[2]
-
-        -- Translate to facade position
-        local facade_line = current_edit.start_line + edit_line -- start_line is 0-indexed, edit_line is 1-indexed
-
-        -- Update facade cursor without changing focus
-        if facade_line <= vim.api.nvim_buf_line_count(state.facade_buf) then
-          vim.api.nvim_win_set_cursor(current_edit.parent_win, { facade_line, edit_col })
-          refresh_edit_window(state)
-        end
+        refresh_edit_window(state)
       end)
     end,
   })
+end
+
+---Press keys that scroll in the notebook's window. The editor follows.
+---@param state NotebookState
+---@param keys string
+local function scroll_notebook(state, keys)
+  local inserting = vim.fn.mode():match('^[iR]') ~= nil
+  M.sync_edit(state, inserting)
+  refresh_edit_window(state)
+  local edit = state.edit_state
+  if not edit then return end
+  vim.api.nvim_win_call(edit.parent_win, function()
+    local before, first, last = vim.fn.winsaveview(), edit.start_line + 1, edit.end_line + 1
+    if before.curswant ~= edit.view.curswant then
+      before.curswant = edit.view.curswant
+      vim.fn.winrestview(before)
+    end
+    local scrolloff = vim.wo[0][0].scrolloff
+    if before.lnum == first or before.lnum == last then
+      -- When the cell leaves the window, this line gets closer to the edge than 'scrolloff' allows (see below). Neovim would
+      -- then undo that before it scrolls on.
+      vim.fn.winline()
+      if vim.fn.winsaveview().topline ~= before.topline then
+        vim.wo[0][0].scrolloff = 0
+        vim.fn.winrestview(before)
+      end
+    end
+    vim.cmd.normal({ args = { vim.keycode(keys) }, bang = true })
+    vim.wo[0][0].scrolloff = scrolloff
+    local view, bottom = vim.fn.winsaveview(), vim.fn.line('w$')
+    local line = math.max(first, math.min(view.lnum, last))
+    if view.lnum > bottom then
+      -- With 'scrolloff', `zt` ignores the height of an output above the line, and can put the line below the window
+      vim.fn.winrestview({ topline = view.lnum, topfill = 0 })
+    elseif line ~= view.lnum and line >= view.topline and line <= bottom then
+      -- 'scrolloff' moved the cursor out of a cell that is still in the window
+      view.lnum, view.col, view.curswant = line, before.col, before.curswant
+      vim.fn.winrestview(view)
+    elseif inserting and view.lnum == before.lnum then
+      vim.fn.winrestview({ col = before.col }) -- `normal!` does not leave it behind the last character
+    end
+  end)
+  refresh_edit_window(state, 'parent_cursor')
+end
+
+---Press a key that scrolls by pages. It depends on the height of the window, so give the editor that of the notebook's
+---window first. The first and last line of the cell are then like those of a file.
+---@param state NotebookState
+---@param key string
+local function scroll_page(state, key)
+  M.sync_edit(state, false)
+  refresh_edit_window(state)
+  local edit = state.edit_state
+  if not edit then return end
+  local count = vim.v.count > 0 and vim.v.count or ''
+  local height, rows = vim.fn.getwininfo(edit.parent_win)[1].height, vim.api.nvim_win_get_height(edit.win)
+  local cut_off = edit.view.botline < vim.api.nvim_buf_line_count(edit.buf)
+  if key == '<C-d>' or key == '<C-u>' then
+    -- They remember the count in 'scroll', which Neovim resets when the height changes
+    if count ~= '' then vim.wo[edit.parent_win].scroll = math.min(count, height) end
+    count = math.min(vim.wo[edit.parent_win].scroll, cut_off and rows or height)
+  elseif cut_off and rows < height and vim.list_contains({ '<C-f>', '<PageDown>', '<S-Down>' }, key) then
+    -- The cell starts further down in the window, so its first page is shorter
+    count = math.max(edit.view.botline - 2, 1) + (vim.v.count1 - 1) * (height - 2)
+    key = '<C-e>'
+  end
+  show_view(edit, { height = height }, edit.view)
+  vim.cmd.normal({ args = { count .. vim.keycode(key) }, bang = true })
+  refresh_edit_window(state, 'page')
 end
 
 ---Keep the edit float aligned with the parent notebook window.
@@ -910,11 +1048,7 @@ function M.setup_window_sync(state)
     local wheel = '<ScrollWheel' .. direction .. '>'
     local function scroll_parent(count)
       if state.edit_state ~= edit or count == 0 then return end
-      local key = vim.api.nvim_replace_termcodes(scroll, true, false, true)
-      vim.api.nvim_win_call(edit.parent_win, function()
-        vim.cmd.normal({ args = { count .. key }, bang = true })
-      end)
-      refresh_edit_window(state, 'parent_cursor')
+      scroll_notebook(state, count .. scroll)
     end
     vim.keymap.set({ 'n', 'x' }, scroll, function() scroll_parent(vim.v.count1) end, opts)
     vim.keymap.set({ 'n', 'i', 'x' }, wheel, function()
@@ -923,7 +1057,8 @@ function M.setup_window_sync(state)
         return wheel
       end
       local rows = tonumber(vim.o.mousescroll:match('ver:(%d+)')) or 3
-      local count = rows * vim.v.count1
+      -- In Insert mode, v:count is that of an old command, such as the last scrolling
+      local count = rows * (vim.fn.mode():match('^[iR]') and 1 or vim.v.count1)
       vim.schedule(function()
         if state.edit_state == edit then scroll_parent(count) end
       end)
@@ -970,6 +1105,17 @@ function M.setup_window_sync(state)
     end,
   })
 
+  -- `zt` and the like move no cursor, and plugins for smooth scrolling turn events off
+  vim.api.nvim_create_autocmd('SafeState', {
+    group = group,
+    buffer = edit_buf,
+    callback = function()
+      if state.edit_state == edit and vim.api.nvim_get_current_win() == edit.win and get_changed_view(edit) then
+        refresh_or_close()
+      end
+    end,
+  })
+
   -- Diagnostics can make an automatic sign column appear without resizing the
   -- window. Refresh after they change so the overlay still matches the usable
   -- text width.
@@ -1001,6 +1147,27 @@ function M.setup_edit_keymaps(state)
   vim.keymap.set('n', '<Esc>', function()
     M.close(state)
   end, vim.tbl_extend('force', opts, { desc = 'Close edit float' }))
+
+  -- Not if the user has a mapping, such as `<C-d>zz` or one for smooth scrolling. follow_editor handles what that does.
+  local scroll_opts = vim.tbl_extend('force', opts, { desc = 'Scroll notebook' })
+  local function map_scroll(key, press)
+    for _, mode in ipairs({ 'n', 'x' }) do
+      local map = vim.fn.maparg(key, mode, false, true)
+      if vim.tbl_isempty(map) or map.desc == scroll_opts.desc then
+        vim.keymap.set(mode, key, press, scroll_opts)
+      end
+    end
+  end
+  for _, key in ipairs({ '<C-f>', '<C-b>', '<PageDown>', '<PageUp>', '<S-Down>', '<S-Up>', '<C-d>', '<C-u>', 'z^' }) do
+    map_scroll(key, function() scroll_page(state, key) end)
+  end
+  for _, key in ipairs({ 'zt', 'z<CR>', 'zz', 'z.', 'zb', 'z-' }) do
+    map_scroll(key, function()
+      -- A count is the line to go to
+      if vim.v.count > 0 then vim.cmd.normal({ args = { vim.v.count .. 'G' }, bang = true }) end
+      scroll_notebook(state, key)
+    end)
+  end
 
   -- Neovim's own ZZ skips the command line, where M.setup_sync waits for `:x`
   if vim.fn.maparg('ZZ', 'n') == '' then
@@ -1343,6 +1510,7 @@ function M.discard(state)
     return
   end
   state.edit_state = nil
+  vim.b[state.facade_buf].snacks_scroll = edit.snacks_scroll
   pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
   require('ipynb.lsp.diagnostics').clear_cell(edit.buf)
   if vim.api.nvim_buf_is_valid(edit.buf) then
@@ -1374,6 +1542,11 @@ function M.close(state)
 
   if facade_valid and vim.api.nvim_buf_is_valid(edit.buf) then
     sync_pending_edit(state, edit)
+    -- The callback for the last motion can still be pending as well
+    if return_to_parent and vim.api.nvim_get_current_buf() == edit.buf and vim.api.nvim_win_is_valid(edit.parent_win)
+        and vim.api.nvim_win_get_buf(edit.parent_win) == state.facade_buf then
+      follow_editor(edit)
+    end
     vim.bo[edit.buf].modified = false
     -- From here on nothing copies this buffer to the notebook, so nothing may be typed in it.
     vim.bo[edit.buf].modifiable = false
@@ -1383,7 +1556,10 @@ function M.close(state)
   state.edit_state = nil
   pcall(vim.api.nvim_del_augroup_by_name, edit_window_group_name(edit.buf))
   require('ipynb.lsp.diagnostics').clear_cell(edit.buf)
-  if facade_valid then vim.bo[state.facade_buf].modifiable = false end
+  if facade_valid then
+    vim.bo[state.facade_buf].modifiable = false
+    vim.b[state.facade_buf].snacks_scroll = edit.snacks_scroll
+  end
   if vim.api.nvim_win_is_valid(edit.win) then
     vim.api.nvim_win_close(edit.win, true)
   end
