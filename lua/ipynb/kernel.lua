@@ -418,7 +418,6 @@ local function handle_message(state, msg)
 
   elseif msg_type == "connection_back" then
     kernel.lost = nil
-    send_command(state, { action = "settle" })
     if msg.said_lost then
       vim.schedule(function()
         vim.notify("Connected to the kernel again", vim.log.levels.INFO)

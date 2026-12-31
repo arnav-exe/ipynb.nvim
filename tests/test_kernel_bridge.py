@@ -247,6 +247,42 @@ def test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it():
     assert not bridge.pending_executions, bridge.pending_executions
 
 
+def test_after_a_break_the_bridge_asks_until_it_hears_an_answer():
+    """The kernel can answer before it knows our new subscription, and then nobody hears it."""
+    bridge = new_bridge()
+    messages = []
+    bridge.send_message = messages.append
+    bridge.kernel_client = Mock()
+    bridge.connection_events = Mock(poll=Mock(return_value=0))
+    bridge.pending_executions["ended"] = {"cell_id": "ended", "in_break": True}
+
+    def ask(msg_id, waited):
+        """Let that many seconds pass, and send the question if there is one."""
+        messages.clear()
+        at, pause = bridge.ask_again
+        bridge.ask_again = (at - waited, pause)
+        bridge._follow_connection()
+        if {"type": "settle"} in messages:
+            bridge.kernel_client.kernel_info.return_value = msg_id
+            bridge.settle_executions()
+            return True
+
+    bridge._ask_to_settle()
+    assert not ask("too early", 0.1)
+    assert ask("first", 2), "It should ask again after a second"
+    assert not ask("too early", 1.1), "A long cell may be running, so it should ask less often"
+    assert ask("second", 2)
+    for msg_id in ("second", "third"):
+        for state in ("busy", "idle"):
+            bridge._handle_iopub_message({
+                "msg_type": "status", "content": {"execution_state": state}, "parent_header": {"msg_id": msg_id}, "header": {},
+            })
+        if msg_id == "second":
+            assert ask("third", 2)
+    assert {"type": "status", "state": "idle", "cell_id": "ended"} in messages, messages
+    assert bridge.ask_again is None and not bridge.pending_executions, bridge.pending_executions
+
+
 def test_bridge_ready():
     """Test that bridge starts and sends ready message."""
     bridge = KernelBridgeTest()
@@ -701,6 +737,7 @@ def run_all_tests():
         test_large_stderr_is_read_and_only_its_end_kept,
         test_failed_restart_says_which_command_failed,
         test_after_a_break_an_answer_that_overtakes_a_cell_does_not_end_it,
+        test_after_a_break_the_bridge_asks_until_it_hears_an_answer,
         test_bridge_ready,
         test_ping_pong,
         test_kernel_start,

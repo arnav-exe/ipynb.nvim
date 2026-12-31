@@ -63,6 +63,7 @@ class KernelBridge:
         self.seconds_lost = 0
         self.said_lost = False
         self.quiet_answers = 0
+        self.ask_again: Optional[tuple] = None  # when, and how long to wait after that
         self.connection_file_existed = False
         self.kernel_session: Optional[str] = None
         self.kernel_stderr = bytearray()
@@ -220,6 +221,7 @@ class KernelBridge:
             if recv_monitor_message(self.connection_events)["event"] == zmq.EVENT_DISCONNECTED:
                 self.lost_since = self.lost_since or time.monotonic()
                 self.quiet_answers = 0
+                self.ask_again = None
                 with self.executions_lock:
                     for info in self.pending_executions.values():
                         info["in_break"] = info["output_missing"] = True
@@ -232,7 +234,10 @@ class KernelBridge:
                     self._say_output_is_missing(info)
                 self.send_message({"type": "connection_back", "said_lost": self.said_lost})
                 self.said_lost = False
+                self._ask_to_settle()
 
+        if self.ask_again and time.monotonic() > self.ask_again[0]:
+            self._ask_to_settle(self.ask_again[1])
         if self.lost_since and not self.said_lost and time.monotonic() - self.lost_since > self.MAX_SECONDS_SILENT:
             self.said_lost = True
             self.send_message({"type": "connection_lost"})
@@ -249,6 +254,16 @@ class KernelBridge:
                     "text": f"[No connection to the kernel for {self.seconds_lost} s. Anything printed meanwhile is missing.]\n"
                 }
             })
+
+    def _ask_to_settle(self, seconds: float = 1):
+        """Have settle_executions called, and again if no answer is heard within that time.
+
+        The first answer is lost if the kernel gives it before our subscription
+        has reached it. But it can also be waiting for a long cell, so ask less
+        and less often.
+        """
+        self.ask_again = (time.monotonic() + seconds, 2 * seconds)
+        self.send_message({"type": "settle"})
 
     def settle_executions(self):
         """Ask the kernel something, to learn from the answer what we missed in a break."""
@@ -285,6 +300,7 @@ class KernelBridge:
 
     def _settle(self, msg_id: str, session: Optional[str]):
         """Handle the answer to settle_executions."""
+        self.ask_again = None
         restarted = self.kernel_session not in (None, session)
         self.kernel_session = session
         # What we sent before the break came over another connection, and
@@ -307,7 +323,7 @@ class KernelBridge:
                 self._say_output_is_missing(info)
                 self.send_message({"type": "status", "state": "idle", "cell_id": info["cell_id"]})
         if waiting:
-            self.send_message({"type": "settle"})
+            self._ask_to_settle()
 
     def _start_iopub_listener(self):
         """Start a thread to listen for iopub messages."""
@@ -503,7 +519,7 @@ class KernelBridge:
                     "code": code,
                     "has_user_expressions": bool(user_expressions)
                 }
-                if self.lost_since:
+                if self.lost_since or self.ask_again:  # not heard, or not for sure
                     self.pending_executions[msg_id]["output_missing"] = True
             self.send_message({
                 "type": "execute_request",
