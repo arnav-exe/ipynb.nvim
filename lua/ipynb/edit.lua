@@ -633,6 +633,10 @@ local function get_or_create_edit_buf(cell, lines)
         local edit = current_state.edit_state
         replace_buf_lines(args.buf, require('ipynb.io').from_facade_lines(
           vim.api.nvim_buf_get_lines(current_state.facade_buf, edit.start_line, edit.end_line + 1, false)))
+        -- Later, because Neovim still increases `changedtick`. Until the notebook has seen that, it does not follow the cursor.
+        vim.schedule(function()
+          if current_state.edit_state == edit then M.sync_edit(current_state) end
+        end)
       end
       -- Unloading the buffer, also with `:q!`, stopped its highlighting.
       pcall(vim.treesitter.start, args.buf)

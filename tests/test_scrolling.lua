@@ -525,6 +525,18 @@ for _, splitkeep in ipairs({ 'cursor', 'screen', 'topline' }) do
   end)
 end
 
+run_test('notebook_follows_the_cursor_after_reading_the_cell_again', function()
+  start()
+  open_tall(60)
+  for _, command in ipairs({ ':e!', ':e' }) do
+    press(command .. '<CR>')
+    for key, line in pairs({ G = 60, gg = 1 }) do
+      press(key)
+      h.assert_eq(view(command .. ' ' .. key).line, line, command .. ' ' .. key)
+    end
+  end
+end)
+
 -- Text in the order in which it is typed (issue #35)
 
 ---The text of the tall cell, in the notebook, the editor and the list of cells
