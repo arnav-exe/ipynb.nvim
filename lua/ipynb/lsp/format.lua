@@ -6,6 +6,7 @@ local M = {}
 
 local util = require('ipynb.lsp.util')
 local magics = require('ipynb.lsp.magics')
+local replace_lines = require('ipynb.lsp.cell_edits').replace_lines
 
 -- Answers of the server only fit the text that they were made for. Applying one after the user has
 -- typed something would overwrite it.
@@ -15,6 +16,18 @@ local CHANGED = 'Not formatted: the cell changed in the meantime'
 ---@param state NotebookState
 local function sync_edit(state)
   require('ipynb.edit').sync_edit(state, vim.fn.mode():match('^[iR]') ~= nil)
+end
+
+---Replace the lines of the cell that is being edited. Undo puts its cursor back.
+---@param state NotebookState
+---@param old string[]
+---@param new string[]
+local function replace_edit_lines(state, old, new)
+  local edit = state.edit_state --[[@as EditState]]
+  local cursor = vim.api.nvim_win_get_cursor(edit.win)
+  replace_lines(edit.buf, 0, old, new)
+  sync_edit(state)
+  edit.format_cursors[vim.fn.undotree(state.facade_buf).seq_cur] = cursor
 end
 
 ---@param state NotebookState
@@ -265,7 +278,7 @@ local function handle_range_format(ctx, method, params, handler, client, _req_bu
           if not state.edit_state or state.edit_state.buf ~= edit_buf then
             state.skip_sync = true
           end
-          vim.api.nvim_buf_set_lines(edit_buf, 0, -1, false, lines)
+          replace_edit_lines(state, old_lines, lines)
           state.skip_sync = false
         end
 
@@ -514,7 +527,7 @@ function M.format_cell(state, cell_idx, callback, join_tick)
         else
           require('ipynb.edit').end_undo_step(state) -- of text that is just being typed
         end
-        pcall(vim.api.nvim_buf_set_lines, state.facade_buf, current_start, current_end + 1, false,
+        pcall(replace_lines, state.facade_buf, current_start, io_mod.to_facade_lines(old_lines),
           io_mod.to_facade_lines(new_lines))
         folding.restore(state)
         if not in_edit_session then
@@ -526,7 +539,7 @@ function M.format_cell(state, cell_idx, callback, join_tick)
         -- Skip sync since we already updated facade above
         if state.edit_state and state.edit_state.buf == cell.edit_buf then
           state.skip_sync = true
-          vim.api.nvim_buf_set_lines(cell.edit_buf, 0, -1, false, new_lines)
+          replace_edit_lines(state, old_lines, new_lines)
           state.skip_sync = false
           vim.bo[cell.edit_buf].modified = false
         end

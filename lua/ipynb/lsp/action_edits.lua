@@ -149,7 +149,9 @@ function M.stage(state, doc, workspace, client, scratch, updates)
     local lines = staged[i]
     if lines then
       if doc.synthetic_eol and lines[#lines] == '' then table.remove(lines) end
-      lines = magics.unmask(state, vim.split(cell.source, '\n', { plain = true }), lines)
+      local old = vim.split(cell.source, '\n', { plain = true })
+      if not doc.quickfix then lines = magics.keep_semicolon(state, old, lines) end -- a quick fix can be about the `;`
+      lines = magics.unmask(state, old, lines)
       assert(lines, magics.REFUSED)
       if #lines == 0 then lines = { '' } end
       if table.concat(lines, '\n') ~= cell.source then updates[i] = lines end

@@ -402,5 +402,43 @@ h.run_test('range_formatting_stays_in_the_cell', function()
   end
 end)
 
+-- For all tests from here on: rules that are not on by default in every version of ruff
+h.close_all_notebooks()
+vim.lsp.config('ruff', { init_options = { settings = {
+  configuration = { ['unsafe-fixes'] = true, lint = { ['extend-select'] = { 'E703', 'F841' } } },
+} } })
+
+h.run_test('fix_all_keeps_the_semicolon_that_hides_a_value', function()
+  for _, name in ipairs({ 'fix_all', 'fix_all_at_once' }) do
+    assert_result(name, {
+      { 'f(1);', 'f(1);' },
+      { 'x = 1;\nf(x);  # comment;', 'x = 1\nf(x);  # comment;' },
+      { 'if x:\n    f(1);', 'if x:\n    f(1)' },
+      { 'f(1);\n%matplotlib inline', 'f(1)\n%matplotlib inline' },
+      { '%time f(1);', '%time f(1);' },
+      { '%%time\nf(1);', '%%time\nf(1);' },
+      { '%%bash\necho  1;', '%%bash\necho  1;' },
+    })
+    h.close_all_notebooks()
+  end
+
+  -- Unlike Fix All, a quick fix can be meant for just this
+  config.codeActions.ruff.quickfix = 'whole_notebook'
+  local state = open({ 'f(1);' })
+  h.assert_true(vim.wait(10000, function() return #vim.diagnostic.get(0, { lnum = 1 }) > 0 end), 'ruff should report the `;`')
+  vim.api.nvim_win_set_cursor(0, { 2, 4 })
+  vim.lsp.buf.code_action({ apply = true, filter = function(action) return action.title:find('Remove unnecessary semicolon') ~= nil end })
+  vim.wait(10000, function() return state.cells[1].source == 'f(1)' end, 10)
+  config.codeActions.ruff.quickfix = nil
+  h.assert_eq(state.cells[1].source, 'f(1)', 'After the quick fix')
+end)
+
+h.run_test('fix_all_keeps_the_indentation_of_a_magic', function()
+  assert_result('fix_all_at_once', {
+    { 'def f(a):\n    df = %sql  select 1\n    return a', 'def f(a):\n    %sql  select 1\n    return a' },
+    { 'def g():\n    if 1:\n        files = !ls\n    return 1', 'def g():\n    if 1:\n        !ls\n    return 1' },
+  })
+end)
+
 local success = h.summary()
 vim.cmd(success and 'qa!' or 'cq!')

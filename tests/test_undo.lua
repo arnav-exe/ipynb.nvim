@@ -521,6 +521,21 @@ h.run_test("deleted_cells_are_forgotten_when_undo_cannot_reach_them", function()
 	h.assert_eq(snapshot(), before)
 end)
 
+h.run_test("undolevels_of_a_notebook_stays_out_of_other_files", function()
+	local state = open_cells()
+	local global = vim.go.undolevels
+	h.feedkeys(":setlocal undolevels=5<CR>")
+	h.enter_cell(1)
+	make_change("changed")
+	h.exit_cell()
+	h.assert_eq(vim.go.undolevels, global, "After an edit")
+	require("ipynb.lsp.cell_edits").apply(state, { [2] = { "from a server" } })
+	h.assert_eq(vim.go.undolevels, global, "After an edit of a language server")
+	h.assert_eq(vim.bo[state.facade_buf].undolevels, 5)
+	h.undo()
+	h.undo()
+end)
+
 -- A failed reload keeps the notebook that is on screen, but Neovim has forgotten its undo steps too
 h.run_test("undo_works_as_usual_after_a_reload_that_succeeds_or_fails", function()
 	for _, breaks in ipairs({ false, true }) do

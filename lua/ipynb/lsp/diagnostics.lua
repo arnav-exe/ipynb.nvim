@@ -222,7 +222,8 @@ local answered_text
 ---@param client vim.lsp.Client
 local function pull(state, client)
   local method, shadow = 'textDocument/diagnostic', state.shadow_buf
-  if not client:supports_method(method, shadow) then return end
+  -- After `:%bwipeout`, its last change can be reported before it is there again
+  if not vim.api.nvim_buf_is_valid(shadow) or not client:supports_method(method, shadow) then return end
   local pulls = state.diagnostic_pulls
   local waiting = pulls[client.id]
   if waiting and client.requests[waiting.id] then

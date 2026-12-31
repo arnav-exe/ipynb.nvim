@@ -166,9 +166,12 @@ local function restore(line, hidden, edited, before)
   end
 
   if hidden.fixed and edited:match('^%s*') ~= line:match('^%s*') then return nil end
-  local start = edited:match('^(.-)%s*' .. literal(VALUE) .. '$')
-  if hidden.assigned then return start and start .. ' ' .. line:sub(hidden.assigned) end
-  start = edited:match('^(%s*)' .. literal(VALUE) .. '$')
+  local start = edited:match('^(%s*)' .. literal(VALUE) .. '$')
+  if hidden.assigned then
+    if start then return start .. line:sub(hidden.assigned) end -- it is not assigned any more
+    start = edited:match('^(.-)%s*' .. literal(VALUE) .. '$')
+    return start and start .. ' ' .. line:sub(hidden.assigned)
+  end
   return start and (hidden.rest and line or start .. command)
 end
 
@@ -282,10 +285,10 @@ local function code_end(lines)
 end
 
 ---Put back the `;` at the end of a cell, which hides the value of its last statement. In a Python file
----it has no meaning, so formatters remove it.
+---it has no meaning, so formatters and Fix All remove it.
 ---@param state NotebookState
 ---@param lines string[] The lines of the cell in the notebook
----@param edited string[] `M.mask(state, lines)` with the edits of the formatter (modified in place)
+---@param edited string[] `M.mask(state, lines)` with the edits of the server (modified in place)
 ---@return string[] edited
 function M.keep_semicolon(state, lines, edited)
   if state.shadow_lang ~= 'python' then return edited end
