@@ -173,8 +173,8 @@ local function keep_cursor(buf, group)
       -- To keep the last line in place, Neovim adds up the rows above it. Of an output above the first line it counts only the
       -- rows in view, but then shows all of them, so the cursor can end up below the window
       vim.fn.winrestview({ topline = math.min(view.topline + 1, view.lnum), topfill = 0 })
-      vim.fn.getwininfo(win) -- updates the last line
     end
+    vim.fn.getwininfo(win) -- updates the last line
     look(win)
     held = held or { win = win, scrolloff = vim.api.nvim_get_option_value('scrolloff', { scope = 'local', win = win }) }
     vim.api.nvim_set_option_value('scrolloff', 0, { scope = 'local', win = win })
