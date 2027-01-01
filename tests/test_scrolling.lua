@@ -649,6 +649,71 @@ run_test('cursor_moves_right_after_the_window_has_changed_its_height', function(
   no_error()
 end)
 
+-- While another window closes, the notebook's window has no 'scrolloff' for a moment. Nothing may keep that.
+local SAME_COMMAND = {
+  'only', 'only | vsplit', 'only | split', 'only | split | split', 'only | noautocmd vsplit', 'only | tab split', 'only | vnew',
+  'only | vsplit other.txt', 'only | vsplit other.txt | b one.ipynb', 'only | e other.txt | b one.ipynb', 'only | noautocmd b other.txt',
+  'only | noautocmd b other.txt | b one.ipynb', 'only | vsplit | only', 'only | vsplit | close', 'only | vsplit | wincmd p | close',
+  'only | noautocmd vsplit | noautocmd wincmd p | close', 'only | enew', 'only | e!', 'only | NoSuchCommand', 'close | close',
+  'only | tabnew | tabclose', 'bdelete! other.txt', 'only | help | only', 'only | lua error("x")', 'only | bdelete | e one.ipynb',
+  'only | lua vim.api.nvim_open_win(0, false, { split = "right" })', 'only | lua vim.api.nvim_open_win(0, true, { split = "below" })',
+  'only | lua vim.api.nvim_open_win(vim.fn.bufnr("other.txt"), false, { split = "right" })',
+  'only | lua vim.api.nvim_open_win(vim.fn.bufnr("other.txt"), false, { split = "right", noautocmd = true })',
+  'only | lua vim.api.nvim_open_win(0, false, { relative = "editor", row = 1, col = 1, width = 20, height = 5 })',
+}
+---The local values of 'scrolloff' in all windows after a command, and after the notebook has come back to each of them
+local function scrolloffs(splitkeep, own, before, command)
+  start(('vim.o.splitkeep, vim.o.scrolloff, vim.o.hidden = %q, 4, true'):format(splitkeep))
+  open({ { source = 'a = 1', outputs = rows(12) }, 'b = 1', { source = 'c = 1', outputs = rows(12) }, 'd = 1' })
+  lua([[
+    local own, before, command = ...
+    vim.api.nvim_set_option_value('scrolloff', own, { scope = 'local' })
+    vim.cmd(before)
+    vim.keymap.set('n', 'gz', function() pcall(vim.cmd, command) end)
+  ]], own, before, command)
+  settle()
+  press('gz')
+  local values = {}
+  for _ = 1, 2 do
+    table.insert(values, lua([[
+      return vim.tbl_map(function(win)
+        return { vim.fn.bufname(vim.api.nvim_win_get_buf(win)), vim.api.nvim_get_option_value('scrolloff', { scope = 'local', win = win }) }
+      end, vim.api.nvim_list_wins())
+    ]]))
+    lua([[for _, win in ipairs(vim.api.nvim_list_wins()) do vim.api.nvim_win_set_buf(win, vim.fn.bufnr('one.ipynb')) end]])
+    press('<C-w>w<C-w>p')
+  end
+  table.insert(values, lua('return vim.go.scrolloff'))
+  vim.fn.jobstop(child)
+  vim.fn.delete(dir, 'rf')
+  return values
+end
+
+for before, owns in pairs({
+  ['topleft new other.txt | wincmd p'] = { -1, 7, 0 }, ['botright new other.txt | wincmd p'] = { -1 },
+  ['split | botright new other.txt | 1wincmd w'] = { -1, 7 },
+}) do
+  for _, own in ipairs(owns) do
+    run_test(('scrolloff_is_as_usual_after_another_window_has_closed local=%d %s'):format(own, before), function()
+      for _, command in ipairs(SAME_COMMAND) do
+        -- With `cursor`, the plugin does not have to do anything
+        assert_same(scrolloffs('screen', own, before, command), scrolloffs('cursor', own, before, command), command)
+      end
+    end)
+  end
+end
+
+run_test('scrolloff_that_a_person_sets_while_a_window_closes_stays', function()
+  open_mixed('screen', 4)
+  for command, value in pairs({ ['only | setlocal scrolloff=2'] = 2, ['only | vsplit | setlocal scrolloff=3'] = 3 }) do
+    press(':botright new<CR>')
+    press('<C-w>p')
+    press(':' .. command .. '<CR>')
+    h.assert_eq(lua("return vim.api.nvim_get_option_value('scrolloff', { scope = 'local' })"), value, command)
+    press(':only<CR>:setlocal scrolloff=-1<CR>')
+  end
+end)
+
 -- One of these lines is where Neovim would put the cursor if nobody had moved it
 run_test('jump_in_the_command_that_opens_a_window_or_changes_the_screen_counts', function()
   open_mixed('screen', 4)

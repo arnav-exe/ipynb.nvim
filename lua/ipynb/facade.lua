@@ -90,7 +90,8 @@ end
 local function keep_cursor(buf, group)
   local seen = {} -- Each window with the notebook before Neovim could move the cursor
   local left -- The window that was left last
-  local held -- The current window and its own 'scrolloff', while another window closes
+  local held = {} -- Windows that still have to get their own 'scrolloff' back (see hold)
+  local copied -- The value for windows that are split off meanwhile, and the windows that were there before
 
   local function look(win)
     local current = win == vim.api.nvim_get_current_win()
@@ -176,19 +177,34 @@ local function keep_cursor(buf, group)
     end
     vim.fn.getwininfo(win) -- updates the last line
     look(win)
-    held = held or { win = win, scrolloff = vim.api.nvim_get_option_value('scrolloff', { scope = 'local', win = win }) }
+    if vim.wo[win].scrolloff == 0 then return end
+    held[win] = vim.api.nvim_get_option_value('scrolloff', { scope = 'local', win = win })
+    copied = { scrolloff = held[win], wins = vim.api.nvim_list_wins() }
     vim.api.nvim_set_option_value('scrolloff', 0, { scope = 'local', win = win })
   end
 
   local function release()
-    if held and vim.api.nvim_win_is_valid(held.win) then
-      vim.api.nvim_set_option_value('scrolloff', held.scrolloff, { scope = 'local', win = held.win })
+    if copied then
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if not vim.tbl_contains(copied.wins, win) then held[win] = copied.scrolloff end
+      end
+      copied = nil
     end
-    held = nil
+    for win, scrolloff in pairs(held) do
+      local valid, scope = vim.api.nvim_win_is_valid(win), { scope = 'local', win = win }
+      local shown = valid and vim.api.nvim_win_get_buf(win) == buf
+      if shown and vim.api.nvim_get_option_value('scrolloff', scope) == 0 then
+        vim.api.nvim_set_option_value('scrolloff', scrolloff, scope)
+      end
+      -- In a window with another buffer, Neovim brings the 0 back together with the notebook. So wait for that.
+      if shown or not valid then held[win] = nil end
+    end
   end
 
   vim.api.nvim_create_autocmd('WinClosed', { group = group, callback = hold })
+  -- As soon as possible: before the window gets another buffer, and when a window is split off. That one has a copy.
   vim.api.nvim_create_autocmd('BufLeave', { group = group, buffer = buf, callback = release })
+  vim.api.nvim_create_autocmd('WinNew', { group = group, callback = release })
 
   vim.api.nvim_create_autocmd({ 'WinEnter', 'TabEnter', 'VimResized' }, {
     group = group,
@@ -203,10 +219,10 @@ local function keep_cursor(buf, group)
   vim.api.nvim_create_autocmd({ 'CursorMoved', 'WinResized', 'SafeState' }, {
     group = group,
     callback = function(args)
-      if vim.api.nvim_get_current_buf() ~= buf then return end
-      if args.event == 'CursorMoved' then put_back_from_edge() end
+      local current = vim.api.nvim_get_current_buf() == buf
+      if current and args.event == 'CursorMoved' then put_back_from_edge() end
       release()
-      look(vim.api.nvim_get_current_win())
+      if current then look(vim.api.nvim_get_current_win()) end
     end,
   })
 
