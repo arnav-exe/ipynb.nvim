@@ -649,6 +649,34 @@ run_test('cursor_moves_right_after_the_window_has_changed_its_height', function(
   no_error()
 end)
 
+-- One of these lines is where Neovim would put the cursor if nobody had moved it
+run_test('jump_in_the_command_that_opens_a_window_or_changes_the_screen_counts', function()
+  open_mixed('screen', 4)
+  for _, place in ipairs({ 'gg3]]zb', 'gg4]]zb', 'gg6]]zb' }) do
+    for distance = -9, 9 do
+      press(place)
+      local line = position()[1] + distance
+      for _, keys in ipairs({ ':%d | botright new<CR>', ':exe "normal! %dG" | botright new<CR>', ':%d | copen<CR>', ':set lines=26 | %d<CR>' }) do
+        press(place)
+        press(keys:format(line))
+        h.assert_eq(lua('return vim.fn.line(".", vim.fn.bufwinid("one.ipynb"))'), line, place .. ' ' .. keys:format(line))
+        press(':exe bufwinnr("one.ipynb") .. "wincmd w" | only<CR>')
+        set_lines(40)()
+      end
+    end
+  end
+  no_error()
+end)
+
+run_test('last_jump_is_still_known_after_the_window_has_changed_its_height', function()
+  open_mixed('screen', 4)
+  press('50G20Gzb')
+  for _, change in ipairs({ set_lines(20), set_lines(40) }) do change() end
+  h.assert_eq(position()[1], 20)
+  press("''")
+  h.assert_eq(position()[1], 50)
+end)
+
 run_test('no_events_when_only_the_screen_gets_lower', function()
   open_mixed('screen', 4)
   press('gg4]]')

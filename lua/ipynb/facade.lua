@@ -103,34 +103,48 @@ local function keep_cursor(buf, group)
     }
   end
 
-  local function put_back()
+  ---@param checked boolean|nil Whether the caller is sure that Neovim has moved the cursor. Only if not in the middle of a command
+  ---@return boolean
+  local function put_back(checked)
     local win = vim.api.nvim_get_current_win()
     local before = seen[win] or seen[left] -- A new window has the cursor of the one that was split
-    if not before or vim.api.nvim_win_get_cursor(win)[1] == before.cursor[1] then return false end
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    if not before or cursor[1] == before.cursor[1] then return false end
     -- Neovim sets this mark before it moves the cursor
     local mark = vim.fn.getpos("''")
     if mark[2] ~= before.cursor[1] or mark[3] ~= before.cursor[2] + 1 then return false end
+    if not checked then
+      -- A jump sets the mark as well, for example in `:vimgrep /x/ % | new`. But only Neovim's own move also makes it the
+      -- previous mark. Neovim goes back to that one after a command that ends on the mark.
+      vim.fn.winrestview({ col = 0 }) -- the line can be shorter than the old one
+      vim.fn.setpos("''", vim.fn.getpos('.'))
+      vim.cmd.normal({ vim.keycode('<Ignore>'), bang = true })
+      checked = vim.deep_equal(vim.fn.getpos("''"), mark)
+      vim.fn.setpos("''", mark)
+      if not checked then
+        vim.fn.winrestview({ col = cursor[2] })
+        return false
+      end
+    end
     vim.fn.winrestview({ lnum = before.cursor[1], col = before.cursor[2] })
     if before.mark then vim.fn.setpos("''", before.mark) end
     return true
   end
 
-  ---The same after a command that has changed the height of the current window. It can also have jumped somewhere, as in
-  ---`:vimgrep /x/ % | new`. So only if the old line is too close to an edge, and the new one is where Neovim puts the cursor.
-  ---@param scrolled boolean Whether Neovim has scrolled to the cursor since then
-  local function put_back_from_edge(scrolled)
+  ---The same after a command such as `:resize`. Only if the old line is too close to an edge, and the new one is where Neovim
+  ---puts the cursor then. That is known if the first line was the same as before.
+  local function put_back_from_edge()
     local win = vim.api.nvim_get_current_win()
     local before, height = seen[win], vim.api.nvim_win_get_height(win)
-    if not before or before.height == height then return end
-    local old, view, info = before.cursor[1], vim.fn.winsaveview(), vim.fn.getwininfo(win)[1]
-    if view.lnum == old or before.mark and before.mark[2] == old then return end
-    local top, bottom = info.topline, info.botline
-    if scrolled then -- Look at what Neovim has seen, if it is known: the same first line as before
-      if not before.view or before.row ~= vim.api.nvim_win_get_position(win)[1] and vim.o.splitkeep ~= 'topline' then return end
-      top = before.view.topline
-      vim.fn.winrestview({ topline = top, topfill = before.view.topfill })
-      bottom = before.view.topfill < height and vim.fn.getwininfo(win)[1].botline or top
+    if not before or before.height == height or not before.view
+        or before.row ~= vim.api.nvim_win_get_position(win)[1] and vim.o.splitkeep ~= 'topline' then
+      return
     end
+    local old, view = before.cursor[1], vim.fn.winsaveview()
+    if view.lnum == old or before.mark and before.mark[2] == old then return end
+    local top = before.view.topline
+    vim.fn.winrestview({ topline = top, topfill = before.view.topfill })
+    local bottom = before.view.topfill < height and vim.fn.getwininfo(win)[1].botline or top
     local half = math.floor(height / 2)
     local offset = math.min(half, vim.wo.scrolloff)
     for _ = 1, offset do -- A closed fold counts as one line
@@ -139,7 +153,7 @@ local function keep_cursor(buf, group)
       if vim.fn.foldclosed(bottom) > 0 then bottom = vim.fn.foldclosed(bottom) end
     end
     local at_edge = old < top and view.lnum == (offset == half and bottom or top) or old > bottom and view.lnum == bottom
-    if not (at_edge and put_back()) and scrolled then vim.fn.winrestview(view) end
+    if not (at_edge and put_back(true)) then vim.fn.winrestview(view) end
   end
 
   ---The current window gets the rows of one that is closed. Without 'scrolloff', Neovim moves its cursor only if the line is no
@@ -176,7 +190,7 @@ local function keep_cursor(buf, group)
   vim.api.nvim_create_autocmd('WinClosed', { group = group, callback = hold })
   vim.api.nvim_create_autocmd('BufLeave', { group = group, buffer = buf, callback = release })
 
-  vim.api.nvim_create_autocmd({ 'WinEnter', 'TabEnter' }, {
+  vim.api.nvim_create_autocmd({ 'WinEnter', 'TabEnter', 'VimResized' }, {
     group = group,
     buffer = buf,
     callback = function()
@@ -185,21 +199,12 @@ local function keep_cursor(buf, group)
     end,
   })
 
-  vim.api.nvim_create_autocmd('VimResized', {
-    group = group,
-    buffer = buf,
-    callback = function()
-      -- Not after `:50 | set lines=20`, but if nothing has run since Neovim was idle
-      if vim.fn.state('S') == '' then put_back() end
-    end,
-  })
-
   -- After each command, also while more keys are waiting. SafeState comes only when Neovim is idle.
   vim.api.nvim_create_autocmd({ 'CursorMoved', 'WinResized', 'SafeState' }, {
     group = group,
     callback = function(args)
       if vim.api.nvim_get_current_buf() ~= buf then return end
-      if args.event == 'CursorMoved' then put_back_from_edge(true) end
+      if args.event == 'CursorMoved' then put_back_from_edge() end
       release()
       look(vim.api.nvim_get_current_win())
     end,
@@ -209,7 +214,7 @@ local function keep_cursor(buf, group)
   vim.api.nvim_create_autocmd('WinLeave', {
     group = group,
     callback = function()
-      if vim.api.nvim_get_current_buf() == buf then put_back_from_edge(false) end
+      if vim.api.nvim_get_current_buf() == buf then put_back() end
       release()
       left = vim.api.nvim_get_current_win()
       local before = seen
