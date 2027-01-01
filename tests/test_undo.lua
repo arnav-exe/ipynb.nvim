@@ -638,26 +638,26 @@ for name, keys in pairs({ cut = "dd", add = "\\kb<Esc>", move = "<M-j>", convert
 end
 
 -- Such as those that indent-blankline.nvim shows as guides. It looks at them again only when the cursor moves.
-h.run_test("marks_in_the_line_of_the_cursor_stay_there_when_a_cell_is_added_below", function()
+h.run_test("marks_in_the_line_of_the_cursor_stay_there_when_a_cell_is_added", function()
 	open_cells({ code("a", "x = 1"), code("b", "def f(a):\n    return a"), code("c", "first = 1\nsecond = 2") })
 	local buf, line = h.get_state().facade_buf, h.get_all_cell_ranges()[2].content_start + 2
 	h.assert_eq(vim.fn.getline(line), "    return a")
 	local ns = vim.api.nvim_create_namespace("test_marks")
 	vim.api.nvim_buf_set_extmark(buf, ns, line - 1, 0, {})
 	local function mark()
-		return vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})[1][2] + 1
+		return vim.fn.getbufline(buf, vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})[1][2] + 1)[1]
 	end
-	for _, keys in ipairs({ "\\kb<Esc>", "yyp" }) do
+	for _, keys in ipairs({ "\\kb<Esc>", "yyp", "\\ka<Esc>" }) do
 		vim.api.nvim_win_set_cursor(0, { line, 4 })
 		h.feedkeys(keys)
 		h.exit_cell()
 		h.assert_eq(#h.get_state().cells, 4, keys)
-		h.assert_eq(mark(), line, "After " .. keys)
+		h.assert_eq(mark(), "    return a", "After " .. keys)
 		h.undo()
-		h.assert_eq(mark(), line, "After undoing " .. keys)
+		h.assert_eq(mark(), "    return a", "After undoing " .. keys)
 		h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], line, "The cursor should be back after undoing " .. keys)
 		h.redo()
-		h.assert_eq(mark(), line, "After redoing " .. keys)
+		h.assert_eq(mark(), "    return a", "After redoing " .. keys)
 		h.undo()
 	end
 end)

@@ -525,6 +525,231 @@ for _, splitkeep in ipairs({ 'cursor', 'screen', 'topline' }) do
   end)
 end
 
+-- In Notebook mode, Neovim itself moves the cursor of a window that has changed its height. It counts lines of the buffer, and
+-- not the rows of outputs, so it went to another cell (issue #220)
+
+local HEIGHTS = { 3, 0, 25, 12, 40, 1, 8, 30, 0, 12 }
+local PLACES = { 'gg', 'gg]]j', 'gg2]]$', 'gg3]]zt', 'gg4]]zb', 'gg6]]jzz', 'gg8]]zt', 'G' }
+
+local function open_mixed(splitkeep, scrolloff)
+  start(('vim.o.splitkeep, vim.o.scrolloff, vim.o.lines = %q, %d, 40'):format(splitkeep, scrolloff))
+  local cells = {}
+  for i, height in ipairs(HEIGHTS) do cells[i] = { source = 'a = 1\nb = 1\nc = 1', outputs = height > 0 and rows(height) or {} } end
+  open(cells)
+end
+
+---The line and column of the cursor, and the column for `j` and `k`
+local function position()
+  return lua('local v = vim.fn.winsaveview() return { v.lnum, v.col, v.curswant }')
+end
+
+local function set_lines(count)
+  return function()
+    lua('vim.o.lines = ...', count)
+    settle()
+  end
+end
+
+-- After each step in the notebook, the cursor has to be where it was
+local WAYS = {
+  ['a lower screen'] = { set_lines(26), set_lines(14), set_lines(40) },
+  ['a window below'] = { ':botright 12new<CR>', '<C-w>p', ':only<CR>' },
+  ['help'] = { ':help<CR>', ':q<CR>' },
+  ['help and back'] = { ':help<CR>', '<C-w>p' },
+  ['the quickfix window'] = { ':copen<CR>', '<C-w>p', ':cclose<CR>' },
+  ['a terminal'] = { ':botright 12split | terminal<CR>', ':bd!<CR>' },
+  ['two windows'] = { ':split<CR>', '<C-w>w', set_lines(30), '<C-w>w', set_lines(40), ':q<CR>' },
+  ['a tab'] = { ':tab split<CR>', set_lines(24), 'gt', set_lines(40), ':tabclose<CR>' },
+}
+for _, case in ipairs({ { 'cursor', 4 }, { 'screen', 0 }, { 'screen', 4 }, { 'screen', 999 }, { 'topline', 8 } }) do
+  run_test(('cursor_stays_when_the_window_changes_its_height splitkeep=%s scrolloff=%d'):format(unpack(case)), function()
+    open_mixed(unpack(case))
+    for way, steps in vim.spairs(WAYS) do
+      for _, place in ipairs(PLACES) do
+        press(place .. ':clearjumps<CR>')
+        local before = position()
+        for _, step in ipairs(steps) do
+          if type(step) == 'string' then press(step) else step() end
+          if lua('return vim.bo.filetype') == 'ipynb' then
+            assert_same(position(), before, ('%s, %s, after %s'):format(way, place, type(step) == 'string' and step or 'another height'))
+          end
+        end
+        h.assert_true(lua('return #vim.fn.getjumplist()[1]') <= 1, way .. ', ' .. place .. ': jumps')
+        assert_same(lua([[return { vim.o.scrolloff, vim.api.nvim_get_option_value('scrolloff', { scope = 'local' }) }]]),
+          { case[2], -1 }, way .. ", " .. place .. ": 'scrolloff'")
+        press(':only<CR>')
+      end
+    end
+    no_error()
+  end)
+end
+
+run_test('cursor_that_a_command_moved_stays_there_when_the_window_changes_its_height', function()
+  open_mixed('screen', 4)
+  lua('vim.fn.setqflist({ { bufnr = vim.api.nvim_get_current_buf(), lnum = 50 } })')
+  for name, steps in vim.spairs({
+    ['jump and open'] = { ':50 | copen<CR>', '<C-w>p' },
+    ['jump and split'] = { ':50 | split<CR>' },
+    ['open, back, close and jump'] = { ':copen<CR>', '<C-w>p', ':cclose | 50<CR>' },
+    ['resize and jump, typed ahead'] = { ':resize 14<CR>:50<CR>' },
+    ['jump, close'] = { ':copen<CR>', '<C-w>p', ':50 | cclose<CR>' },
+    ['quickfix'] = { ':copen<CR>', '<CR>', ':cclose<CR>' },
+    ['quickfix at once'] = { ':copen<CR>', ':.cc | cclose<CR>' },
+    ['another window'] = { ':help<CR>', ":call win_execute(win_getid(winnr('#')), '50')<CR>", ':q<CR>' },
+    ['a higher screen'] = { set_lines(24), '50G', set_lines(40) },
+  }) do
+    press('gg3]]')
+    for _, step in ipairs(steps) do
+      if type(step) == 'string' then press(step) else step() end
+    end
+    h.assert_eq(position()[1], 50, name)
+    press(':only<CR>')
+  end
+  no_error()
+end)
+
+-- Keys that are typed ahead, and one command that changes the window and also moves the cursor: Neovim is not idle in between
+run_test('cursor_moves_right_after_the_window_has_changed_its_height', function()
+  open_mixed('screen', 4)
+  lua([[
+    vim.keymap.set('n', 'g1', '<C-w>ojj')
+    vim.keymap.set('n', 'g2', '<Cmd>only<CR><Cmd>normal! 2j<CR>')
+    vim.keymap.set('n', 'g3', function()
+      vim.cmd.only()
+      vim.api.nvim_win_set_cursor(0, { vim.fn.line('.') + 2, 0 })
+    end)
+    vim.fn.setreg('q', vim.keycode(':only<CR>jj'))
+  ]])
+  for _, other in ipairs({ ':topleft new<CR>', ':botright 12new<CR>' }) do
+    for _, place in ipairs({ 'gg]]', 'gg2]]zt', 'gg3]]zt', 'gg4]]', 'gg4]]zb', 'gg6]]zz', 'gg8]]zb' }) do
+      local function go(keys)
+        press(':only<CR>')
+        press(place)
+        press(other)
+        press('<C-w>p')
+        press(keys)
+        return position()[1]
+      end
+      local start = go('<Esc>')
+      h.assert_eq(go('<C-w>o'), start, ('%s, %s, <C-w>o'):format(other, place))
+      for _, keys in ipairs({
+        'g1', 'g2', 'g3', '@q', '<C-w>o2j', ':only<CR>:+2<CR>', ':only | normal! 2j<CR>', ':only | +2<CR>',
+        [[:call feedkeys("\<lt>C-w>ojj")<CR>]], [[:call feedkeys("\<lt>C-w>ojj", "x")<CR>]], [[:call feedkeys("\<lt>C-w>ojj", "nt")<CR>]],
+      }) do
+        h.assert_eq(go(keys), start + 2, ('%s, %s, %s'):format(other, place, keys))
+      end
+      for _, distance in ipairs({ -7, -4, -3, -2, -1, 0, 1, 2, 4, 7 }) do
+        local line = math.max(start + distance, 1)
+        for _, keys in ipairs({ '<C-w>o%dG', ':only<CR>:%d<CR>', ':only | %d<CR>', '<Cmd>only | %d<CR>', ':lua vim.cmd.only() vim.api.nvim_win_set_cursor(0, { %d, 0 })<CR>' }) do
+          h.assert_eq(go(keys:format(line)), line, ('%s, %s, %s'):format(other, place, keys:format(line)))
+        end
+      end
+    end
+  end
+  no_error()
+end)
+
+-- While another window closes, the notebook's window has no 'scrolloff' for a moment. Nothing may keep that.
+local SAME_COMMAND = {
+  'only', 'only | vsplit', 'only | split', 'only | split | split', 'only | noautocmd vsplit', 'only | tab split', 'only | vnew',
+  'only | vsplit other.txt', 'only | vsplit other.txt | b one.ipynb', 'only | e other.txt | b one.ipynb', 'only | noautocmd b other.txt',
+  'only | noautocmd b other.txt | b one.ipynb', 'only | vsplit | only', 'only | vsplit | close', 'only | vsplit | wincmd p | close',
+  'only | noautocmd vsplit | noautocmd wincmd p | close', 'only | enew', 'only | e!', 'only | NoSuchCommand', 'close | close',
+  'only | tabnew | tabclose', 'bdelete! other.txt', 'only | help | only', 'only | lua error("x")', 'only | bdelete | e one.ipynb',
+  'only | lua vim.api.nvim_open_win(0, false, { split = "right" })', 'only | lua vim.api.nvim_open_win(0, true, { split = "below" })',
+  'only | lua vim.api.nvim_open_win(vim.fn.bufnr("other.txt"), false, { split = "right" })',
+  'only | lua vim.api.nvim_open_win(vim.fn.bufnr("other.txt"), false, { split = "right", noautocmd = true })',
+  'only | lua vim.api.nvim_open_win(0, false, { relative = "editor", row = 1, col = 1, width = 20, height = 5 })',
+}
+---The local values of 'scrolloff' in all windows after a command, and after the notebook has come back to each of them
+local function scrolloffs(splitkeep, own, before, command)
+  start(('vim.o.splitkeep, vim.o.scrolloff, vim.o.hidden = %q, 4, true'):format(splitkeep))
+  open({ { source = 'a = 1', outputs = rows(12) }, 'b = 1', { source = 'c = 1', outputs = rows(12) }, 'd = 1' })
+  lua([[
+    local own, before, command = ...
+    vim.api.nvim_set_option_value('scrolloff', own, { scope = 'local' })
+    vim.cmd(before)
+    vim.keymap.set('n', 'gz', function() pcall(vim.cmd, command) end)
+  ]], own, before, command)
+  settle()
+  press('gz')
+  local values = {}
+  for _ = 1, 2 do
+    table.insert(values, lua([[
+      return vim.tbl_map(function(win)
+        return { vim.fn.bufname(vim.api.nvim_win_get_buf(win)), vim.api.nvim_get_option_value('scrolloff', { scope = 'local', win = win }) }
+      end, vim.api.nvim_list_wins())
+    ]]))
+    lua([[for _, win in ipairs(vim.api.nvim_list_wins()) do vim.api.nvim_win_set_buf(win, vim.fn.bufnr('one.ipynb')) end]])
+    press('<C-w>w<C-w>p')
+  end
+  table.insert(values, lua('return vim.go.scrolloff'))
+  vim.fn.jobstop(child)
+  vim.fn.delete(dir, 'rf')
+  return values
+end
+
+for before, owns in pairs({
+  ['topleft new other.txt | wincmd p'] = { -1, 7, 0 }, ['botright new other.txt | wincmd p'] = { -1 },
+  ['split | botright new other.txt | 1wincmd w'] = { -1, 7 },
+}) do
+  for _, own in ipairs(owns) do
+    run_test(('scrolloff_is_as_usual_after_another_window_has_closed local=%d %s'):format(own, before), function()
+      for _, command in ipairs(SAME_COMMAND) do
+        -- With `cursor`, the plugin does not have to do anything
+        assert_same(scrolloffs('screen', own, before, command), scrolloffs('cursor', own, before, command), command)
+      end
+    end)
+  end
+end
+
+run_test('scrolloff_that_a_person_sets_while_a_window_closes_stays', function()
+  open_mixed('screen', 4)
+  for command, value in pairs({ ['only | setlocal scrolloff=2'] = 2, ['only | vsplit | setlocal scrolloff=3'] = 3 }) do
+    press(':botright new<CR>')
+    press('<C-w>p')
+    press(':' .. command .. '<CR>')
+    h.assert_eq(lua("return vim.api.nvim_get_option_value('scrolloff', { scope = 'local' })"), value, command)
+    press(':only<CR>:setlocal scrolloff=-1<CR>')
+  end
+end)
+
+-- One of these lines is where Neovim would put the cursor if nobody had moved it
+run_test('jump_in_the_command_that_opens_a_window_or_changes_the_screen_counts', function()
+  open_mixed('screen', 4)
+  for _, place in ipairs({ 'gg3]]zb', 'gg4]]zb', 'gg6]]zb' }) do
+    for distance = -9, 9 do
+      press(place)
+      local line = position()[1] + distance
+      for _, keys in ipairs({ ':%d | botright new<CR>', ':exe "normal! %dG" | botright new<CR>', ':%d | copen<CR>', ':set lines=26 | %d<CR>' }) do
+        press(place)
+        press(keys:format(line))
+        h.assert_eq(lua('return vim.fn.line(".", vim.fn.bufwinid("one.ipynb"))'), line, place .. ' ' .. keys:format(line))
+        press(':exe bufwinnr("one.ipynb") .. "wincmd w" | only<CR>')
+        set_lines(40)()
+      end
+    end
+  end
+  no_error()
+end)
+
+run_test('last_jump_is_still_known_after_the_window_has_changed_its_height', function()
+  open_mixed('screen', 4)
+  press('50G20Gzb')
+  for _, change in ipairs({ set_lines(20), set_lines(40) }) do change() end
+  h.assert_eq(position()[1], 20)
+  press("''")
+  h.assert_eq(position()[1], 50)
+end)
+
+run_test('no_events_when_only_the_screen_gets_lower', function()
+  open_mixed('screen', 4)
+  press('gg4]]')
+  lua([[vim.g.moved = 0 vim.api.nvim_create_autocmd('CursorMoved', { callback = function() vim.g.moved = vim.g.moved + 1 end })]])
+  set_lines(20)()
+  h.assert_eq(lua('return vim.g.moved'), 0, 'the cursor did not move')
+end)
+
 run_test('notebook_follows_the_cursor_after_reading_the_cell_again', function()
   start()
   open_tall(60)

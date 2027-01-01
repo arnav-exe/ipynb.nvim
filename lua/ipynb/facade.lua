@@ -81,6 +81,168 @@ local function setup_window_options(buf, group)
   })
 end
 
+---Keep the cursor on its line when a window with the notebook changes its height. Unless 'splitkeep' is `cursor`, Neovim
+---moves it 'scrolloff' lines away from the edge (win_fix_cursor() in its window.c): at once in the current window, and in
+---others when they are entered. It does not count the rows of outputs, so that line can be in another cell. The cursor is only
+---put back if it is certain that Neovim has moved it. A person's motion always counts.
+---@param buf number Facade buffer
+---@param group number
+local function keep_cursor(buf, group)
+  local seen = {} -- Each window with the notebook before Neovim could move the cursor
+  local left -- The window that was left last
+  local held = {} -- Windows that still have to get their own 'scrolloff' back (see hold)
+  local copied -- The value for windows that are split off meanwhile, and the windows that were there before
+
+  local function look(win)
+    local current = win == vim.api.nvim_get_current_win()
+    seen[win] = {
+      cursor = vim.api.nvim_win_get_cursor(win),
+      height = vim.api.nvim_win_get_height(win),
+      row = vim.api.nvim_win_get_position(win)[1],
+      view = current and vim.fn.winsaveview() or nil,
+      mark = current and vim.fn.getpos("''") or seen[win] and seen[win].mark,
+    }
+  end
+
+  ---@param checked boolean|nil Whether the caller is sure that Neovim has moved the cursor. Only if not in the middle of a command
+  ---@return boolean
+  local function put_back(checked)
+    local win = vim.api.nvim_get_current_win()
+    local before = seen[win] or seen[left] -- A new window has the cursor of the one that was split
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    if not before or cursor[1] == before.cursor[1] then return false end
+    -- Neovim sets this mark before it moves the cursor
+    local mark = vim.fn.getpos("''")
+    if mark[2] ~= before.cursor[1] or mark[3] ~= before.cursor[2] + 1 then return false end
+    if not checked then
+      -- A jump sets the mark as well, for example in `:vimgrep /x/ % | new`. But only Neovim's own move also makes it the
+      -- previous mark. Neovim goes back to that one after a command that ends on the mark.
+      vim.fn.winrestview({ col = 0 }) -- the line can be shorter than the old one
+      vim.fn.setpos("''", vim.fn.getpos('.'))
+      vim.cmd.normal({ vim.keycode('<Ignore>'), bang = true })
+      checked = vim.deep_equal(vim.fn.getpos("''"), mark)
+      vim.fn.setpos("''", mark)
+      if not checked then
+        vim.fn.winrestview({ col = cursor[2] })
+        return false
+      end
+    end
+    vim.fn.winrestview({ lnum = before.cursor[1], col = before.cursor[2] })
+    if before.mark then vim.fn.setpos("''", before.mark) end
+    return true
+  end
+
+  ---The same after a command such as `:resize`. Only if the old line is too close to an edge, and the new one is where Neovim
+  ---puts the cursor then. That is known if the first line was the same as before.
+  local function put_back_from_edge()
+    local win = vim.api.nvim_get_current_win()
+    local before, height = seen[win], vim.api.nvim_win_get_height(win)
+    if not before or before.height == height or not before.view
+        or before.row ~= vim.api.nvim_win_get_position(win)[1] and vim.o.splitkeep ~= 'topline' then
+      return
+    end
+    local old, view = before.cursor[1], vim.fn.winsaveview()
+    if view.lnum == old or before.mark and before.mark[2] == old then return end
+    local top = before.view.topline
+    vim.fn.winrestview({ topline = top, topfill = before.view.topfill })
+    local bottom = before.view.topfill < height and vim.fn.getwininfo(win)[1].botline or top
+    local half = math.floor(height / 2)
+    local offset = math.min(half, vim.wo.scrolloff)
+    for _ = 1, offset do -- A closed fold counts as one line
+      top = math.max(top, vim.fn.foldclosedend(top)) + 1
+      bottom = math.max(bottom - 1, 1)
+      if vim.fn.foldclosed(bottom) > 0 then bottom = vim.fn.foldclosed(bottom) end
+    end
+    local at_edge = old < top and view.lnum == (offset == half and bottom or top) or old > bottom and view.lnum == bottom
+    if not (at_edge and put_back(true)) then vim.fn.winrestview(view) end
+  end
+
+  ---The current window gets the rows of one that is closed. Without 'scrolloff', Neovim moves its cursor only if the line is no
+  ---longer in view, so it is not necessary to find out who has moved it.
+  local function hold(args)
+    local win, closing = vim.api.nvim_get_current_win(), tonumber(args.match)
+    if win == closing or vim.api.nvim_win_get_buf(win) ~= buf or vim.o.splitkeep == 'cursor'
+        or vim.api.nvim_win_get_config(closing).relative ~= ''
+        or vim.api.nvim_win_get_tabpage(closing) ~= vim.api.nvim_get_current_tabpage() then
+      return
+    end
+    vim.fn.winline() -- scrolls to the cursor, if the same command has moved it before, as in `:50 | only`
+    local view = vim.fn.winsaveview()
+    local first = { start_row = view.topline - 1, end_row = view.topline - 1 }
+    if vim.api.nvim_win_get_position(closing)[1] < vim.api.nvim_win_get_position(win)[1]
+        and vim.api.nvim_win_text_height(win, first).fill > view.topfill then
+      -- To keep the last line in place, Neovim adds up the rows above it. Of an output above the first line it counts only the
+      -- rows in view, but then shows all of them, so the cursor can end up below the window
+      vim.fn.winrestview({ topline = math.min(view.topline + 1, view.lnum), topfill = 0 })
+    end
+    vim.fn.getwininfo(win) -- updates the last line
+    look(win)
+    if vim.wo[win].scrolloff == 0 then return end
+    held[win] = vim.api.nvim_get_option_value('scrolloff', { scope = 'local', win = win })
+    copied = { scrolloff = held[win], wins = vim.api.nvim_list_wins() }
+    vim.api.nvim_set_option_value('scrolloff', 0, { scope = 'local', win = win })
+  end
+
+  local function release()
+    if copied then
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if not vim.tbl_contains(copied.wins, win) then held[win] = copied.scrolloff end
+      end
+      copied = nil
+    end
+    for win, scrolloff in pairs(held) do
+      local valid, scope = vim.api.nvim_win_is_valid(win), { scope = 'local', win = win }
+      local shown = valid and vim.api.nvim_win_get_buf(win) == buf
+      if shown and vim.api.nvim_get_option_value('scrolloff', scope) == 0 then
+        vim.api.nvim_set_option_value('scrolloff', scrolloff, scope)
+      end
+      -- In a window with another buffer, Neovim brings the 0 back together with the notebook. So wait for that.
+      if shown or not valid then held[win] = nil end
+    end
+  end
+
+  vim.api.nvim_create_autocmd('WinClosed', { group = group, callback = hold })
+  -- As soon as possible: before the window gets another buffer, and when a window is split off. That one has a copy.
+  vim.api.nvim_create_autocmd('BufLeave', { group = group, buffer = buf, callback = release })
+  vim.api.nvim_create_autocmd('WinNew', { group = group, callback = release })
+
+  vim.api.nvim_create_autocmd({ 'WinEnter', 'TabEnter', 'VimResized' }, {
+    group = group,
+    buffer = buf,
+    callback = function()
+      put_back()
+      look(vim.api.nvim_get_current_win())
+    end,
+  })
+
+  -- After each command, also while more keys are waiting. SafeState comes only when Neovim is idle.
+  vim.api.nvim_create_autocmd({ 'CursorMoved', 'WinResized', 'SafeState' }, {
+    group = group,
+    callback = function(args)
+      local current = vim.api.nvim_get_current_buf() == buf
+      if current and args.event == 'CursorMoved' then put_back_from_edge() end
+      release()
+      if current then look(vim.api.nvim_get_current_win()) end
+    end,
+  })
+
+  -- Before another window is entered
+  vim.api.nvim_create_autocmd('WinLeave', {
+    group = group,
+    callback = function()
+      if vim.api.nvim_get_current_buf() == buf then put_back() end
+      release()
+      left = vim.api.nvim_get_current_win()
+      local before = seen
+      seen = {}
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        seen[win] = before[win]
+        look(win)
+      end
+    end,
+  })
+end
+
 ---Fill the buffer of a notebook that is being opened or reloaded. Neovim has emptied it, but not forgotten the marks and
 ---jumps to its lines. Without :lockmarks they would move down by the number of lines.
 ---@param buf number Facade buffer
@@ -98,16 +260,16 @@ end
 ---@param new string[]
 local function replace_changed_lines(buf, old, new)
   local top, bottom = 0, 0
-  local limit = math.min(#old, #new) - 1 -- Always replace a line, because undo needs a change, also if only outputs moved
+  local line = vim.api.nvim_get_current_buf() == buf and vim.api.nvim_win_get_cursor(0)[1]
+  -- Always change a line, because undo needs that, also if only outputs moved
+  local limit = math.min(#old, #new) - (line and 0 or 1)
   while top < limit and old[top + 1] == new[top + 1] do top = top + 1 end
   while bottom < limit - top and old[#old - bottom] == new[#new - bottom] do bottom = bottom + 1 end
-  if vim.api.nvim_get_current_buf() == buf then
-    -- Undo puts the cursor back only if it was in the lines that were replaced
-    local line = vim.api.nvim_win_get_cursor(0)[1]
-    if line <= top then
-      -- Only for undo, and in place: the marks of replaced lines, such as indent guides, move to the line after them
-      vim.api.nvim_buf_set_text(buf, line - 1, 0, line - 1, 0, { '' })
-    end
+  if line and (line <= top or top + bottom == #old) then
+    -- Undo puts the cursor back only if it was in lines that were replaced, or if lines were only added. The latter needs
+    -- this change, in place: the marks of replaced lines, such as indent guides, move to the line after them
+    vim.api.nvim_buf_set_text(buf, line - 1, 0, line - 1, 0, { '' })
+  elseif line then
     bottom = math.min(bottom, #old - line)
   end
   set_facade_lines(buf, top, #old - bottom, vim.list_slice(new, top + 1, #new - bottom))
@@ -145,6 +307,7 @@ function M.create(state, buf)
   -- Closing the notebook removes them (see state.remove), and opening it again adds new ones
   local group = vim.api.nvim_create_augroup('NotebookFacade' .. buf, { clear = true })
   setup_window_options(buf, group)
+  keep_cursor(buf, group)
 
   -- Configure buffer options
   -- NOTE: filetype is NOT python - we don't want LSP to attach to facade

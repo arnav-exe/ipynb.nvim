@@ -310,6 +310,24 @@ run_test(('saving a big notebook waits until the typing stops: %s, %s'):format(c
 end)
 end
 
+for _, command in ipairs({ 'silent! update', '++nested silent! update', '++nested update' }) do
+  run_test('a save that waits until the typing stops shows a message only if it fails, ' .. command, function()
+    open('autocmd TextChangedI * ' .. command, notebook(('x'):rep(3e5)))
+    lua('vim.notify = function(message) table.insert(messages, message) end') -- as plugins for notifications do
+    press('gg]]<CR>A0')
+    assert(vim.wait(5000, function() return not is_modified() end, 10), 'it should be saved')
+    vim.wait(100)
+    h.assert_eq(count('Saved notebook'), 0, 'messages')
+    lua([[_G.fs_write, vim.uv.fs_write = vim.uv.fs_write, function() return nil, 'ENOSPC: no space left on device', 'ENOSPC' end]])
+    press('0')
+    vim.wait(5000, function() return count('Not saved: no space left on device') > 0 end, 10)
+    h.assert_true(count('Not saved: no space left on device') > 0, 'the reason should be shown')
+    lua('vim.uv.fs_write = fs_write')
+    press('<Cmd>write<CR>')
+    h.assert_eq(count('Saved notebook'), 1, 'messages after :write')
+  end)
+end
+
 run_test('a big notebook after :e in a cell', function()
   open('autocmd TextChangedI * silent! update', notebook(('x'):rep(3e5)))
   local old = read(dir .. '/n.ipynb')
