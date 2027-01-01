@@ -575,6 +575,8 @@ for _, case in ipairs({ { 'cursor', 4 }, { 'screen', 0 }, { 'screen', 4 }, { 'sc
           end
         end
         h.assert_true(lua('return #vim.fn.getjumplist()[1]') <= 1, way .. ', ' .. place .. ': jumps')
+        assert_same(lua([[return { vim.o.scrolloff, vim.api.nvim_get_option_value('scrolloff', { scope = 'local' }) }]]),
+          { case[2], -1 }, way .. ", " .. place .. ": 'scrolloff'")
         press(':only<CR>')
       end
     end
@@ -589,6 +591,7 @@ run_test('cursor_that_a_command_moved_stays_there_when_the_window_changes_its_he
     ['jump and open'] = { ':50 | copen<CR>', '<C-w>p' },
     ['jump and split'] = { ':50 | split<CR>' },
     ['open, back, close and jump'] = { ':copen<CR>', '<C-w>p', ':cclose | 50<CR>' },
+    ['resize and jump, typed ahead'] = { ':resize 14<CR>:50<CR>' },
     ['jump, close'] = { ':copen<CR>', '<C-w>p', ':50 | cclose<CR>' },
     ['quickfix'] = { ':copen<CR>', '<CR>', ':cclose<CR>' },
     ['quickfix at once'] = { ':copen<CR>', ':.cc | cclose<CR>' },
@@ -601,6 +604,47 @@ run_test('cursor_that_a_command_moved_stays_there_when_the_window_changes_its_he
     end
     h.assert_eq(position()[1], 50, name)
     press(':only<CR>')
+  end
+  no_error()
+end)
+
+-- Keys that are typed ahead, and one command that changes the window and also moves the cursor: Neovim is not idle in between
+run_test('cursor_moves_right_after_the_window_has_changed_its_height', function()
+  open_mixed('screen', 4)
+  lua([[
+    vim.keymap.set('n', 'g1', '<C-w>ojj')
+    vim.keymap.set('n', 'g2', '<Cmd>only<CR><Cmd>normal! 2j<CR>')
+    vim.keymap.set('n', 'g3', function()
+      vim.cmd.only()
+      vim.api.nvim_win_set_cursor(0, { vim.fn.line('.') + 2, 0 })
+    end)
+    vim.fn.setreg('q', vim.keycode(':only<CR>jj'))
+  ]])
+  for _, other in ipairs({ ':topleft new<CR>', ':botright 12new<CR>' }) do
+    for _, place in ipairs({ 'gg]]', 'gg2]]zt', 'gg3]]zt', 'gg4]]', 'gg4]]zb', 'gg6]]zz', 'gg8]]zb' }) do
+      local function go(keys)
+        press(':only<CR>')
+        press(place)
+        press(other)
+        press('<C-w>p')
+        press(keys)
+        return position()[1]
+      end
+      local start = go('<Esc>')
+      h.assert_eq(go('<C-w>o'), start, ('%s, %s, <C-w>o'):format(other, place))
+      for _, keys in ipairs({
+        'g1', 'g2', 'g3', '@q', '<C-w>o2j', ':only<CR>:+2<CR>', ':only | normal! 2j<CR>', ':only | +2<CR>',
+        [[:call feedkeys("\<lt>C-w>ojj")<CR>]], [[:call feedkeys("\<lt>C-w>ojj", "x")<CR>]], [[:call feedkeys("\<lt>C-w>ojj", "nt")<CR>]],
+      }) do
+        h.assert_eq(go(keys), start + 2, ('%s, %s, %s'):format(other, place, keys))
+      end
+      for _, distance in ipairs({ -7, -4, -3, -2, -1, 0, 1, 2, 4, 7 }) do
+        local line = math.max(start + distance, 1)
+        for _, keys in ipairs({ '<C-w>o%dG', ':only<CR>:%d<CR>', ':only | %d<CR>', '<Cmd>only | %d<CR>', ':lua vim.cmd.only() vim.api.nvim_win_set_cursor(0, { %d, 0 })<CR>' }) do
+          h.assert_eq(go(keys:format(line)), line, ('%s, %s, %s'):format(other, place, keys:format(line)))
+        end
+      end
+    end
   end
   no_error()
 end)
